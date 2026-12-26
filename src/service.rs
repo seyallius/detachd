@@ -1,6 +1,7 @@
 //! The daemon lifecycle commands: `status`, `start`, `stop`, `restart` and
 //! `service install`/`service remove`.
 
+use std::error::Error;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -97,7 +98,7 @@ pub fn status(
             Health::NotRunning
         }
         Err(LifecycleError::Daemon(error)) => {
-            writeln!(out, "Daemon:   {error}")?;
+            writeln!(out, "Daemon:   {}", with_causes(&error))?;
             writeln!(out, "          {LOGS_HINT}; `detachd restart` may help")?;
             Health::Broken
         }
@@ -113,10 +114,7 @@ pub fn status(
     let config_file = paths.config_file();
     match Config::load(&config_file) {
         Ok(_) => writeln!(out, "Config:   {}", config_file.display())?,
-        Err(error) => {
-            let cause = std::error::Error::source(&error).map(ToString::to_string);
-            writeln!(out, "Config:   {error}: {}", cause.unwrap_or_default())?;
-        }
+        Err(error) => writeln!(out, "Config:   {}", with_causes(&error))?,
     }
     writeln!(out, "Database: {}", paths.database_file().display())?;
     Ok(health)
@@ -131,7 +129,7 @@ fn report_service(
     let spec = unit_spec(paths, executable);
     let registration = match systemd.registration(&spec) {
         Ok(registration) => registration,
-        Err(error) => return Ok(writeln!(out, "{error}")?),
+        Err(error) => return Ok(writeln!(out, "{}", with_causes(&error))?),
     };
     match registration {
         Registration::Absent => writeln!(out, "not installed (`detachd service install`)")?,
@@ -143,7 +141,7 @@ fn report_service(
         Registration::Current | Registration::Outdated => {
             match systemd.active_state() {
                 Ok(state) => writeln!(out, "installed, {state}")?,
-                Err(error) => writeln!(out, "installed; {error}")?,
+                Err(error) => writeln!(out, "installed; {}", with_causes(&error))?,
             }
             if registration == Registration::Outdated {
                 writeln!(
@@ -154,6 +152,17 @@ fn report_service(
         }
     }
     Ok(())
+}
+
+/// An error with the chain of causes that its `Display` leaves out.
+fn with_causes(error: &dyn Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text = format!("{text}: {next}");
+        cause = next.source();
+    }
+    text
 }
 
 /// Installs and enables the service without starting it.
@@ -297,6 +306,7 @@ fn wait_for<T>(mut probe: impl FnMut() -> Option<T>) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::io::Read;
     use std::os::unix::net::UnixListener;
 
     use super::*;
@@ -346,6 +356,29 @@ mod tests {
         assert!(report.contains("left its socket"));
         assert!(report.contains("installed, failed"));
         assert!(report.contains("out of date"));
+    }
+
+    #[test]
+    fn status_shows_why_the_daemon_cannot_be_understood() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        std::fs::create_dir_all(paths.runtime_dir().unwrap()).unwrap();
+        let listener = UnixListener::bind(paths.socket_file().unwrap()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut request = vec![0; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(b"\0\0\0\x04junk").unwrap();
+        });
+        let (systemd, _) = fake(dir.path(), "inactive");
+
+        let (health, report) = status_of(&paths, &systemd);
+
+        server.join().unwrap();
+        assert_eq!(health, Health::Broken);
+        assert!(report.contains("malformed message: expected"), "{report}");
     }
 
     #[test]
