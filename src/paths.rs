@@ -8,12 +8,19 @@ use std::path::{Path, PathBuf};
 
 const APP_DIR: &str = "detachd";
 
+/// Longest Unix socket path Linux accepts (`sun_path` minus the NUL).
+const MAX_SOCKET_PATH: usize = 107;
+
 /// Failure to resolve Detachd's directories.
 #[derive(Debug, thiserror::Error)]
 pub enum PathsError {
     /// Neither an absolute `XDG_*` directory nor an absolute `HOME` is available.
     #[error("cannot locate the home directory; set HOME to an absolute path")]
     NoHome,
+    #[error("XDG_RUNTIME_DIR is not set to an absolute path (normally /run/user/<uid>)")]
+    NoRuntimeDir,
+    #[error("socket path {} is too long; use a shorter XDG_RUNTIME_DIR", .0.display())]
+    SocketPathTooLong(PathBuf),
 }
 
 /// Where Detachd reads its configuration and keeps its state.
@@ -21,6 +28,8 @@ pub enum PathsError {
 pub struct Paths {
     config_dir: PathBuf,
     data_dir: PathBuf,
+    /// Optional: only the daemon and its clients need it.
+    runtime_dir: Option<PathBuf>,
 }
 
 impl Paths {
@@ -45,12 +54,37 @@ impl Paths {
         Ok(Self {
             config_dir: base("XDG_CONFIG_HOME", ".config")?,
             data_dir: base("XDG_DATA_HOME", ".local/share")?,
+            runtime_dir: absolute(get("XDG_RUNTIME_DIR")).map(|dir| dir.join(APP_DIR)),
         })
     }
 
     /// The optional TOML configuration file.
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
+    }
+
+    /// The XDG configuration base directory (the parent of Detachd's own).
+    pub fn config_home(&self) -> &Path {
+        self.config_dir.parent().unwrap_or(&self.config_dir)
+    }
+
+    /// The XDG data base directory (the parent of Detachd's own).
+    pub fn data_home(&self) -> &Path {
+        self.data_dir.parent().unwrap_or(&self.data_dir)
+    }
+
+    /// Directory holding the daemon's socket and lock.
+    pub fn runtime_dir(&self) -> Result<&Path, PathsError> {
+        self.runtime_dir.as_deref().ok_or(PathsError::NoRuntimeDir)
+    }
+
+    /// The daemon's Unix socket, checked to fit the kernel's length limit.
+    pub fn socket_file(&self) -> Result<PathBuf, PathsError> {
+        let path = self.runtime_dir()?.join("daemon.sock");
+        if path.as_os_str().len() > MAX_SOCKET_PATH {
+            return Err(PathsError::SocketPathTooLong(path));
+        }
+        Ok(path)
     }
 
     /// Directory holding mutable state. Created on demand with private permissions.
@@ -61,17 +95,20 @@ impl Paths {
     /// Creates the data directory, and any missing parents, readable only by
     /// the owner. A pre-existing data directory is tightened to match.
     pub fn create_data_dir(&self) -> io::Result<()> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.data_dir)?;
-        fs::set_permissions(&self.data_dir, Permissions::from_mode(0o700))
+        create_private_dir(&self.data_dir)
     }
 
     /// The SQLite database file.
     pub fn database_file(&self) -> PathBuf {
         self.data_dir.join("detachd.db")
     }
+}
+
+/// Creates `dir` with mode `0700`, tightening it if it already exists. Fails if
+/// it belongs to another user (only the owner may change the mode).
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    fs::set_permissions(dir, Permissions::from_mode(0o700))
 }
 
 fn env_var(name: &str) -> Option<OsString> {
@@ -153,6 +190,24 @@ mod tests {
         fs::set_permissions(paths.data_dir(), Permissions::from_mode(0o755)).unwrap();
         paths.create_data_dir().unwrap();
         assert_eq!(mode(paths.data_dir()), 0o700);
+    }
+
+    #[test]
+    fn runtime_dir_is_only_required_when_used() {
+        let paths = resolve(&[("HOME", "/home/u")]).unwrap();
+        assert!(matches!(paths.socket_file(), Err(PathsError::NoRuntimeDir)));
+
+        let vars = [("HOME", "/home/u"), ("XDG_RUNTIME_DIR", "/run/user/1")];
+        let socket = resolve(&vars).unwrap().socket_file().unwrap();
+        assert_eq!(socket, PathBuf::from("/run/user/1/detachd/daemon.sock"));
+    }
+
+    #[test]
+    fn rejects_a_socket_path_the_kernel_cannot_bind() {
+        let long = format!("/{}", "x".repeat(MAX_SOCKET_PATH));
+        let vars = [("HOME", "/home/u"), ("XDG_RUNTIME_DIR", long.as_str())];
+        let result = resolve(&vars).unwrap().socket_file();
+        assert!(matches!(result, Err(PathsError::SocketPathTooLong(_))));
     }
 
     #[test]
