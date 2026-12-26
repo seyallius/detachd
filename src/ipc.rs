@@ -61,9 +61,9 @@ pub struct Status {
 /// A frame that cannot be produced or understood.
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
-    #[error("message of {0} bytes is outside the accepted 1 to {MAX_FRAME} bytes")]
+    #[error("message of {0} bytes is outside the accepted 1 to {max} bytes", max = MAX_FRAME)]
     Length(usize),
-    #[error("protocol version {0} is not the supported version {PROTOCOL_VERSION}")]
+    #[error("protocol version {0} is not the supported version {v}", v = PROTOCOL_VERSION)]
     Version(u32),
     #[error("malformed message")]
     Json(#[from] serde_json::Error),

@@ -74,7 +74,7 @@ pub fn run(paths: &Paths) -> Result<(), DaemonError> {
             }
         };
         Daemon::bind(paths)?.serve(shutdown).await;
-        Ok(())
+        Ok::<(), DaemonError>(())
     })
 }
 
