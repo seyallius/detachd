@@ -101,6 +101,11 @@ impl Systemd {
         })
     }
 
+    /// Whether Detachd's own unit file is present.
+    pub fn is_installed(&self) -> bool {
+        matches!(self.owned_content(), Ok(Owned::Ours(_)))
+    }
+
     /// Writes the unit and enables it. Safe to repeat. Returns whether the unit
     /// file changed.
     pub fn install(&self, spec: &UnitSpec) -> Result<bool, ServiceError> {
@@ -163,7 +168,7 @@ impl Systemd {
     }
 
     fn control(&self, verb: &str) -> Result<(), ServiceError> {
-        if !matches!(self.owned_content()?, Owned::Ours(_)) {
+        if !self.is_installed() {
             return Err(ServiceError::NotInstalled);
         }
         if verb != "stop" {

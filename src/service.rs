@@ -208,21 +208,23 @@ pub fn restart(
 /// Stops the daemon however it was started.
 pub fn stop(paths: &Paths, systemd: &Systemd, out: &mut impl Write) -> Result<(), LifecycleError> {
     let socket = paths.socket_file()?;
-    // An unavailable systemd must not prevent stopping a foreground daemon.
-    if systemd.is_running().unwrap_or(false) {
-        match systemd.stop() {
-            Ok(()) => {}
-            // Not our unit: fall through to asking the daemon itself.
-            Err(ServiceError::NotInstalled) => {}
-            Err(error) => return Err(error.into()),
-        }
+    // Only consult systemd about our own unit, and do not let an unavailable
+    // systemd prevent stopping a foreground daemon.
+    let service = systemd.is_installed() && systemd.is_running().unwrap_or(false);
+    if service {
+        systemd.stop()?;
     }
     match ipc::call(&socket, Command::Stop, CALL_TIMEOUT) {
         Ok(Reply::Stopping) => {}
         Ok(Reply::Error(message)) => return Err(LifecycleError::Refused(message)),
         Ok(Reply::Status(_)) => return Err(LifecycleError::Refused("unexpected reply".into())),
         Err(CallError::NotRunning { .. }) => {
-            writeln!(out, "The daemon is not running.")?;
+            let outcome = if service {
+                "stopped"
+            } else {
+                "is not running"
+            };
+            writeln!(out, "The daemon {outcome}.")?;
             return Ok(());
         }
         Err(error) => return Err(error.into()),
@@ -355,6 +357,24 @@ mod tests {
         stop(&paths_in(dir.path()), &systemd, &mut out).unwrap();
 
         assert!(String::from_utf8(out).unwrap().contains("not running"));
+    }
+
+    #[test]
+    fn stop_goes_through_systemd_when_the_service_is_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let (systemd, calls) = fake(dir.path(), "active");
+        systemd
+            .install(&unit_spec(&paths, Path::new(EXE)))
+            .unwrap();
+        calls.borrow_mut().clear();
+        let mut out = Vec::new();
+
+        stop(&paths, &systemd, &mut out).unwrap();
+
+        let expected = ["is-active detachd.service", "stop detachd.service"];
+        assert_eq!(*calls.borrow(), expected);
+        assert!(String::from_utf8(out).unwrap().contains("stopped"));
     }
 
     #[test]
