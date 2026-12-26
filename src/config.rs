@@ -29,7 +29,8 @@ pub enum ConfigError {
     #[error("invalid config file {}", .path.display())]
     Parse {
         path: PathBuf,
-        source: toml::de::Error,
+        // Boxed: `toml::de::Error` is large and would bloat every `Result`.
+        source: Box<toml::de::Error>,
     },
 }
 
@@ -45,7 +46,7 @@ impl Config {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
                 path: path.to_owned(),
-                source,
+                source: Box::new(source),
             }),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(ConfigError::Read {
