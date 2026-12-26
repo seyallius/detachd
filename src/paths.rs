@@ -1,6 +1,9 @@
 //! Linux XDG base-directory resolution for Detachd's files.
 
 use std::ffi::OsString;
+use std::fs::{self, DirBuilder, Permissions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const APP_DIR: &str = "detachd";
@@ -53,6 +56,16 @@ impl Paths {
     /// Directory holding mutable state. Created on demand with private permissions.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Creates the data directory, and any missing parents, readable only by
+    /// the owner. A pre-existing data directory is tightened to match.
+    pub fn create_data_dir(&self) -> io::Result<()> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.data_dir)?;
+        fs::set_permissions(&self.data_dir, Permissions::from_mode(0o700))
     }
 
     /// The SQLite database file.
@@ -119,6 +132,21 @@ mod tests {
     fn home_is_not_needed_when_xdg_variables_are_set() {
         let vars = [("XDG_CONFIG_HOME", "/cfg"), ("XDG_DATA_HOME", "/data")];
         assert!(resolve(&vars).is_ok());
+    }
+
+    #[test]
+    fn creates_a_private_data_dir_and_tightens_an_existing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_str().unwrap();
+        let paths = resolve(&[("XDG_CONFIG_HOME", base), ("XDG_DATA_HOME", base)]).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        paths.create_data_dir().unwrap();
+        assert_eq!(mode(paths.data_dir()), 0o700);
+
+        fs::set_permissions(paths.data_dir(), Permissions::from_mode(0o755)).unwrap();
+        paths.create_data_dir().unwrap();
+        assert_eq!(mode(paths.data_dir()), 0o700);
     }
 
     #[test]
