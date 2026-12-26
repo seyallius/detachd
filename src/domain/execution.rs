@@ -43,8 +43,7 @@ impl ExecutionState {
         use ExecutionState::{Cancelled, Completed, Failed, Queued, Running, Uncertain};
         matches!(
             (*self, next),
-            (Queued, Running | Cancelled)
-                | (Running, Completed | Failed | Cancelled | Uncertain)
+            (Queued, Running | Cancelled) | (Running, Completed | Failed | Cancelled | Uncertain)
         )
     }
 

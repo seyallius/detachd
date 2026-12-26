@@ -125,7 +125,9 @@ fn native_session_ids_are_scoped_by_agent() {
 
     let duplicate = insert_session(conn, project, "claude", "n1").1;
     assert!(violates_constraint(duplicate));
-    insert_session(conn, project, "other-agent", "n1").1.unwrap();
+    insert_session(conn, project, "other-agent", "n1")
+        .1
+        .unwrap();
 }
 
 #[test]

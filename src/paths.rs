@@ -102,9 +102,15 @@ mod tests {
             ("XDG_DATA_HOME", "/data"),
         ];
         let paths = resolve(&vars).unwrap();
-        assert_eq!(paths.config_file(), PathBuf::from("/cfg/detachd/config.toml"));
+        assert_eq!(
+            paths.config_file(),
+            PathBuf::from("/cfg/detachd/config.toml")
+        );
         assert_eq!(paths.data_dir(), Path::new("/data/detachd"));
-        assert_eq!(paths.database_file(), PathBuf::from("/data/detachd/detachd.db"));
+        assert_eq!(
+            paths.database_file(),
+            PathBuf::from("/data/detachd/detachd.db")
+        );
     }
 
     #[test]
