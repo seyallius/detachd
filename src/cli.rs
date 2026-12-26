@@ -25,6 +25,8 @@ pub struct Cli {
 pub enum Command {
     /// Create the local data directory and database (safe to repeat).
     Init,
+    /// Run the daemon in the foreground.
+    Run,
 }
 
 /// Failure of `detachd init`.
