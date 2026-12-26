@@ -87,8 +87,7 @@ impl Database {
 fn configure(conn: &Connection) -> Result<(), DatabaseError> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "foreign_keys", 1)?;
-    let mode: String =
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
     if mode.eq_ignore_ascii_case("wal") {
         Ok(())
     } else {
@@ -128,7 +127,7 @@ mod tests {
             let mut sidecar = path.clone().into_os_string();
             sidecar.push(suffix);
             // SQLite creates these lazily, so only check the ones that exist.
-            if let Ok(meta) = fs::metadata(&sidecar) {
+            if let Ok(meta) = fs::metadata(sidecar) {
                 assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{suffix}");
             }
         }

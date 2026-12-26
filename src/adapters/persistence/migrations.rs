@@ -151,7 +151,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shared.db");
         let mut first = Connection::open(&path).unwrap();
-        let mut second = Connection::open(&path).unwrap();
+        let mut second = Connection::open(path).unwrap();
         migrate(&mut first).unwrap();
 
         // `second` still believes the database is empty.

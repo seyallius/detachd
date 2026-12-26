@@ -145,7 +145,7 @@ mod tests {
         let paths = paths_in(dir.path());
         let config_file = paths.config_file();
         std::fs::create_dir_all(config_file.parent().unwrap()).unwrap();
-        std::fs::write(&config_file, "").unwrap();
+        std::fs::write(config_file, "").unwrap();
 
         assert!(run_init(&paths).contains("(found)"));
     }
