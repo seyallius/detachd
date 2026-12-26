@@ -2,6 +2,7 @@
 //!
 //! The library holds all testable logic; `main.rs` only wires and dispatches.
 
+pub mod adapters;
 pub mod config;
 pub mod domain;
 pub mod logging;
