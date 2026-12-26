@@ -1,0 +1,159 @@
+# Detachd — Architecture
+
+Status: approved architectural direction, not implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
+
+## 1. Architectural approach
+
+A pragmatic modular monolith using Ports and Adapters (Hexagonal Architecture). One executable, one daemon per OS user, one machine. Keep domain policies independent of Telegram payloads, Claude internals, SQLite and systemd. Introduce abstractions for real substitution/testing needs, not every struct or table.
+
+```mermaid
+flowchart TD
+    CLI[CLI] --> IPC[Unix domain socket]
+    Hooks[Agent hooks] --> IPC
+    IPC --> Core[Application core]
+    Telegram[Messaging adapter] <--> Core
+    Core --> Agent[Agent adapter]
+    Core --> DB[SQLite adapter]
+    Core --> OS[Platform adapter]
+    Core --> Domain[Domain models and policies]
+```
+
+Maintenance commands may use platform/configuration facilities directly when the daemon is stopped. The diagram is conceptual, not a mandated call graph.
+
+| Core responsibility | Purpose |
+|---|---|
+| Project registry | Registration, canonical path authorization, preferences. |
+| Session manager | Native session discovery, identity and working directory. |
+| Message router | Authenticate and resolve replies without guessing. |
+| Execution scheduler | Durable FIFO, concurrency, cancellation and outcomes. |
+| Notification service | Rendering, delivery, retries and deduplication. |
+| Lifecycle manager | Coordinate startup, shutdown and maintenance. |
+
+## 2. Domain model
+
+| Concept | Responsibility |
+|---|---|
+| Project | Stable internal identity, authorized directory, name and preferences. |
+| Session | Internal UUID, agent integration identity, native session ID, project ID and actual working directory. |
+| Execution | Individual prompt, session association, ordering and execution state. |
+| Message | Incoming/outgoing provider message. |
+| MessageMapping | External message identity to exactly one internal session. |
+| AgentEvent | Normalized agent lifecycle or response event. |
+| Notification | Outgoing content and delivery lifecycle. |
+
+```mermaid
+erDiagram
+    PROJECT ||--o{ SESSION : authorizes
+    SESSION ||--o{ EXECUTION : contains
+    SESSION ||--o{ MESSAGE_MAPPING : routes
+```
+
+Conceptual relationships only; exact schema is deferred. Use stable identifiers rather than mutable names or directory labels. Native session identifiers must be scoped to the relevant agent integration. External message keys include provider instance, conversation and message ID. Every response chunk and accepted user prompt receives a mapping. Unknown/ambiguous references fail closed. Never reassign a message to a different session as a convenience fallback.
+
+## 3. Process architecture and IPC
+
+The same binary supports daemon, CLI and hook invocations. The daemon owns normal runtime state mutations. CLI and hook invocations communicate via a Unix domain socket under the user's runtime directory. No TCP listener or HTTP server is needed. Use length-prefixed JSON for v1. Protect the socket and validate requests; frame size limits, protocol versioning, peer identity checks and timeout behavior are proposed implementation safeguards. Installation, setup and recovery must work without a running daemon. Define durable hook buffering or explicit failure behavior before relying on hook delivery.
+
+Systemd user service supervises the daemon; foreground operation is independent. Enforce single instance even outside systemd. On shutdown stop accepting new work and coordinate running subprocesses, persistence and delivery. Exact drain/termination policy is open. Privileged executable replacement/removal must be narrowly scoped and authorized; never elevate the daemon.
+
+## 4. Concurrency and execution lifecycle
+
+Tokio runtime, channels and synchronization primitives; no actor framework. Scheduler maintains durable per-session FIFO queues and configurable global concurrency. Spawn tasks for active work, not every historical session. Avoid blocking async workers on SQLite or subprocess output. Different sessions can run concurrently, including within one project; this does not isolate filesystem writes.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Queued
+    Queued --> Running
+    Queued --> Cancelled
+    Running --> Completed
+    Running --> Failed
+    Running --> Cancelled
+    Running --> Uncertain
+```
+
+Execution state and notification delivery state are separate. Persist accepted prompts and their mapping atomically where applicable. Claim queued work without allowing two active managed executions for one session. After an uncertain crash do not automatically replay the running prompt. Proposed safety rule: hold subsequent work for that session until it is safe to resume; define reconciliation and owner controls during implementation. Cancellation is not rollback of agent side effects. Native CLI concurrency detection is unresolved; verify available hooks and session behavior before claiming safety against concurrent native use.
+
+## 5. Integration ports
+
+| Port | Responsibilities |
+|---|---|
+| AgentAdapter | Discovery, integration setup/cleanup, event interpretation, session creation/resumption and execution management. |
+| MessagingProvider | Receive updates, send responses, acknowledge requests, expose provider capabilities. |
+| ServiceManager | Register/start/stop/inspect/remove OS service. |
+
+Persistence has a clear boundary without requiring a repository trait for every table. Compile-time adapters are sufficient. Keep provider formatting and native agent event shapes outside core policy. Adding Codex or Discord should mostly involve adapters; streaming, workspace registration and new platform capabilities may legitimately change core contracts.
+
+## 6. Storage and recovery
+
+| Storage | Contents |
+|---|---|
+| SQLite | Projects, sessions, message mappings, execution queues/status, delivery records, polling offsets, mutable preferences. |
+| TOML | Application settings, integration configuration and operational defaults. |
+| Protected credentials | Messaging tokens and other secrets; exact storage mechanism pending. |
+
+Use rusqlite with a dedicated blocking database worker, WAL mode and transactions. No large connection pool. Version schema through migrations. Proposed transaction boundaries: persist incoming update identity, prompt, mapping and applicable polling progress together; persist execution outcome and pending delivery together. A durable delivery queue separates external messaging failure from agent execution. External send success followed by a crash may still cause duplicate delivery; do not claim exactly-once semantics. Retain enough state to diagnose uncertainty. Define retention, migration rollback and backup policy during implementation.
+
+## 7. Project layout
+
+One Cargo package with library and binary targets; extract workspace crates only when justified by reuse or independent distribution. `main.rs` handles initialization, wiring and dispatch; testable logic belongs in the library.
+
+```text
+detachd/
+  Cargo.toml
+  src/
+    main.rs
+    lib.rs
+    cli/
+    domain/
+    application/
+    ports/
+    adapters/
+      agents/claude/
+      messaging/telegram/
+      persistence/
+      platform/linux/
+    ipc/
+    config/
+    daemon/
+  tests/
+  migrations/
+```
+
+Illustrative layout; create modules when needed, not empty scaffolding. Follow existing repository conventions once established.
+
+## 8. Candidate dependencies
+
+| Crate | Purpose |
+|---|---|
+| clap | CLI parsing |
+| tokio, tokio-util | Runtime, IPC, subprocesses, cancellation |
+| reqwest | HTTP APIs |
+| serde, serde_json | Serialization, agent events and IPC |
+| toml | Configuration |
+| rusqlite | Embedded persistence |
+| pulldown-cmark | Markdown parsing |
+| tracing, tracing-subscriber | Structured logs |
+| thiserror, anyhow | Typed errors and top-level reporting |
+| uuid | Internal identifiers |
+| dialoguer | Interactive setup |
+| tempfile | Temporary files and tests |
+
+Add dependencies as required; versions, features, MSRV and release targets are not selected. No Axum/Actix server, Redis, message broker, ORM, actor framework, dynamic plugin loader or Docker requirement for v1.
+
+## 9. Security boundaries and maintenance
+
+Use XDG paths, restrictive file/socket permissions, authenticated messaging owner and conversation checks, canonical path authorization at execution time, safe subprocess argument/input handling and redacted logs. Registration is not an OS sandbox. Keep native permission handling intact. Hook installation and removal must preserve unrelated settings. Update authenticity, trusted keys, atomic replacement/rollback and Cargo metadata behavior require investigation. Do not interrupt active executions for updates. Only remove owned artifacts; data deletion requires explicit consent. Diagnose stale service executable paths and repair through registration.
+
+## 10. Validation backlog
+
+| Question | Required evidence |
+|---|---|
+| Native session concurrency | Real Claude lifecycle events and behavior during local/headless overlap. |
+| Headless permissions | Safe unattended behavior without bypassing native permissions. |
+| Hook delivery | Failure behavior, deduplication and offline durability. |
+| Telegram compatibility | Supported update types, message limits, chat identity and formatting. |
+| IPC | Framing, limits, authentication, versioning and shutdown tests. |
+| Persistence | Transaction boundaries, crash recovery, migrations and uncertain outcomes. |
+| Self-maintenance | Trusted release verification, rollback, permissions and installation-method edge cases. |
+
+These are implementation investigations, not reasons to redesign the product before writing code.
