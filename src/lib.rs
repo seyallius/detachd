@@ -1,3 +1,7 @@
 //! Detachd: a local-first remote companion for terminal AI coding agents.
 //!
 //! The library holds all testable logic; `main.rs` only wires and dispatches.
+
+pub mod config;
+pub mod logging;
+pub mod paths;

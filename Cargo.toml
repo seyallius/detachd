@@ -9,3 +9,13 @@ readme = "README.md"
 
 [lints.rust]
 unsafe_code = "deny"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+toml = { version = "1.2", default-features = false, features = ["std", "serde", "parse"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+tempfile = "3.27"
