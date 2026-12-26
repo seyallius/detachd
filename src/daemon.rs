@@ -108,10 +108,11 @@ impl Daemon {
         paths
             .create_data_dir()
             .map_err(io_error("create", paths.data_dir()))?;
-        // One lock per shared resource: the socket and the database.
+        // One lock per shared resource: the socket and the database. Distinct
+        // names, because both directories may be the same.
         let locks = [
-            lock(&runtime_dir.join("daemon.lock"))?,
-            lock(&paths.data_dir().join("daemon.lock"))?,
+            lock(&runtime_dir.join("socket.lock"))?,
+            lock(&paths.data_dir().join("database.lock"))?,
         ];
         // `create_private_dir` succeeded, so the directory's owner is us.
         let uid = fs::metadata(runtime_dir)
