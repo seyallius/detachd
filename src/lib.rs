@@ -6,5 +6,6 @@ pub mod adapters;
 pub mod cli;
 pub mod config;
 pub mod domain;
+pub mod ipc;
 pub mod logging;
 pub mod paths;
