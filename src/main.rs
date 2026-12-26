@@ -2,21 +2,28 @@ use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
-use detachd::cli::{self, Cli, Command};
+use detachd::adapters::systemd::Systemd;
+use detachd::cli::{self, Cli, Command, ServiceCommand};
 use detachd::config::Config;
 use detachd::daemon::{self, DaemonError};
 use detachd::logging;
 use detachd::paths::Paths;
+use detachd::service::{self, Health};
 
 fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     let paths = Paths::from_env()?;
-    let config = Config::load(&paths.config_file())?;
+    let config = match Config::load(&paths.config_file()) {
+        Err(error) if cli.command.requires_config() => return Err(error.into()),
+        loaded => loaded.unwrap_or_default(),
+    };
     logging::init(cli.log_level.unwrap_or(config.logging.level))
         .map_err(anyhow::Error::from_boxed)?;
 
+    let out = &mut io::stdout().lock();
+    let systemd = Systemd::new(paths.config_home());
     match cli.command {
-        Command::Init => cli::init(&paths, &mut io::stdout().lock())?,
+        Command::Init => cli::init(&paths, out)?,
         Command::Run => match daemon::run(&paths) {
             Err(error @ DaemonError::AlreadyRunning) => {
                 eprintln!("Error: {error}");
@@ -24,6 +31,22 @@ fn main() -> anyhow::Result<ExitCode> {
             }
             result => result?,
         },
+        Command::Status => {
+            let executable = service::current_executable()?;
+            return Ok(match service::status(&paths, &systemd, &executable, out)? {
+                Health::Running => ExitCode::SUCCESS,
+                Health::NotRunning => ExitCode::from(service::NOT_RUNNING_EXIT),
+                Health::Broken => ExitCode::FAILURE,
+            });
+        }
+        Command::Start => service::start(&paths, &systemd, out)?,
+        Command::Stop => service::stop(&paths, &systemd, out)?,
+        Command::Restart => service::restart(&paths, &systemd, out)?,
+        Command::Service(ServiceCommand::Install) => {
+            let executable = service::current_executable()?;
+            service::install(&paths, &systemd, &executable, out)?;
+        }
+        Command::Service(ServiceCommand::Remove) => service::remove(&systemd, out)?,
     }
     Ok(ExitCode::SUCCESS)
 }

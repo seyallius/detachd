@@ -27,6 +27,33 @@ pub enum Command {
     Init,
     /// Run the daemon in the foreground.
     Run,
+    /// Show the daemon and service state, with hints for any problem.
+    Status,
+    /// Start the installed service.
+    Start,
+    /// Stop the daemon, however it was started.
+    Stop,
+    /// Restart the installed service.
+    Restart,
+    /// Manage the systemd user service.
+    #[command(subcommand)]
+    Service(ServiceCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    /// Write and enable the service unit (safe to repeat).
+    Install,
+    /// Stop, disable and delete the service unit; keeps all data.
+    Remove,
+}
+
+impl Command {
+    /// Whether an invalid configuration file must stop the command. Commands
+    /// that diagnose or shut down have to work regardless.
+    pub fn requires_config(&self) -> bool {
+        matches!(self, Self::Init | Self::Run)
+    }
 }
 
 /// Failure of `detachd init`.
@@ -115,6 +142,20 @@ mod tests {
     fn rejects_an_invalid_level_and_a_missing_command() {
         assert!(parse(&["detachd", "--log-level", "loud", "init"]).is_err());
         assert!(parse(&["detachd"]).is_err());
+    }
+
+    #[test]
+    fn only_init_and_run_depend_on_a_valid_config() {
+        let requires = |args: &[&str]| parse(args).unwrap().command.requires_config();
+        assert!(requires(&["detachd", "init"]));
+        assert!(requires(&["detachd", "run"]));
+        for args in [
+            &["detachd", "status"][..],
+            &["detachd", "stop"],
+            &["detachd", "service", "remove"],
+        ] {
+            assert!(!requires(args), "{args:?}");
+        }
     }
 
     #[test]

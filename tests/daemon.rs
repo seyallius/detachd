@@ -64,6 +64,42 @@ fn wait_until(mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Runs a client command against the daemon under `root`. Only commands that
+/// cannot reach the real systemd are safe here: nothing is installed under this
+/// `HOME`.
+fn client(root: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_detachd"))
+        .args(args)
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_RUNTIME_DIR", root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    (output.status.code(), stdout)
+}
+
+#[test]
+fn status_and_stop_work_end_to_end_despite_a_broken_config() {
+    let root = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::start(root.path());
+    let config_dir = root.path().join(".config/detachd");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(config_dir.join("config.toml"), "nonsense =").unwrap();
+
+    let (code, report) = client(root.path(), &["status"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(report.contains(&format!("running (pid {}", daemon.0.id())));
+    assert!(report.contains("invalid config file"));
+
+    let (code, report) = client(root.path(), &["stop"]);
+    assert_eq!(code, Some(0), "{report}");
+    wait_until(|| daemon.0.try_wait().unwrap().is_some());
+
+    let (code, report) = client(root.path(), &["status"]);
+    assert_eq!(code, Some(3), "{report}");
+}
+
 #[test]
 fn termination_signals_shut_down_cleanly() {
     for signal in ["-TERM", "-INT"] {
