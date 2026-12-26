@@ -90,7 +90,7 @@ Execution state and notification delivery state are separate. Persist accepted p
 | MessagingProvider | Receive updates, send responses, acknowledge requests, expose provider capabilities. |
 | ServiceManager | Register/start/stop/inspect/remove OS service. |
 
-Persistence has a clear boundary without requiring a repository trait for every table. Compile-time adapters are sufficient. Keep provider formatting and native agent event shapes outside core policy. Adding Codex or Discord should mostly involve adapters; streaming, workspace registration and new platform capabilities may legitimately change core contracts.
+`ServiceManager` is not yet a trait: `adapters/systemd.rs` is the only implementation and callers use it directly, with `systemctl` injected for tests. Introduce the trait with a second service manager. Persistence has a clear boundary without requiring a repository trait for every table. Compile-time adapters are sufficient. Keep provider formatting and native agent event shapes outside core policy. Adding Codex or Discord should mostly involve adapters; streaming, workspace registration and new platform capabilities may legitimately change core contracts.
 
 ## 6. Storage and recovery
 
