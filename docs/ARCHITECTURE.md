@@ -93,6 +93,14 @@ Persistence has a clear boundary without requiring a repository trait for every 
 
 Use rusqlite with a dedicated blocking database worker, WAL mode and transactions. No large connection pool. Version schema through migrations. Proposed transaction boundaries: persist incoming update identity, prompt, mapping and applicable polling progress together; persist execution outcome and pending delivery together. A durable delivery queue separates external messaging failure from agent execution. External send success followed by a crash may still cause duplicate delivery; do not claim exactly-once semantics. Retain enough state to diagnose uncertainty. Define retention, migration rollback and backup policy during implementation.
 
+Implemented so far (Milestone 1):
+
+- Locations follow XDG: configuration `$XDG_CONFIG_HOME/detachd/config.toml` (optional; absent means defaults, unknown keys are rejected), state in `$XDG_DATA_HOME/detachd/` (directory `0700`, `detachd.db` `0600`; WAL sidecar files inherit the file mode).
+- Migrations are `migrations/NNNN_*.sql`, embedded at build time and tracked in `PRAGMA user_version`. Each runs in one immediate transaction together with its version bump, so concurrent processes cannot double-apply. A database from a newer build is refused. Shipped migrations are append-only.
+- Migration `0001` creates the four ER entities and enforces identity invariants in the schema: native session ids unique per agent, one session per `(provider instance, conversation, message)`, at most one `running` execution per session, FIFO `sequence`, case-insensitive unique project names, `RESTRICT` foreign keys, and paths stored as `BLOB` so non-UTF-8 paths are preserved. Removal semantics for projects with sessions are deferred to Milestone 3.
+- Connections enable WAL (verified after setting it), foreign keys and a busy timeout; `synchronous` keeps SQLite's default (`FULL`) so a committed acceptance survives power loss.
+- Tokio and the dedicated database worker are introduced with the first async consumer (Milestone 2), not before.
+
 ## 7. Project layout
 
 One Cargo package with library and binary targets; extract workspace crates only when justified by reuse or independent distribution. `main.rs` handles initialization, wiring and dispatch; testable logic belongs in the library.
@@ -119,7 +127,7 @@ detachd/
   migrations/
 ```
 
-Illustrative layout; create modules when needed, not empty scaffolding. Follow existing repository conventions once established.
+Illustrative layout; create modules when needed, not empty scaffolding. Follow existing repository conventions once established. Established so far: `src/{cli,config,logging,paths}.rs`, `src/domain/`, `src/adapters/persistence/`, `migrations/` and integration tests in `tests/`; `config` and `platform` grow into directories when they have more than one concern.
 
 ## 8. Candidate dependencies
 
@@ -138,7 +146,7 @@ Illustrative layout; create modules when needed, not empty scaffolding. Follow e
 | dialoguer | Interactive setup |
 | tempfile | Temporary files and tests |
 
-Add dependencies as required; versions, features, MSRV and release targets are not selected. No Axum/Actix server, Redis, message broker, ORM, actor framework, dynamic plugin loader or Docker requirement for v1.
+Add dependencies as required; versions, features, MSRV and release targets are not selected. The current set (see `Cargo.toml`) requires Rust 1.89 or newer because of `rusqlite` 0.44 and `uuid` 1.30; SQLite is compiled in via rusqlite's `bundled` feature. No Axum/Actix server, Redis, message broker, ORM, actor framework, dynamic plugin loader or Docker requirement for v1.
 
 ## 9. Security boundaries and maintenance
 

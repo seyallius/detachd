@@ -4,10 +4,10 @@ Status: approved high-level roadmap; no implementation progress asserted. See [S
 
 ## Milestone 1 — Foundation
 
-- [ ] Initialize Cargo package with library and binary targets.
-- [ ] Establish CLI skeleton, configuration and structured logging.
-- [ ] Define initial domain models and identity invariants.
-- [ ] Initialize SQLite and versioned migrations.
+- [ ] Initialize Cargo package with library and binary targets. _(implemented; pending verification)_
+- [ ] Establish CLI skeleton, configuration and structured logging. _(implemented; pending verification)_
+- [ ] Define initial domain models and identity invariants. _(implemented; pending verification)_
+- [ ] Initialize SQLite and versioned migrations. _(implemented; pending verification)_
 
 Exit: runnable foundation with configuration and database initialization tested.
 
