@@ -1,13 +1,13 @@
 # Detachd — Implementation roadmap
 
-Status: approved high-level roadmap; no implementation progress asserted. See [Specification](SPECIFICATION.md) and [Architecture](ARCHITECTURE.md). Milestones are ordered by dependencies, not calendar estimates. Security and tests are continuous work.
+Status: approved high-level roadmap; checked items are verified. See [Specification](SPECIFICATION.md) and [Architecture](ARCHITECTURE.md). Milestones are ordered by dependencies, not calendar estimates. Security and tests are continuous work.
 
 ## Milestone 1 — Foundation
 
-- [ ] Initialize Cargo package with library and binary targets. _(implemented; pending verification)_
-- [ ] Establish CLI skeleton, configuration and structured logging. _(implemented; pending verification)_
-- [ ] Define initial domain models and identity invariants. _(implemented; pending verification)_
-- [ ] Initialize SQLite and versioned migrations. _(implemented; pending verification)_
+- [x] Initialize Cargo package with library and binary targets.
+- [x] Establish CLI skeleton, configuration and structured logging.
+- [x] Define initial domain models and identity invariants.
+- [x] Initialize SQLite and versioned migrations.
 
 Exit: runnable foundation with configuration and database initialization tested.
 
