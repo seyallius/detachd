@@ -114,10 +114,10 @@ impl Daemon {
             lock(&runtime_dir.join("socket.lock"))?,
             lock(&paths.data_dir().join("database.lock"))?,
         ];
-        // `create_private_dir` succeeded, so the directory's owner is us.
-        let uid = fs::metadata(runtime_dir)
-            .map_err(io_error("inspect", runtime_dir))?
-            .uid();
+        // `/proc/self` is owned by this process's effective user. The runtime
+        // directory's owner would not do: root can use anyone's.
+        let own = Path::new("/proc/self");
+        let uid = fs::metadata(own).map_err(io_error("inspect", own))?.uid();
         if uid == 0 {
             tracing::warn!("running as root; run detachd and its agents as an unprivileged user");
         }

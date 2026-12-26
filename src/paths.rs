@@ -105,7 +105,7 @@ impl Paths {
 }
 
 /// Creates `dir` with mode `0700`, tightening it if it already exists. Fails if
-/// it belongs to another user (only the owner may change the mode).
+/// it belongs to another user, unless running as root.
 pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     fs::set_permissions(dir, Permissions::from_mode(0o700))
