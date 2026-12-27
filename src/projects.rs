@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::adapters::persistence::{ProjectStoreError, Worker, WorkerError};
+use crate::adapters::persistence::{StoreError, Worker, WorkerError};
 use crate::domain::{AbsolutePath, Access, DomainError, Project, ProjectId, ProjectName, access};
 use crate::ipc::{ProjectInfo, ProjectRequest, Reply};
 use crate::service::with_causes;
@@ -26,7 +26,7 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const CHECKS: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
-enum ProjectError {
+pub(crate) enum ProjectError {
     #[error("the path {} is not absolute", .0.display())]
     Relative(PathBuf),
     #[error("cannot use {} as a directory", .path.display())]
@@ -38,7 +38,7 @@ enum ProjectError {
     #[error(transparent)]
     Name(#[from] DomainError),
     #[error(transparent)]
-    Store(#[from] ProjectStoreError),
+    Store(#[from] StoreError),
     #[error(transparent)]
     Worker(#[from] WorkerError),
 }
@@ -92,7 +92,7 @@ impl Directories {
     /// The canonical form of an existing, readable directory, with every symlink
     /// resolved. Only absolute input is accepted: the daemon's working directory
     /// means nothing to a client.
-    async fn canonical(&self, path: &Path) -> Result<AbsolutePath, ProjectError> {
+    pub(crate) async fn canonical(&self, path: &Path) -> Result<AbsolutePath, ProjectError> {
         if !path.is_absolute() {
             return Err(ProjectError::Relative(path.to_owned()));
         }

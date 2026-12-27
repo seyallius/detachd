@@ -37,7 +37,9 @@ fn main() -> anyhow::Result<ExitCode> {
         },
         Command::Status => {
             let executable = service::current_executable()?;
-            return Ok(match service::status(&paths, &systemd, &executable, out)? {
+            let health = service::status(&paths, &systemd, &executable, out)?;
+            cli::claude_status(|name| std::env::var_os(name), &executable, out)?;
+            return Ok(match health {
                 Health::Running => ExitCode::SUCCESS,
                 Health::NotRunning => ExitCode::from(service::NOT_RUNNING_EXIT),
                 Health::Broken => ExitCode::FAILURE,
@@ -52,6 +54,19 @@ fn main() -> anyhow::Result<ExitCode> {
         }
         Command::Service(ServiceCommand::Remove) => service::remove(&systemd, out)?,
         Command::Project(command) => cli::project(&paths, command, out)?,
+        Command::Session(command) => cli::sessions(&paths, command, out)?,
+        Command::Hooks(command) => {
+            let executable = service::current_executable()?;
+            cli::hooks(command, |name| std::env::var_os(name), &executable, out)?;
+        }
+        Command::Hook { agent } => {
+            let project_dir = std::env::var_os("CLAUDE_PROJECT_DIR");
+            if let Err(error) = cli::hook(&paths, agent, io::stdin().lock(), project_dir) {
+                // One line: the agent shows it to the user.
+                eprintln!("detachd hook: {:#}", anyhow::Error::from(error));
+                return Ok(ExitCode::FAILURE);
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

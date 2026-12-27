@@ -229,7 +229,7 @@ pub fn stop(paths: &Paths, systemd: &Systemd, out: &mut impl Write) -> Result<()
     match ipc::call(&socket, Command::Stop, CALL_TIMEOUT) {
         Ok(Reply::Stopping) => {}
         Ok(Reply::Error(message)) => return Err(LifecycleError::Refused(message)),
-        Ok(Reply::Status(_) | Reply::Projects(_)) => {
+        Ok(_) => {
             return Err(LifecycleError::Refused("unexpected reply".into()));
         }
         Err(CallError::NotRunning { .. }) => {
@@ -268,9 +268,7 @@ fn query(socket: &Path) -> Result<Status, LifecycleError> {
     match ipc::call(socket, Command::Status, CALL_TIMEOUT)? {
         Reply::Status(status) => Ok(status),
         Reply::Error(message) => Err(LifecycleError::Refused(message)),
-        Reply::Stopping | Reply::Projects(_) => {
-            Err(LifecycleError::Refused("unexpected reply".into()))
-        }
+        _ => Err(LifecycleError::Refused("unexpected reply".into())),
     }
 }
 

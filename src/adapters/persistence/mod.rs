@@ -2,9 +2,11 @@
 
 mod migrations;
 mod projects;
+mod sessions;
 mod worker;
 
-pub(crate) use projects::ProjectStoreError;
+pub(crate) use projects::StoreError;
+pub(crate) use sessions::StoredSession;
 pub(crate) use worker::{Worker, WorkerError};
 
 use std::fs::OpenOptions;

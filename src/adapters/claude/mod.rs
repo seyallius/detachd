@@ -3,4 +3,5 @@
 //! verified, are in `docs/claude-code.md`.
 
 pub mod discovery;
+pub mod hook;
 pub mod settings;

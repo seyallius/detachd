@@ -28,6 +28,34 @@ pub enum Command {
     Status,
     Stop,
     Project(ProjectRequest),
+    /// From an agent's hook.
+    TurnCompleted(CompletedTurn),
+    /// List recorded sessions.
+    Sessions,
+}
+
+/// A finished agent turn, stripped of the agent's own payload shape. The daemon
+/// trusts none of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedTurn {
+    pub agent: String,
+    /// The agent's own session id.
+    pub session_id: String,
+    /// Where the agent's session was started.
+    pub start_dir: OsString,
+    /// Where the agent is working now.
+    pub current_dir: OsString,
+}
+
+/// A recorded session as reported by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    /// Detachd's id, distinct from the agent's.
+    pub id: String,
+    pub project: String,
+    pub agent: String,
+    pub native_id: String,
+    pub working_dir: OsString,
 }
 
 /// An operation on the project registry. The daemon validates every field.
@@ -92,6 +120,11 @@ pub enum Reply {
     Stopping,
     /// The projects the request concerned. For `Which`, empty if none.
     Projects(Vec<ProjectInfo>),
+    /// Whether a completed turn's session was recorded. It is not when the
+    /// session is outside the enabled projects, which is ordinary.
+    Noted { recorded: bool },
+    /// The most recently discovered sessions and the number recorded in all.
+    Sessions { newest: Vec<SessionInfo>, total: u64 },
     Error(String),
 }
 

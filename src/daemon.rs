@@ -18,6 +18,7 @@ use crate::adapters::persistence::{Database, DatabaseError, Worker};
 use crate::ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response};
 use crate::paths::{Paths, PathsError, create_private_dir, own_uid};
 use crate::projects::{self, Directories};
+use crate::sessions;
 
 /// Process exit code for "another daemon is running". The service unit does not
 /// restart on it.
@@ -356,6 +357,11 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
             let reply = projects::handle(&context.database, &context.directories, request).await;
             (reply, false)
         }
+        Ok(Command::TurnCompleted(turn)) => {
+            let reply = sessions::record(&context.database, &context.directories, turn).await;
+            (reply, false)
+        }
+        Ok(Command::Sessions) => (sessions::list(&context.database).await, false),
         Err(error) => {
             tracing::debug!(%error, "rejected a request");
             (Reply::Error(error.to_string()), false)
@@ -374,7 +380,7 @@ mod tests {
 
     use super::*;
     use crate::domain::{AbsolutePath, Project, ProjectId, ProjectName};
-    use crate::ipc::{CallError, ProjectRequest};
+    use crate::ipc::{CallError, CompletedTurn, ProjectRequest};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -583,6 +589,36 @@ mod tests {
             panic!("expected projects, got {listed:?}");
         };
         assert_eq!(projects[0].path, work.into_os_string());
+        daemon.stop();
+    }
+
+    #[test]
+    fn a_completed_turn_is_recorded_and_listed_over_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let work = dir.path().canonicalize().unwrap().join("work");
+        fs::create_dir(&work).unwrap();
+        let daemon = start(&paths, WAIT);
+        let add = ProjectRequest::Add {
+            path: work.clone().into(),
+            name: None,
+        };
+        daemon.call(Command::Project(add)).unwrap();
+        let turn = CompletedTurn {
+            agent: "claude".to_owned(),
+            session_id: "native-1".to_owned(),
+            start_dir: work.clone().into(),
+            current_dir: work.into(),
+        };
+
+        let noted = daemon.call(Command::TurnCompleted(turn)).unwrap();
+        let listed = daemon.call(Command::Sessions).unwrap();
+
+        assert_eq!(noted, Reply::Noted { recorded: true });
+        let Reply::Sessions { newest, total: 1 } = listed else {
+            panic!("expected one session, got {listed:?}");
+        };
+        assert_eq!(newest[0].native_id, "native-1");
         daemon.stop();
     }
 
