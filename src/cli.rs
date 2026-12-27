@@ -179,9 +179,11 @@ pub fn project(
     })?;
     match reply {
         Reply::Projects(projects) => Ok(report(&action, &projects, out)?),
-        // What a daemon from before this command replies.
+        // What a daemon from before this request replies.
         Reply::Error(message) if message == "malformed message" => Err(ProjectCliError::Refused(
-            "the running daemon does not understand this; run `detachd restart`".to_owned(),
+            "the running daemon is older than this command and does not support it; restart it \
+             with `detachd restart`, or `detachd stop` it and start it again"
+                .to_owned(),
         )),
         Reply::Error(message) => Err(ProjectCliError::Refused(message)),
         Reply::Status(_) | Reply::Stopping => {
@@ -288,6 +290,8 @@ pub fn init(paths: &Paths, out: &mut impl Write) -> Result<(), InitError> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
     use std::path::Path;
 
     use super::*;
@@ -347,6 +351,35 @@ mod tests {
         report(&Action::Which("/x".into()), &[], &mut out).unwrap();
 
         assert_eq!(out, b"/x is not in a registered project.\n");
+    }
+
+    #[test]
+    fn an_older_daemon_is_answered_with_how_to_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = OsString::from(dir.path());
+        let paths = Paths::resolve(|_| Some(base.clone())).unwrap();
+        std::fs::create_dir(paths.runtime_dir().unwrap()).unwrap();
+        let listener = UnixListener::bind(paths.socket_file().unwrap()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut request = vec![0; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut request).unwrap();
+            // Byte for byte what a Milestone 2 daemon answers to `project`.
+            let reply = br#"{"version":1,"reply":{"error":"malformed message"}}"#;
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(reply).unwrap();
+        });
+
+        let result = project(&paths, ProjectCommand::List, &mut Vec::new());
+
+        server.join().unwrap();
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("`detachd restart`"), "{message}");
+        assert!(message.contains("`detachd stop`"), "{message}");
     }
 
     #[test]

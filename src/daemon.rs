@@ -630,6 +630,9 @@ mod tests {
 
         assert!(error_of(&daemon.raw(&u32::MAX.to_be_bytes())).contains("outside"));
         assert!(error_of(&daemon.raw(&framed(b"junk"))).contains("malformed"));
+        // A newer client recognises an older daemon by exactly this reply.
+        let unknown = framed(br#"{"version":1,"command":{"teleport":{}}}"#);
+        assert_eq!(error_of(&daemon.raw(&unknown)), "malformed message");
         let future = framed(br#"{"version":9,"command":"stop"}"#);
         assert!(error_of(&daemon.raw(&future)).contains("version 9"));
         // Truncated: the header promises more than is sent.
