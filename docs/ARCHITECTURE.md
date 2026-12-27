@@ -63,7 +63,7 @@ Implemented in Milestone 2 (pending verification):
 - One request and one response per connection, each a big-endian `u32` length plus at most 64 KiB of JSON carrying a protocol version. Requests are `status` and `stop`. At most 32 connections, each bounded to 5 s.
 - SIGTERM, SIGINT or a `stop` request stops accepting, drains connections for up to 5 s, then removes the socket. The CLI client is synchronous.
 - `detachd service install|remove` manages `$XDG_CONFIG_HOME/systemd/user/detachd.service`, pinning the installing shell's XDG config and data directories. Only a unit carrying Detachd's marker is replaced or removed. `start` and `restart` confirm readiness over IPC; `stop` also stops a foreground daemon. Lingering is explained, never changed.
-- The daemon refuses to run with effective UID 0, before touching anything, and so do `service install`, `start` and `restart`. `status`, `stop` and `service remove` still work, for cleanup. There is no override.
+- The daemon refuses to run with effective UID 0, before touching anything, and so do `service install`, `start` and `restart`. The root check does not block `status`, `stop` or `service remove`, though `status` and `stop` still need a runtime directory owned by the caller. There is no override.
 
 ## 4. Concurrency and execution lifecycle
 
