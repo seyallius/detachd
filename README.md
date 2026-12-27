@@ -33,3 +33,19 @@ detachd project disable <name>
 detachd project enable <name>
 detachd project remove <name>                # keeps the files
 ```
+
+## Claude Code
+
+Detachd learns about your sessions from a hook it adds to your Claude Code user
+settings, leaving everything else there as it was. A session is recorded after
+a turn, if it was started inside an enabled project.
+
+```sh
+detachd hooks install     # safe to repeat; run again if detachd moves
+detachd status            # hook state and the Claude Code found on PATH
+detachd session list      # the most recently discovered sessions
+detachd hooks remove
+```
+
+Remove the hook before deleting the `detachd` executable. See
+[Claude Code integration](docs/claude-code.md) for what is and is not verified.

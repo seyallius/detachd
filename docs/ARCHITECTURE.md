@@ -1,6 +1,6 @@
 # Detachd — Architecture
 
-Status: approved architectural direction; the project is under development. Milestones 1 (foundation) and 2 (daemon and local communication) are implemented and verified. Milestone 3 is in progress: project registration is implemented and verified; the agent integration is not. Everything else is intended design, not yet implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
+Status: approved architectural direction; the project is under development. Milestones 1 (foundation) and 2 (daemon and local communication) are implemented and verified. Milestone 3 is in progress: project registration is implemented and verified; the Claude Code integration is implemented but not yet verified. Everything else is intended design, not yet implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
 
 ## 1. Architectural approach
 
@@ -52,7 +52,7 @@ Conceptual relationships only; exact schema is deferred. Use stable identifiers 
 
 ## 3. Process architecture and IPC
 
-The same binary supports daemon, CLI and hook invocations. The daemon owns normal runtime state mutations. CLI and hook invocations communicate via a Unix domain socket under the user's runtime directory. No TCP listener or HTTP server is needed. Use length-prefixed JSON for v1. Protect the socket and validate requests; frame size limits, protocol versioning, peer identity checks and timeout behavior are proposed implementation safeguards. Installation, setup and recovery must work without a running daemon. Define durable hook buffering or explicit failure behavior before relying on hook delivery.
+The same binary supports daemon, CLI and hook invocations. The daemon owns normal runtime state mutations. CLI and hook invocations communicate via a Unix domain socket under the user's runtime directory. No TCP listener or HTTP server is needed. Use length-prefixed JSON for v1. Protect the socket and validate requests; frame size limits, protocol versioning, peer identity checks and timeout behavior are proposed implementation safeguards. Installation, setup and recovery must work without a running daemon. Hook events are not buffered yet; define that or an explicit failure behavior before relying on delivery.
 
 Systemd user service supervises the daemon; foreground operation is independent. Enforce single instance even outside systemd. On shutdown stop accepting new work and coordinate running subprocesses, persistence and delivery. Exact drain/termination policy is open. Privileged executable replacement/removal must be narrowly scoped and authorized; never elevate the daemon.
 
@@ -63,7 +63,8 @@ Implemented in Milestone 3 so far:
 - Project directories are checked on Tokio's blocking pool, never on the database thread, at most 16 at a time and with a 2 s wait per round. A check cannot be cancelled: after the wait the request carries on (the project reads as unavailable, or `add` and `which` fail having changed nothing) while the thread stays busy until the kernel returns. Sixteen stuck checks, from repeated requests or one `list` with that many projects on a dead mount, use up the limit: until it answers, healthy projects can read as unavailable and `add` and `which` fail even for healthy directories. Database work is unaffected.
 - The daemon leaves its runtime without waiting for such checks. This does not make shutdown bounded: the database thread is still joined without a limit, and a thread in uninterruptible kernel I/O can delay process exit.
 - A directory is owned by its deepest registered ancestor, matched by path component. A disabled owner does not fall back to an enabled parent.
-- The IPC additions are new `project` requests and a `projects` reply; the protocol version is unchanged. A reply that exceeds one frame is reported as an error.
+- The IPC additions are the `project`, `turn_completed` and `sessions` requests with their replies; the protocol version is unchanged. A reply that exceeds one frame is reported as an error.
+- `detachd hook claude` turns a `Stop` payload into an agent-neutral completed turn; only `adapters/claude/` knows Claude's shapes. The daemon authorizes the session's starting directory, ignores it while the agent is in a disabled project, and records it in one database job. Details and evidence: [Claude Code integration](claude-code.md).
 
 Implemented in Milestone 2:
 
@@ -99,7 +100,9 @@ Execution state and notification delivery state are separate. Persist accepted p
 | MessagingProvider | Receive updates, send responses, acknowledge requests, expose provider capabilities. |
 | ServiceManager | Register/start/stop/inspect/remove OS service. |
 
-`ServiceManager` is not yet a trait: `adapters/systemd.rs` is the only implementation and callers use it directly, with `systemctl` injected for tests. Introduce the trait with a second service manager. Persistence has a clear boundary without requiring a repository trait for every table. Compile-time adapters are sufficient. Keep provider formatting and native agent event shapes outside core policy. Adding Codex or Discord should mostly involve adapters; streaming, workspace registration and new platform capabilities may legitimately change core contracts.
+Neither `AgentAdapter` nor `ServiceManager` is a trait yet. `adapters/claude/` is the only agent and is called directly; the boundary is the agent-neutral message it produces.
+
+`adapters/systemd.rs` is the only service manager and callers use it directly, with `systemctl` injected for tests. Introduce each trait with a second implementation. Persistence has a clear boundary without requiring a repository trait for every table. Compile-time adapters are sufficient. Keep provider formatting and native agent event shapes outside core policy. Adding Codex or Discord should mostly involve adapters; streaming, workspace registration and new platform capabilities may legitimately change core contracts.
 
 ## 6. Storage and recovery
 
@@ -145,7 +148,7 @@ detachd/
   migrations/
 ```
 
-Illustrative layout; create modules when needed, not empty scaffolding. Follow existing repository conventions once established. Established so far: `src/{cli,config,daemon,ipc,logging,paths,projects,service}.rs`, `src/domain/`, `src/adapters/persistence/`, `src/adapters/systemd.rs`, `migrations/` and integration tests in `tests/`; `config` and `platform` grow into directories when they have more than one concern.
+Illustrative layout; create modules when needed, not empty scaffolding. Follow existing repository conventions once established. Established so far: `src/{cli,config,daemon,ipc,logging,paths,projects,service,sessions}.rs`, `src/domain/`, `src/adapters/{claude,persistence}/`, `src/adapters/systemd.rs`, `migrations/` and integration tests in `tests/`; `config` and `platform` grow into directories when they have more than one concern.
 
 ## 8. Candidate dependencies
 
