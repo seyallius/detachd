@@ -103,3 +103,9 @@ Add a skill only for a concrete, recurring need, and record it in this table.
 - At a session boundary, leave the tree in a describable state: say what is done and verified, what is in progress, what is next, and what is blocked or assumed. Distinguish verified facts from assumptions.
 - Handoff documents are written to the OS temp directory and are not durable: copy one somewhere safe if the next session may not start soon. They reference docs, issues and commits by path instead of copying them, and never contain secrets.
 - A receiving agent re-checks `git status`, branch and test state before trusting a handoff.
+
+### Compacting the conversation
+
+When the user asks to compact the conversation (or similar: "let's compact", "free some context"), you can't run the compaction command yourself. Give them your CLI's command (e.g. `/compact` or `/compress`) with instructions for the summary, as one block ready to paste. If the command takes no instructions, give the bare command, then the instructions as a second block to paste right after compacting.
+
+The instructions say what must be kept for the work to go on: the milestone or task, branch and worktree, the spec/plan files by path, settled decisions with their reasons, what is built and committed (hashes) and what is next, open questions, and anything already ruled out so it isn't redone. Leave out what those files or `git log` already hold in full.
