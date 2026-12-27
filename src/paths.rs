@@ -20,9 +20,13 @@ pub enum PathsError {
     /// Neither an absolute `XDG_*` directory nor an absolute `HOME` is available.
     #[error("cannot locate the home directory; set HOME to an absolute path")]
     NoHome,
-    #[error("XDG_RUNTIME_DIR is not set to an absolute path; {RUNTIME_DIR_HINT}")]
+    #[error("XDG_RUNTIME_DIR is not set to an absolute path; {hint}", hint = RUNTIME_DIR_HINT)]
     NoRuntimeDir,
-    #[error("XDG_RUNTIME_DIR ({}) {problem}; {RUNTIME_DIR_HINT}", .path.display())]
+    #[error(
+        "XDG_RUNTIME_DIR ({}) {problem}; {hint}",
+        .path.display(),
+        hint = RUNTIME_DIR_HINT
+    )]
     BadRuntimeDir { path: PathBuf, problem: String },
     #[error("cannot determine the current user")]
     Identity(#[source] io::Error),
