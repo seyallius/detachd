@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stand-in for tests: answers `--version` like Claude Code.
+echo "2.1.358 (Claude Code)"

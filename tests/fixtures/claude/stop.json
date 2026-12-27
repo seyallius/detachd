@@ -1,0 +1,19 @@
+{
+  "session_id": "dfb32d70-8f4b-4c6d-85e6-48a9253a16c6",
+  "transcript_path": "/home/owner/.claude/projects/-home-owner-project/dfb32d70-8f4b-4c6d-85e6-48a9253a16c6.jsonl",
+  "cwd": "/home/owner/project",
+  "prompt_id": "f2c13852-1456-41b0-aee8-7174818f46bb",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-opus-5-6",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Hello from the mock.",
+  "background_tasks": [],
+  "session_crons": []
+}
