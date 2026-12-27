@@ -22,7 +22,7 @@ Exit: daemon can be managed locally, with no root runtime or TCP listener. Verif
 
 ## Milestone 3 — Project and agent integration
 
-- [ ] Implement project registration, naming, enable/disable and canonical path matching.
+- [x] Implement project registration, naming, enable/disable and canonical path matching.
 - [ ] Discover and validate Claude Code.
 - [ ] Install/remove owned hooks without disturbing existing settings.
 - [ ] Normalize agent events and persist discovered sessions.
@@ -57,6 +57,7 @@ Exit: original prototype workflow works end to end in Rust, plus remote creation
 - [ ] Handle uncertain executions without blind replay; define safe session reconciliation.
 - [ ] Verify cancellation, timeouts and subprocess cleanup.
 - [ ] Test permission boundaries, owner checks, path revalidation and credential redaction.
+- [ ] Test project directory checks against a really stalled filesystem (only simulated so far).
 - [ ] Verify native CLI overlap policy and document remaining limitations.
 - [ ] Measure idle CPU/memory and processing latency; optimize only where evidence warrants.
 
