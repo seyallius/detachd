@@ -20,6 +20,12 @@ real model, or on another version, is not covered.
   inside a disabled one. Detachd keeps its own id beside Claude's.
 - The hook prints nothing on standard output, never exits 2, and waits at most
   3 s per step for the daemon. With no daemon it does nothing.
+- Both directories are resolved on disk. If either cannot be, for instance
+  because the agent deleted the one it was in, nothing is recorded and Claude
+  Code shows a hook error (exit 1).
+- On a stalled filesystem the two checks can take up to 4 s, longer than the
+  hook waits: it reports the daemon as unresponsive although the daemon may
+  still finish.
 
 Only `Stop` is hooked. `SessionStart` fires for sessions that never have a turn,
 which would pin their projects (a project with sessions cannot be removed), and
