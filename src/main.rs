@@ -51,6 +51,7 @@ fn main() -> anyhow::Result<ExitCode> {
             service::install(&paths, &systemd, &executable, out)?;
         }
         Command::Service(ServiceCommand::Remove) => service::remove(&systemd, out)?,
+        Command::Project(command) => cli::project(&paths, command, out)?,
     }
     Ok(ExitCode::SUCCESS)
 }

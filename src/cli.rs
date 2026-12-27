@@ -1,13 +1,18 @@
 //! Command-line interface: argument definitions and command implementations.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
 use crate::adapters::persistence::{Database, DatabaseError};
+use crate::domain::ProjectName;
+use crate::ipc::{self, CallError, ProjectInfo, ProjectRequest, Reply};
 use crate::logging::LogLevel;
-use crate::paths::Paths;
+use crate::paths::{Paths, PathsError};
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Local-first remote companion for terminal AI coding agents.
 #[derive(Debug, Parser)]
@@ -38,6 +43,41 @@ pub enum Command {
     /// Manage the systemd user service.
     #[command(subcommand)]
     Service(ServiceCommand),
+    /// Manage the directories authorized for remote work (needs the daemon).
+    #[command(subcommand)]
+    Project(ProjectCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    /// Register a directory.
+    Add {
+        /// Defaults to the current directory.
+        path: Option<PathBuf>,
+        /// Defaults to the directory's name.
+        #[arg(long)]
+        name: Option<ProjectName>,
+    },
+    /// List registered projects.
+    List,
+    /// Show one project.
+    Info { name: ProjectName },
+    /// Show which project, if any, owns a directory.
+    Which {
+        /// Defaults to the current directory.
+        path: Option<PathBuf>,
+    },
+    /// Change a project's name.
+    Rename {
+        name: ProjectName,
+        new_name: ProjectName,
+    },
+    /// Allow remote work in a project again.
+    Enable { name: ProjectName },
+    /// Forbid remote work in a project without unregistering it.
+    Disable { name: ProjectName },
+    /// Unregister a project; its files are not touched.
+    Remove { name: ProjectName },
 }
 
 #[derive(Debug, Subcommand)]
@@ -63,6 +103,151 @@ impl Command {
             Self::Start | Self::Restart | Self::Service(ServiceCommand::Install)
         )
     }
+}
+
+/// Failure of a `detachd project` command.
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectCliError {
+    #[error(transparent)]
+    Paths(#[from] PathsError),
+    #[error("cannot resolve the path {}", .path.display())]
+    Path { path: PathBuf, source: io::Error },
+    #[error("the daemon is not running; run `detachd start` (or `detachd run`) first")]
+    NotRunning,
+    #[error(transparent)]
+    Daemon(CallError),
+    #[error("{0}")]
+    Refused(String),
+    #[error("cannot write output")]
+    Output(#[from] io::Error),
+}
+
+/// Asks the running daemon to carry out `command` and reports the outcome.
+///
+/// A timeout does not mean nothing happened: check with `project list`.
+pub fn project(
+    paths: &Paths,
+    command: ProjectCommand,
+    out: &mut impl Write,
+) -> Result<(), ProjectCliError> {
+    let dir = |path: Option<PathBuf>| {
+        // Only this process knows what a relative path is relative to.
+        let path = path.unwrap_or_else(|| ".".into());
+        match std::path::absolute(&path) {
+            Ok(absolute) => Ok(absolute.into_os_string()),
+            Err(source) => Err(ProjectCliError::Path { path, source }),
+        }
+    };
+    let text = |name: &ProjectName| name.as_str().to_owned();
+    let (request, action) = match command {
+        ProjectCommand::Add { path, name } => (
+            ProjectRequest::Add {
+                path: dir(path)?,
+                name: name.as_ref().map(text),
+            },
+            Action::Added,
+        ),
+        ProjectCommand::List => (ProjectRequest::List, Action::List),
+        ProjectCommand::Info { name } => {
+            (ProjectRequest::Info { name: text(&name) }, Action::Info)
+        }
+        ProjectCommand::Which { path } => {
+            let path = dir(path)?;
+            (
+                ProjectRequest::Which { path: path.clone() },
+                Action::Which(path.into()),
+            )
+        }
+        ProjectCommand::Rename { name, new_name } => (
+            ProjectRequest::Rename {
+                name: text(&name),
+                new_name: text(&new_name),
+            },
+            Action::Renamed,
+        ),
+        ProjectCommand::Enable { name } => set_enabled(text(&name), true),
+        ProjectCommand::Disable { name } => set_enabled(text(&name), false),
+        ProjectCommand::Remove { name } => (
+            ProjectRequest::Remove { name: text(&name) },
+            Action::Removed,
+        ),
+    };
+
+    let socket = paths.socket_file()?;
+    let request = ipc::Command::Project(request);
+    let reply = ipc::call(&socket, request, CALL_TIMEOUT).map_err(|error| match error {
+        CallError::NotRunning { .. } => ProjectCliError::NotRunning,
+        other => ProjectCliError::Daemon(other),
+    })?;
+    match reply {
+        Reply::Projects(projects) => Ok(report(&action, &projects, out)?),
+        // What a daemon from before this command replies.
+        Reply::Error(message) if message == "malformed message" => Err(ProjectCliError::Refused(
+            "the running daemon does not understand this; run `detachd restart`".to_owned(),
+        )),
+        Reply::Error(message) => Err(ProjectCliError::Refused(message)),
+        Reply::Status(_) | Reply::Stopping => {
+            Err(ProjectCliError::Refused("unexpected reply".to_owned()))
+        }
+    }
+}
+
+/// How to describe the projects in a reply.
+enum Action {
+    Added,
+    List,
+    Info,
+    Which(PathBuf),
+    Renamed,
+    Enabled,
+    Removed,
+}
+
+fn set_enabled(name: String, enabled: bool) -> (ProjectRequest, Action) {
+    let request = ProjectRequest::SetEnabled { name, enabled };
+    (request, Action::Enabled)
+}
+
+fn report(action: &Action, projects: &[ProjectInfo], out: &mut impl Write) -> io::Result<()> {
+    if projects.is_empty() {
+        return match action {
+            Action::Which(dir) => {
+                writeln!(out, "{} is not in a registered project.", dir.display())
+            }
+            _ => writeln!(out, "No projects. Add one with `detachd project add`."),
+        };
+    }
+    for project in projects {
+        let name = &project.name;
+        let path = Path::new(&project.path).display();
+        let state = if project.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let missing = if project.available {
+            ""
+        } else {
+            ", unavailable"
+        };
+        match action {
+            Action::Added => writeln!(out, "Added project {name}: {path}")?,
+            Action::List => writeln!(out, "{name}  {state}{missing}  {path}")?,
+            Action::Info => writeln!(
+                out,
+                "Name:  {name}\nPath:  {path}\nState: {state}{missing}"
+            )?,
+            Action::Which(dir) => writeln!(
+                out,
+                "{} belongs to project {name} ({state}{missing}): {path}",
+                dir.display()
+            )?,
+            Action::Renamed => writeln!(out, "Renamed to {name}.")?,
+            Action::Enabled => writeln!(out, "Project {name} is {state}{missing}.")?,
+            Action::Removed => writeln!(out, "Removed project {name}. Its files were kept.")?,
+        }
+    }
+    Ok(())
 }
 
 /// Failure of `detachd init`.
@@ -151,6 +336,33 @@ mod tests {
     fn rejects_an_invalid_level_and_a_missing_command() {
         assert!(parse(&["detachd", "--log-level", "loud", "init"]).is_err());
         assert!(parse(&["detachd"]).is_err());
+    }
+
+    #[test]
+    fn project_names_are_checked_while_parsing() {
+        assert!(parse(&["detachd", "project", "disable", "my-app"]).is_ok());
+        assert!(parse(&["detachd", "project", "add", "/x", "--name", "a b"]).is_err());
+        assert!(parse(&["detachd", "project", "remove", "../x"]).is_err());
+    }
+
+    #[test]
+    fn which_reports_an_unregistered_directory() {
+        let mut out = Vec::new();
+
+        report(&Action::Which("/x".into()), &[], &mut out).unwrap();
+
+        assert_eq!(out, b"/x is not in a registered project.\n");
+    }
+
+    #[test]
+    fn project_commands_need_a_running_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = OsString::from(dir.path());
+        let paths = Paths::resolve(|_| Some(base.clone())).unwrap();
+
+        let result = project(&paths, ProjectCommand::List, &mut Vec::new());
+
+        assert!(matches!(result, Err(ProjectCliError::NotRunning)));
     }
 
     #[test]

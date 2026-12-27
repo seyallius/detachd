@@ -56,11 +56,18 @@ The same binary supports daemon, CLI and hook invocations. The daemon owns norma
 
 Systemd user service supervises the daemon; foreground operation is independent. Enforce single instance even outside systemd. On shutdown stop accepting new work and coordinate running subprocesses, persistence and delivery. Exact drain/termination policy is open. Privileged executable replacement/removal must be narrowly scoped and authorized; never elevate the daemon.
 
+Implemented in Milestone 3, pending verification:
+
+- `detachd project ...` commands go to the daemon over IPC and need it running; there is no direct database path. This is narrower than "maintenance works without a daemon", which covers installation, setup and recovery.
+- The client only makes paths absolute. The daemon canonicalizes them, checks for a readable directory and validates names. Stored paths are canonical; one that no longer resolves to itself is shown as unavailable.
+- A directory is owned by its deepest registered ancestor, matched by path component. A disabled owner does not fall back to an enabled parent.
+- The IPC additions are new `project` requests and a `projects` reply; the protocol version is unchanged. A reply that exceeds one frame is reported as an error.
+
 Implemented in Milestone 2:
 
 - `detachd run` is the foreground daemon on a current-thread Tokio runtime. Exclusive `flock`s on `$XDG_RUNTIME_DIR/detachd/socket.lock` and `<data dir>/database.lock` enforce one instance per socket and database; the files are never deleted. A second instance exits with code 75.
 - The socket is `$XDG_RUNTIME_DIR/detachd/daemon.sock` (directory `0700`, socket `0600`); `XDG_RUNTIME_DIR` is required, with no fallback; it must already be a directory owned by the user, and is never created. A dead socket is replaced; anything else at that path is left alone. Peers must have the daemon's UID.
-- One request and one response per connection, each a big-endian `u32` length plus at most 64 KiB of JSON carrying a protocol version. Requests are `status` and `stop`. At most 32 connections, each bounded to 5 s.
+- One request and one response per connection, each a big-endian `u32` length plus at most 64 KiB of JSON carrying a protocol version. Requests were `status` and `stop` (Milestone 3 adds project requests). At most 32 connections, each bounded to 5 s.
 - SIGTERM, SIGINT or a `stop` request stops accepting, drains connections for up to 5 s, then removes the socket. The CLI client is synchronous.
 - `detachd service install|remove` manages `$XDG_CONFIG_HOME/systemd/user/detachd.service`, pinning the installing shell's XDG config and data directories. Only a unit carrying Detachd's marker is replaced or removed. `start` and `restart` confirm readiness over IPC; `stop` also stops a foreground daemon. Lingering is explained, never changed.
 - The daemon refuses to run with effective UID 0, before touching anything, and so do `service install`, `start` and `restart`. The root check does not block `status`, `stop` or `service remove`, though `status` and `stop` still need a runtime directory owned by the caller. There is no override.
@@ -108,7 +115,7 @@ Implemented so far (Milestone 1):
 - Migrations are `migrations/NNNN_*.sql`, embedded at build time and tracked in `PRAGMA user_version`. Each runs in one immediate transaction together with its version bump, so concurrent processes cannot double-apply. A database from a newer build is refused. Shipped migrations are append-only.
 - Migration `0001` creates the four ER entities and enforces identity invariants in the schema: native session ids unique per agent, one session per `(provider instance, conversation, message)`, at most one `running` execution per session, FIFO `sequence`, case-insensitive unique project names, `RESTRICT` foreign keys, and paths stored as `BLOB` so non-UTF-8 paths are preserved. Removal semantics for projects with sessions are deferred to Milestone 3.
 - Connections enable WAL (verified after setting it), foreign keys and a busy timeout; `synchronous` keeps SQLite's default (`FULL`) so a committed acceptance survives power loss.
-- The daemon opens and migrates the database before serving and issues no further queries yet, so the dedicated database worker is deferred to Milestone 3, its first async consumer.
+- The daemon opens and migrates the database before serving. In Milestone 3 (pending verification) it then hands it to one dedicated thread that runs queued jobs in order, including the filesystem checks of project requests. Removing a project that has sessions is refused; the final removal semantics are still open.
 
 ## 7. Project layout
 
@@ -136,7 +143,7 @@ detachd/
   migrations/
 ```
 
-Illustrative layout; create modules when needed, not empty scaffolding. Follow existing repository conventions once established. Established so far: `src/{cli,config,daemon,ipc,logging,paths,service}.rs`, `src/domain/`, `src/adapters/persistence/`, `src/adapters/systemd.rs`, `migrations/` and integration tests in `tests/`; `config` and `platform` grow into directories when they have more than one concern.
+Illustrative layout; create modules when needed, not empty scaffolding. Follow existing repository conventions once established. Established so far: `src/{cli,config,daemon,ipc,logging,paths,projects,service}.rs`, `src/domain/`, `src/adapters/persistence/`, `src/adapters/systemd.rs`, `migrations/` and integration tests in `tests/`; `config` and `platform` grow into directories when they have more than one concern.
 
 ## 8. Candidate dependencies
 
