@@ -40,10 +40,7 @@ pub(crate) fn handle(database: &mut Database, request: ProjectRequest) -> Reply 
 
 /// The projects a request concerns: all of them for `List`, none for a `Which`
 /// that matches nothing, otherwise exactly one.
-fn execute(
-    database: &mut Database,
-    request: ProjectRequest,
-) -> Result<Vec<Project>, ProjectError> {
+fn execute(database: &mut Database, request: ProjectRequest) -> Result<Vec<Project>, ProjectError> {
     let project = match request {
         ProjectRequest::List => return Ok(database.projects()?),
         ProjectRequest::Which { path } => {
@@ -298,7 +295,10 @@ mod tests {
         symlink(target, swapped).unwrap();
 
         let listed = projects(fixture.send(ProjectRequest::List));
-        assert!(listed.iter().all(|project| !project.available), "{listed:?}");
+        assert!(
+            listed.iter().all(|project| !project.available),
+            "{listed:?}"
+        );
     }
 
     #[test]
@@ -307,7 +307,11 @@ mod tests {
         // Children first, so no foreign key objects.
         let drop_all = "DROP TABLE message_mappings; DROP TABLE executions; \
                         DROP TABLE sessions; DROP TABLE projects;";
-        fixture.database.connection().execute_batch(drop_all).unwrap();
+        fixture
+            .database
+            .connection()
+            .execute_batch(drop_all)
+            .unwrap();
 
         let message = error(fixture.send(ProjectRequest::List));
 

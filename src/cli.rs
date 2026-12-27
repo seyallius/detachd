@@ -148,9 +148,7 @@ pub fn project(
             Action::Added,
         ),
         ProjectCommand::List => (ProjectRequest::List, Action::List),
-        ProjectCommand::Info { name } => {
-            (ProjectRequest::Info { name: text(&name) }, Action::Info)
-        }
+        ProjectCommand::Info { name } => (ProjectRequest::Info { name: text(&name) }, Action::Info),
         ProjectCommand::Which { path } => {
             let path = dir(path)?;
             (
@@ -233,10 +231,7 @@ fn report(action: &Action, projects: &[ProjectInfo], out: &mut impl Write) -> io
         match action {
             Action::Added => writeln!(out, "Added project {name}: {path}")?,
             Action::List => writeln!(out, "{name}  {state}{missing}  {path}")?,
-            Action::Info => writeln!(
-                out,
-                "Name:  {name}\nPath:  {path}\nState: {state}{missing}"
-            )?,
+            Action::Info => writeln!(out, "Name:  {name}\nPath:  {path}\nState: {state}{missing}")?,
             Action::Which(dir) => writeln!(
                 out,
                 "{} belongs to project {name} ({state}{missing}): {path}",

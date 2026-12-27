@@ -117,7 +117,11 @@ mod tests {
         let projects = [app.clone()];
 
         for dir in ["/w/app", "/w/app/src/deep"] {
-            assert_eq!(access_to(&projects, dir), Access::Allowed(app.clone()), "{dir}");
+            assert_eq!(
+                access_to(&projects, dir),
+                Access::Allowed(app.clone()),
+                "{dir}"
+            );
         }
         // A shared string prefix is not an ancestor.
         for dir in ["/w/app2", "/w/ap", "/w", "/other"] {
@@ -130,7 +134,10 @@ mod tests {
         let outer = project("/w", true);
         let inner = project("/w/app", true);
 
-        for projects in [[outer.clone(), inner.clone()], [inner.clone(), outer.clone()]] {
+        for projects in [
+            [outer.clone(), inner.clone()],
+            [inner.clone(), outer.clone()],
+        ] {
             let owner = access_to(&projects, "/w/app/src");
             assert_eq!(owner, Access::Allowed(inner.clone()));
             let sibling = access_to(&projects, "/w/other");

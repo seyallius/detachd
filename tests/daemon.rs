@@ -158,7 +158,10 @@ fn a_relative_path_is_resolved_where_the_command_runs() {
     assert_eq!(added, format!("Added project app: {}\n", app.display()));
 
     let owner = project(&app.join("src"), &["which"]);
-    assert!(owner.contains("belongs to project app (enabled)"), "{owner}");
+    assert!(
+        owner.contains("belongs to project app (enabled)"),
+        "{owner}"
+    );
 
     project(&app, &["disable", "APP"]);
     let listed = project(&app, &["list"]);
