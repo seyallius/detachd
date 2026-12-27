@@ -19,7 +19,7 @@ pub use id::{
 };
 pub use message::{MessageKey, MessageMapping};
 pub use path::AbsolutePath;
-pub use project::{Project, ProjectName};
+pub use project::{Access, Project, ProjectName, access};
 pub use session::{AgentKind, NativeSession, Session};
 
 /// A value that violates a domain invariant.
