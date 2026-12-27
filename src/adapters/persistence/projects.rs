@@ -217,7 +217,9 @@ mod tests {
         let same_path = db.add_project(&project("other", "/a"));
 
         assert!(matches!(same_name, Err(ProjectStoreError::NameTaken(_))));
-        assert!(matches!(same_path, Err(ProjectStoreError::PathTaken(taken)) if taken == name("demo")));
+        assert!(
+            matches!(same_path, Err(ProjectStoreError::PathTaken(taken)) if taken == name("demo"))
+        );
         assert_eq!(db.projects().unwrap().len(), 1);
     }
 
