@@ -1,6 +1,7 @@
 //! SQLite persistence adapter (Linux).
 
 mod migrations;
+mod projects;
 
 use std::fs::OpenOptions;
 use std::io;
