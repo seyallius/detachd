@@ -69,8 +69,15 @@ Run the tests as a non-root user: the daemon refuses root, so its tests fail the
 
 - Search with `rg`, not `grep -r`.
 - Read the real code before editing; keep roadmap checkboxes and docs in sync with verified reality.
-- Do not commit, push, install global tools or change global agent configuration without user approval.
-- Work on a branch, not `main`, once implementation starts.
+- Do not install global tools or change global agent configuration without user approval.
+
+## Git workflow
+
+- One feature branch (`feat/milestone-<n>-<name>`) and one pull request per milestone. Never commit to `main`.
+- A milestone is verified, approved and merged into `main` before the next milestone's branch exists. Create that branch from the updated `main`, never from another milestone branch.
+- Commit small, focused changes on the milestone branch without asking.
+- Never push. The user pushes, opens pull requests and merges.
+- Do not merge, rebase, delete branches or rewrite history unless the user asks.
 
 ## Commits
 
