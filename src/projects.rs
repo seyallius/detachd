@@ -49,9 +49,9 @@ enum ProjectError {
 /// `patience`, but the thread keeps its permit until the kernel returns, which
 /// bounds how many can be stuck.
 ///
-/// shortcut: repeated requests against a dead mount can use every permit, after
-/// which all directories read as unavailable until it answers; track stuck paths
-/// if that is ever hit.
+/// shortcut: stuck checks against a dead mount (repeated requests, or many
+/// projects on it) can use every permit, after which healthy directories read as
+/// unavailable too until it answers; track stuck paths if that is ever hit.
 #[derive(Clone)]
 pub(crate) struct Directories {
     /// Replaced in tests, which cannot create a hung mount.
