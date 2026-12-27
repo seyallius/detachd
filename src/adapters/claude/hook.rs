@@ -109,7 +109,10 @@ mod tests {
     fn unusable_payloads_are_rejected() {
         for payload in ["", "not json", "[]", "{}", r#"{"hook_event_name":"Stop"}"#] {
             let result = read(payload);
-            assert!(matches!(result, Err(PayloadError::Malformed(_))), "{payload}");
+            assert!(
+                matches!(result, Err(PayloadError::Malformed(_))),
+                "{payload}"
+            );
         }
     }
 
@@ -126,7 +129,10 @@ mod tests {
     fn a_stop_without_the_project_directory_is_rejected() {
         for project_dir in [None, Some(OsString::new())] {
             let result = completed_turn(STOP.as_bytes(), project_dir);
-            assert!(matches!(result, Err(PayloadError::NoProjectDir)), "{result:?}");
+            assert!(
+                matches!(result, Err(PayloadError::NoProjectDir)),
+                "{result:?}"
+            );
         }
     }
 }

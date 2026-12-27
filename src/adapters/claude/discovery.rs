@@ -97,7 +97,10 @@ fn version_output(path: &Path, patience: Duration) -> Result<String, DiscoveryEr
     // would stall this; `--version` starts none.
     let mut output = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        stdout.take(MAX_OUTPUT).read_to_end(&mut output).map_err(run)?;
+        stdout
+            .take(MAX_OUTPUT)
+            .read_to_end(&mut output)
+            .map_err(run)?;
     }
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
@@ -135,14 +138,22 @@ mod tests {
 
         for search in [None, Some(empty.path()), Some(not_executable.path())] {
             let result = discover(search.map(Path::as_os_str), PATIENCE);
-            assert!(matches!(result, Err(DiscoveryError::NotFound)), "{result:?}");
+            assert!(
+                matches!(result, Err(DiscoveryError::NotFound)),
+                "{result:?}"
+            );
         }
     }
 
     #[test]
     fn recognises_only_claude_codes_version_line() {
         assert_eq!(parse_version("2.1.358 (Claude Code)\n"), Some("2.1.358"));
-        for output in ["", "2.1.358\n", "claude 2.1 (Claude Code)", " (Claude Code)"] {
+        for output in [
+            "",
+            "2.1.358\n",
+            "claude 2.1 (Claude Code)",
+            " (Claude Code)",
+        ] {
             assert_eq!(parse_version(output), None, "{output:?}");
         }
     }

@@ -110,7 +110,10 @@ fn a_stop_hook_records_the_session_once() {
     let (_, listed, _) = run(&mut detachd(&root, &["session", "list"]));
     assert_eq!(listed.lines().count(), 1, "{listed}");
     let session = "claude:dfb32d70-8f4b-4c6d-85e6-48a9253a16c6";
-    assert!(listed.contains(&format!("app  {session}  {}", app.display())), "{listed}");
+    assert!(
+        listed.contains(&format!("app  {session}  {}", app.display())),
+        "{listed}"
+    );
 }
 
 #[test]
@@ -188,7 +191,10 @@ fn the_installed_command_runs_and_can_be_removed_again() {
 
     let (code, report, stderr) = hooks("install");
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(report.contains("Installed the Claude Code hook"), "{report}");
+    assert!(
+        report.contains("Installed the Claude Code hook"),
+        "{report}"
+    );
     assert!(report.contains("2.1.358"), "{report}");
 
     // Run the installed line the way Claude Code does.

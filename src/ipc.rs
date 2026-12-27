@@ -122,9 +122,14 @@ pub enum Reply {
     Projects(Vec<ProjectInfo>),
     /// Whether a completed turn's session was recorded. It is not when the
     /// session is outside the enabled projects, which is ordinary.
-    Noted { recorded: bool },
+    Noted {
+        recorded: bool,
+    },
     /// The most recently discovered sessions and the number recorded in all.
-    Sessions { newest: Vec<SessionInfo>, total: u64 },
+    Sessions {
+        newest: Vec<SessionInfo>,
+        total: u64,
+    },
     Error(String),
 }
 

@@ -6,7 +6,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use rusqlite::{TransactionBehavior, params};
 
 use super::{Database, StoreError};
-use crate::domain::{AbsolutePath, NativeSession, NativeSessionId, ProjectName, Session, SessionId};
+use crate::domain::{
+    AbsolutePath, NativeSession, NativeSessionId, ProjectName, Session, SessionId,
+};
 
 /// A recorded session, with the name of the project it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]

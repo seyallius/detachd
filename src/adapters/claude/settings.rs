@@ -67,7 +67,11 @@ pub struct Report {
 pub fn user_settings_file(
     get: impl Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf, SettingsError> {
-    let set = |name| get(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let set = |name| {
+        get(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
     let dir = match set("CLAUDE_CONFIG_DIR") {
         Some(dir) if dir.is_absolute() => dir,
         Some(dir) => return Err(SettingsError::RelativeConfigDir(dir)),
@@ -284,12 +288,7 @@ impl Loaded {
         replaced
     }
 
-    fn replace(
-        &self,
-        file: &mut File,
-        temporary: &Path,
-        text: &[u8],
-    ) -> Result<(), SettingsError> {
+    fn replace(&self, file: &mut File, temporary: &Path, text: &[u8]) -> Result<(), SettingsError> {
         let failed = |source| SettingsError::Write {
             path: self.target.clone(),
             source,
@@ -397,9 +396,10 @@ mod tests {
         let installed = fs::read_to_string(&file).unwrap();
         assert!(installed.contains("rtk hook claude"));
         assert!(installed.contains("notify-send done"));
-        assert!(installed.contains(
-            "'/opt/detachd/bin/detachd' hook claude || exit 1 # detachd-managed"
-        ));
+        assert!(
+            installed
+                .contains("'/opt/detachd/bin/detachd' hook claude || exit 1 # detachd-managed")
+        );
         assert_eq!(state(&file, EXECUTABLE), HookState::Installed);
 
         assert!(remove(&file).unwrap());

@@ -180,7 +180,11 @@ mod tests {
         }
 
         fn expected(&self, native_id: &str, project: &str, dir: &str) -> (String, String, PathBuf) {
-            (native_id.to_owned(), project.to_owned(), self.root.join(dir))
+            (
+                native_id.to_owned(),
+                project.to_owned(),
+                self.root.join(dir),
+            )
         }
     }
 
@@ -196,7 +200,10 @@ mod tests {
         assert_eq!(fixture.turn("n1", "work/src", "work"), RECORDED);
         assert_eq!(fixture.turn("n1", "work/src", "unregistered"), RECORDED);
 
-        assert_eq!(fixture.sessions(), [fixture.expected("n1", "work", "work/src")]);
+        assert_eq!(
+            fixture.sessions(),
+            [fixture.expected("n1", "work", "work/src")]
+        );
     }
 
     #[test]
@@ -233,7 +240,10 @@ mod tests {
         assert_eq!(fixture.sessions(), [fixture.expected("n1", "work", "work")]);
 
         assert_eq!(fixture.turn("n1", "other", "other"), RECORDED);
-        assert_eq!(fixture.sessions(), [fixture.expected("n1", "other", "other")]);
+        assert_eq!(
+            fixture.sessions(),
+            [fixture.expected("n1", "other", "other")]
+        );
     }
 
     #[test]
@@ -248,7 +258,10 @@ mod tests {
 
         for (native_id, start, current) in bad {
             let reply = fixture.turn(native_id, start, current);
-            assert!(matches!(reply, Reply::Error(_)), "{native_id:?} {start} {current}");
+            assert!(
+                matches!(reply, Reply::Error(_)),
+                "{native_id:?} {start} {current}"
+            );
         }
         assert!(fixture.sessions().is_empty());
     }

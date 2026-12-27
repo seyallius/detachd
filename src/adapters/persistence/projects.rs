@@ -111,10 +111,7 @@ impl Database {
 
     /// Unregisters a project and returns what it was. Refused while sessions
     /// refer to it, so that no history or message routing is destroyed.
-    pub(crate) fn remove_project(
-        &mut self,
-        name: &ProjectName,
-    ) -> Result<Project, StoreError> {
+    pub(crate) fn remove_project(&mut self, name: &ProjectName) -> Result<Project, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -164,8 +161,7 @@ fn find(
 
 fn by_name(conn: &Connection, name: &ProjectName) -> Result<Project, StoreError> {
     // The column's collation makes this comparison ignore case.
-    find(conn, "name = ?1", [name.as_str()])?
-        .ok_or_else(|| StoreError::NotFound(name.clone()))
+    find(conn, "name = ?1", [name.as_str()])?.ok_or_else(|| StoreError::NotFound(name.clone()))
 }
 
 #[cfg(test)]
@@ -217,9 +213,7 @@ mod tests {
         let same_path = db.add_project(&project("other", "/a"));
 
         assert!(matches!(same_name, Err(StoreError::NameTaken(_))));
-        assert!(
-            matches!(same_path, Err(StoreError::PathTaken(taken)) if taken == name("demo"))
-        );
+        assert!(matches!(same_path, Err(StoreError::PathTaken(taken)) if taken == name("demo")));
         assert_eq!(db.projects().unwrap().len(), 1);
     }
 
