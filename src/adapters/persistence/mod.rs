@@ -2,6 +2,7 @@
 
 mod migrations;
 mod projects;
+mod worker;
 
 use std::fs::OpenOptions;
 use std::io;
