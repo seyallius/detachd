@@ -59,7 +59,7 @@ Systemd user service supervises the daemon; foreground operation is independent.
 Implemented in Milestone 2 (pending verification):
 
 - `detachd run` is the foreground daemon on a current-thread Tokio runtime. Exclusive `flock`s on `$XDG_RUNTIME_DIR/detachd/socket.lock` and `<data dir>/database.lock` enforce one instance per socket and database; the files are never deleted. A second instance exits with code 75.
-- The socket is `$XDG_RUNTIME_DIR/detachd/daemon.sock` (directory `0700`, socket `0600`); `XDG_RUNTIME_DIR` is required, with no fallback. A dead socket is replaced; anything else at that path is left alone. Peers must have the daemon's UID.
+- The socket is `$XDG_RUNTIME_DIR/detachd/daemon.sock` (directory `0700`, socket `0600`); `XDG_RUNTIME_DIR` is required, with no fallback; it must already be a directory owned by the user, and is never created. A dead socket is replaced; anything else at that path is left alone. Peers must have the daemon's UID.
 - One request and one response per connection, each a big-endian `u32` length plus at most 64 KiB of JSON carrying a protocol version. Requests are `status` and `stop`. At most 32 connections, each bounded to 5 s.
 - SIGTERM, SIGINT or a `stop` request stops accepting, drains connections for up to 5 s, then removes the socket. The CLI client is synchronous.
 - `detachd service install|remove` manages `$XDG_CONFIG_HOME/systemd/user/detachd.service`, pinning the installing shell's XDG config and data directories. Only a unit carrying Detachd's marker is replaced or removed. `start` and `restart` confirm readiness over IPC; `stop` also stops a foreground daemon. Lingering is explained, never changed.

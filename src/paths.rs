@@ -11,14 +11,21 @@ const APP_DIR: &str = "detachd";
 /// Longest Unix socket path Linux accepts (`sun_path` minus the NUL).
 const MAX_SOCKET_PATH: usize = 107;
 
+const RUNTIME_DIR_HINT: &str = "log in as this user directly (not through su or sudo), \
+     or set it to /run/user/$(id -u)";
+
 /// Failure to resolve Detachd's directories.
 #[derive(Debug, thiserror::Error)]
 pub enum PathsError {
     /// Neither an absolute `XDG_*` directory nor an absolute `HOME` is available.
     #[error("cannot locate the home directory; set HOME to an absolute path")]
     NoHome,
-    #[error("XDG_RUNTIME_DIR is not set to an absolute path (normally /run/user/<uid>)")]
+    #[error("XDG_RUNTIME_DIR is not set to an absolute path; {RUNTIME_DIR_HINT}")]
     NoRuntimeDir,
+    #[error("XDG_RUNTIME_DIR ({}) {problem}; {RUNTIME_DIR_HINT}", .path.display())]
+    BadRuntimeDir { path: PathBuf, problem: String },
+    #[error("cannot determine the current user")]
+    Identity(#[source] io::Error),
     #[error("socket path {} is too long; use a shorter XDG_RUNTIME_DIR", .0.display())]
     SocketPathTooLong(PathBuf),
 }
@@ -79,11 +86,17 @@ impl Paths {
     }
 
     /// The daemon's Unix socket, checked to fit the kernel's length limit.
+    ///
+    /// `XDG_RUNTIME_DIR` must already be a directory owned by this user. It is
+    /// never created: a wrong value would look like a stopped daemon.
     pub fn socket_file(&self) -> Result<PathBuf, PathsError> {
-        let path = self.runtime_dir()?.join("daemon.sock");
+        let dir = self.runtime_dir()?;
+        let path = dir.join("daemon.sock");
         if path.as_os_str().len() > MAX_SOCKET_PATH {
             return Err(PathsError::SocketPathTooLong(path));
         }
+        let uid = own_uid().map_err(PathsError::Identity)?;
+        check_runtime_base(dir.parent().unwrap_or(dir), uid)?;
         Ok(path)
     }
 
@@ -109,6 +122,19 @@ impl Paths {
 pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     fs::set_permissions(dir, Permissions::from_mode(0o700))
+}
+
+fn check_runtime_base(base: &Path, uid: u32) -> Result<(), PathsError> {
+    let problem = match fs::metadata(base) {
+        Ok(meta) if !meta.is_dir() => "is not a directory".to_owned(),
+        Ok(meta) if meta.uid() != uid => "belongs to another user".to_owned(),
+        Ok(_) => return Ok(()),
+        Err(err) => format!("cannot be used: {err}"),
+    };
+    Err(PathsError::BadRuntimeDir {
+        path: base.to_owned(),
+        problem,
+    })
 }
 
 /// The effective user id of this process: the owner of `/proc/self`.
@@ -202,9 +228,48 @@ mod tests {
         let paths = resolve(&[("HOME", "/home/u")]).unwrap();
         assert!(matches!(paths.socket_file(), Err(PathsError::NoRuntimeDir)));
 
-        let vars = [("HOME", "/home/u"), ("XDG_RUNTIME_DIR", "/run/user/1")];
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_str().unwrap();
+        let vars = [("HOME", "/home/u"), ("XDG_RUNTIME_DIR", base)];
         let socket = resolve(&vars).unwrap().socket_file().unwrap();
-        assert_eq!(socket, PathBuf::from("/run/user/1/detachd/daemon.sock"));
+        assert_eq!(socket, dir.path().join("detachd/daemon.sock"));
+    }
+
+    #[test]
+    fn an_unusable_runtime_dir_is_explained_and_never_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+
+        for (base, problem) in [
+            (dir.path().join("missing"), "cannot be used"),
+            (file, "is not a directory"),
+        ] {
+            let vars = [
+                ("HOME", "/home/u"),
+                ("XDG_RUNTIME_DIR", base.to_str().unwrap()),
+            ];
+            let message = resolve(&vars)
+                .unwrap()
+                .socket_file()
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(problem), "{message}");
+            assert!(message.contains("XDG_RUNTIME_DIR"), "{message}");
+            assert!(message.contains("/run/user/$(id -u)"), "{message}");
+        }
+        assert!(!dir.path().join("missing").exists());
+    }
+
+    #[test]
+    fn a_runtime_dir_of_another_user_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let someone_else = own_uid().unwrap() + 1;
+
+        let result = check_runtime_base(dir.path(), someone_else);
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("belongs to another user"), "{message}");
     }
 
     #[test]
