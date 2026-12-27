@@ -174,7 +174,15 @@ fn a_refused_project_command_fails_with_the_reason() {
     let root = tempfile::tempdir().unwrap();
     let _daemon = Daemon::start(root.path());
 
-    let (code, _) = client(root.path(), &["project", "info", "nothing"]);
+    let output = Command::new(env!("CARGO_BIN_EXE_detachd"))
+        .args(["project", "info", "nothing"])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("XDG_RUNTIME_DIR", root.path())
+        .output()
+        .unwrap();
 
-    assert_eq!(code, Some(1));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no project is named `nothing`"), "{stderr}");
 }

@@ -2,6 +2,10 @@
 //!
 //! Everything here touches the filesystem or the database, so it runs on the
 //! database thread.
+//!
+//! shortcut: a hung network mount under one project stalls all database work and
+//! delays shutdown; move the filesystem checks off this thread once agent events
+//! depend on it.
 
 use std::fs;
 use std::io;
@@ -270,9 +274,9 @@ mod tests {
             enabled: false,
         });
         // Looks like it is inside `work`, but leads out of it.
-        symlink(&elsewhere, outer.join("escape")).unwrap();
+        symlink(elsewhere, outer.join("escape")).unwrap();
         // Looks like it is outside, but leads into the disabled project.
-        symlink(&private, fixture.root.join("shortcut")).unwrap();
+        symlink(private, fixture.root.join("shortcut")).unwrap();
 
         assert!(fixture.which(&outer.join("escape")).is_empty());
         let owner = fixture.which(&fixture.root.join("shortcut"));
@@ -289,9 +293,9 @@ mod tests {
         fixture.add(&gone, None);
         fixture.add(&swapped, None);
 
-        fs::remove_dir(&gone).unwrap();
+        fs::remove_dir(gone).unwrap();
         fs::remove_dir(&swapped).unwrap();
-        symlink(&target, &swapped).unwrap();
+        symlink(target, swapped).unwrap();
 
         let listed = projects(fixture.send(ProjectRequest::List));
         assert!(listed.iter().all(|project| !project.available), "{listed:?}");
