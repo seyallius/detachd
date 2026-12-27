@@ -1,0 +1,19 @@
+# Rust
+/target/
+
+# Local secrets and state
+.env
+.env.*
+*.pem
+*.key
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Local agent overrides and temporary state (shared config stays tracked)
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/worktrees/
+AGENTS.override.md
