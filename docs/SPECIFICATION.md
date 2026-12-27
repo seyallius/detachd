@@ -1,6 +1,6 @@
 # Detachd — Product specification
 
-Status: approved high-level direction; under development. Roadmap Milestones 1 (foundation) and 2 (daemon and local communication) are implemented and verified; they cover only part of this specification, and the rest is not yet implemented or validated. Target: v1. This is a living document. See [Architecture](ARCHITECTURE.md) and [Roadmap](ROADMAP.md).
+Status: approved high-level direction; under development. Roadmap Milestones 1 (foundation) and 2 (daemon and local communication) are implemented and verified; they cover only part of this specification. Milestone 3 is in progress. The rest is not yet implemented or validated. Target: v1. This is a living document. See [Architecture](ARCHITECTURE.md) and [Roadmap](ROADMAP.md).
 
 ## 1. Purpose and scope
 
