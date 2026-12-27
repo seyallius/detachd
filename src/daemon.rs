@@ -4,7 +4,7 @@
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::adapters::persistence::{Database, DatabaseError};
 use crate::ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response};
-use crate::paths::{Paths, PathsError, create_private_dir};
+use crate::paths::{Paths, PathsError, create_private_dir, own_uid};
 
 /// Process exit code for "another daemon is running". The service unit does not
 /// restart on it.
@@ -30,6 +30,10 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// Failure to start or run the daemon.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
+    #[error(
+        "refusing to run the detachd daemon as root; run this as your normal user, without sudo"
+    )]
+    Root,
     #[error("another detachd daemon is already running; see `detachd status`")]
     AlreadyRunning,
     #[error(transparent)]
@@ -57,8 +61,32 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Daem
     }
 }
 
-/// Runs the daemon until SIGTERM, SIGINT or a stop request.
+/// Fails if this process runs as root: the agents the daemon drives would
+/// inherit that. There is deliberately no override.
+pub fn ensure_unprivileged() -> Result<(), DaemonError> {
+    refuse_root(current_uid()?)
+}
+
+fn current_uid() -> Result<u32, DaemonError> {
+    own_uid().map_err(io_error("inspect", Path::new("/proc/self")))
+}
+
+fn refuse_root(uid: u32) -> Result<(), DaemonError> {
+    if uid == 0 {
+        return Err(DaemonError::Root);
+    }
+    Ok(())
+}
+
+/// Runs the daemon until SIGTERM, SIGINT or a stop request. Refuses root before
+/// touching anything.
 pub fn run(paths: &Paths) -> Result<(), DaemonError> {
+    run_as(current_uid()?, paths)
+}
+
+/// [`run`] with the user id injected, so that refusing root can be tested.
+fn run_as(uid: u32, paths: &Paths) -> Result<(), DaemonError> {
+    refuse_root(uid)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -114,13 +142,8 @@ impl Daemon {
             lock(&runtime_dir.join("socket.lock"))?,
             lock(&paths.data_dir().join("database.lock"))?,
         ];
-        // `/proc/self` is owned by this process's effective user. The runtime
-        // directory's owner would not do: root can use anyone's.
-        let own = Path::new("/proc/self");
-        let uid = fs::metadata(own).map_err(io_error("inspect", own))?.uid();
-        if uid == 0 {
-            tracing::warn!("running as root; run detachd and its agents as an unprivileged user");
-        }
+        // The process's own identity, not the runtime directory's owner.
+        let uid = current_uid()?;
 
         let database = Database::open(&paths.database_file())?;
         let schema_version = database.schema_version()?;
@@ -385,6 +408,22 @@ mod tests {
             stream.read_to_end(&mut reply).unwrap();
             reply
         }
+    }
+
+    #[test]
+    fn only_root_is_refused() {
+        assert!(matches!(refuse_root(0), Err(DaemonError::Root)));
+        assert!(refuse_root(1000).is_ok());
+    }
+
+    #[test]
+    fn root_is_refused_before_anything_is_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        // No XDG_RUNTIME_DIR, as under sudo: the root error must still win.
+        let paths = Paths::resolve(|name| (name == "HOME").then(|| dir.path().into())).unwrap();
+
+        assert!(matches!(run_as(0, &paths), Err(DaemonError::Root)));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

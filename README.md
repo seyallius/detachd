@@ -3,6 +3,8 @@ Detach from your terminal, not your workflow.
 
 ## Running the daemon
 
+Run Detachd as your normal user; the daemon refuses to run as root.
+
 ```sh
 detachd init              # create the data directory and database
 detachd run               # foreground, or:

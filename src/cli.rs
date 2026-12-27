@@ -54,6 +54,15 @@ impl Command {
     pub fn requires_config(&self) -> bool {
         matches!(self, Self::Init | Self::Run)
     }
+
+    /// Whether the command installs or starts the service. As root these are
+    /// refused up front, since the daemon they launch would refuse to run.
+    pub fn launches_service(&self) -> bool {
+        matches!(
+            self,
+            Self::Start | Self::Restart | Self::Service(ServiceCommand::Install)
+        )
+    }
 }
 
 /// Failure of `detachd init`.
@@ -155,6 +164,21 @@ mod tests {
             &["detachd", "service", "remove"],
         ] {
             assert!(!requires(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn only_install_start_and_restart_launch_the_service() {
+        let launches = |args: &[&str]| parse(args).unwrap().command.launches_service();
+        assert!(launches(&["detachd", "start"]));
+        assert!(launches(&["detachd", "restart"]));
+        assert!(launches(&["detachd", "service", "install"]));
+        for args in [
+            &["detachd", "status"][..],
+            &["detachd", "stop"],
+            &["detachd", "service", "remove"],
+        ] {
+            assert!(!launches(args), "{args:?}");
         }
     }
 

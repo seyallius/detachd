@@ -20,6 +20,10 @@ fn main() -> anyhow::Result<ExitCode> {
     logging::init(cli.log_level.unwrap_or(config.logging.level))
         .map_err(anyhow::Error::from_boxed)?;
 
+    if cli.command.launches_service() {
+        daemon::ensure_unprivileged()?;
+    }
+
     let out = &mut io::stdout().lock();
     let systemd = Systemd::new(paths.config_home());
     match cli.command {

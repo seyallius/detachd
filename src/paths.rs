@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const APP_DIR: &str = "detachd";
@@ -111,6 +111,11 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, Permissions::from_mode(0o700))
 }
 
+/// The effective user id of this process: the owner of `/proc/self`.
+pub(crate) fn own_uid() -> io::Result<u32> {
+    fs::metadata("/proc/self").map(|meta| meta.uid())
+}
+
 fn env_var(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
@@ -208,6 +213,13 @@ mod tests {
         let vars = [("HOME", "/home/u"), ("XDG_RUNTIME_DIR", long.as_str())];
         let result = resolve(&vars).unwrap().socket_file();
         assert!(matches!(result, Err(PathsError::SocketPathTooLong(_))));
+    }
+
+    #[test]
+    fn own_uid_is_the_owner_of_the_files_we_create() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let owner = file.as_file().metadata().unwrap().uid();
+        assert_eq!(own_uid().unwrap(), owner);
     }
 
     #[test]

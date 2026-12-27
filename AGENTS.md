@@ -65,6 +65,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
+Run the tests as a non-root user: the daemon refuses root, so its tests fail there.
+
 - Search with `rg`, not `grep -r`.
 - Read the real code before editing; keep roadmap checkboxes and docs in sync with verified reality.
 - Do not commit, push, install global tools or change global agent configuration without user approval.
