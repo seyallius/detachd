@@ -90,11 +90,7 @@ pub fn run(paths: &Paths) -> Result<(), DaemonError> {
 /// [`run`] with the user id injected, so that refusing root can be tested.
 fn run_as(uid: u32, paths: &Paths) -> Result<(), DaemonError> {
     refuse_root(uid)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(DaemonError::Runtime)?;
-    runtime.block_on(async {
+    block_on_then_abandon(async {
         // Before binding, so a signal can never kill a daemon that owns a socket.
         let mut terminate = signal(SignalKind::terminate()).map_err(DaemonError::Runtime)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(DaemonError::Runtime)?;
@@ -106,7 +102,20 @@ fn run_as(uid: u32, paths: &Paths) -> Result<(), DaemonError> {
         };
         Daemon::bind(paths)?.serve(shutdown).await;
         Ok::<(), DaemonError>(())
-    })
+    })?
+}
+
+/// Runs `future` on a single-threaded runtime, then leaves without waiting for
+/// work still on the blocking pool. Dropping a runtime waits for that work, for
+/// ever if it is stuck in the kernel. Only reads may be put there.
+fn block_on_then_abandon<T>(future: impl Future<Output = T>) -> Result<T, DaemonError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(DaemonError::Runtime)?;
+    let output = runtime.block_on(future);
+    runtime.shutdown_background();
+    Ok(output)
 }
 
 /// A daemon that owns its socket but is not yet serving.
@@ -393,11 +402,7 @@ mod tests {
         let (shutdown, stopped) = oneshot::channel::<()>();
         let (ready, is_ready) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
+            block_on_then_abandon(async {
                 let mut daemon = Daemon::bind(&paths).unwrap();
                 daemon.io_timeout = io_timeout;
                 daemon.drain_timeout = Duration::from_millis(200);
@@ -407,7 +412,8 @@ mod tests {
                         let _ = stopped.await;
                     })
                     .await;
-            });
+            })
+            .unwrap();
         });
         is_ready.recv_timeout(WAIT).unwrap();
         Running {
@@ -437,6 +443,26 @@ mod tests {
             stream.read_to_end(&mut reply).unwrap();
             reply
         }
+    }
+
+    #[test]
+    fn leaving_the_runtime_does_not_wait_for_blocked_work() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let begun = Instant::now();
+
+        block_on_then_abandon(async {
+            let (entered, is_entered) = oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = entered.send(());
+                // Bounded, so that a regression fails instead of hanging.
+                let _ = held.recv_timeout(WAIT);
+            });
+            is_entered.await.unwrap();
+        })
+        .unwrap();
+
+        assert!(begun.elapsed() < WAIT);
+        drop(release);
     }
 
     #[test]
