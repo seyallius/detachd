@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 use crate::adapters::persistence::{Database, DatabaseError, Worker};
 use crate::ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response};
 use crate::paths::{Paths, PathsError, create_private_dir, own_uid};
-use crate::projects;
+use crate::projects::{self, Directories};
 
 /// Process exit code for "another daemon is running". The service unit does not
 /// restart on it.
@@ -137,6 +137,7 @@ struct Context {
     data_dir: String,
     /// Closes the database when the last reference goes, before the locks do.
     database: Worker,
+    directories: Directories,
 }
 
 impl Daemon {
@@ -177,6 +178,7 @@ impl Daemon {
                 schema_version,
                 data_dir: paths.data_dir().display().to_string(),
                 database,
+                directories: Directories::default(),
             }),
             io_timeout: IO_TIMEOUT,
             drain_timeout: DRAIN_TIMEOUT,
@@ -351,11 +353,7 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
         }
         Ok(Command::Stop) => (Reply::Stopping, true),
         Ok(Command::Project(request)) => {
-            let reply = context
-                .database
-                .run(move |database| projects::handle(database, request))
-                .await
-                .unwrap_or_else(|error| Reply::Error(error.to_string()));
+            let reply = projects::handle(&context.database, &context.directories, request).await;
             (reply, false)
         }
         Err(error) => {

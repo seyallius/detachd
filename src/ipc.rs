@@ -69,7 +69,7 @@ pub struct ProjectInfo {
     pub name: String,
     pub path: OsString,
     pub enabled: bool,
-    /// The directory still exists, is readable and resolves to itself.
+    /// The directory answered in time, is readable and resolves to itself.
     pub available: bool,
 }
 

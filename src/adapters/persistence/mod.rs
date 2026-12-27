@@ -5,7 +5,7 @@ mod projects;
 mod worker;
 
 pub(crate) use projects::ProjectStoreError;
-pub(crate) use worker::Worker;
+pub(crate) use worker::{Worker, WorkerError};
 
 use std::fs::OpenOptions;
 use std::io;
