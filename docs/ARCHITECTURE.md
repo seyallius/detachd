@@ -1,6 +1,6 @@
 # Detachd — Architecture
 
-Status: approved architectural direction, not implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
+Status: approved architectural direction; the project is under development. Milestones 1 (foundation) and 2 (daemon and local communication) are implemented and verified. Everything beyond them is intended design, not yet implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
 
 ## 1. Architectural approach
 
