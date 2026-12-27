@@ -13,10 +13,10 @@ Exit: runnable foundation with configuration and database initialization tested.
 
 ## Milestone 2 — Daemon and local communication
 
-- [ ] Implement foreground daemon and single-instance enforcement. _(implemented; pending verification)_
-- [ ] Implement Unix socket IPC with framed JSON. _(implemented; pending verification)_
-- [ ] Implement graceful shutdown and basic systemd user service management. _(implemented; pending verification)_
-- [ ] Provide status and actionable diagnostics. _(implemented; pending verification)_
+- [x] Implement foreground daemon and single-instance enforcement.
+- [x] Implement Unix socket IPC with framed JSON.
+- [x] Implement graceful shutdown and basic systemd user service management.
+- [x] Provide status and actionable diagnostics.
 
 Exit: daemon can be managed locally, with no root runtime or TCP listener. Verify repeated registration, socket access and shutdown.
 

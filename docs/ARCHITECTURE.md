@@ -56,7 +56,7 @@ The same binary supports daemon, CLI and hook invocations. The daemon owns norma
 
 Systemd user service supervises the daemon; foreground operation is independent. Enforce single instance even outside systemd. On shutdown stop accepting new work and coordinate running subprocesses, persistence and delivery. Exact drain/termination policy is open. Privileged executable replacement/removal must be narrowly scoped and authorized; never elevate the daemon.
 
-Implemented in Milestone 2 (pending verification):
+Implemented in Milestone 2:
 
 - `detachd run` is the foreground daemon on a current-thread Tokio runtime. Exclusive `flock`s on `$XDG_RUNTIME_DIR/detachd/socket.lock` and `<data dir>/database.lock` enforce one instance per socket and database; the files are never deleted. A second instance exits with code 75.
 - The socket is `$XDG_RUNTIME_DIR/detachd/daemon.sock` (directory `0700`, socket `0600`); `XDG_RUNTIME_DIR` is required, with no fallback; it must already be a directory owned by the user, and is never created. A dead socket is replaced; anything else at that path is left alone. Peers must have the daemon's UID.
