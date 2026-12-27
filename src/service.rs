@@ -176,7 +176,10 @@ pub fn install(
     let unit = systemd.unit_file().display();
     if changed {
         writeln!(out, "Installed and enabled {unit}")?;
-        writeln!(out, "Run `detachd start` (or `restart`, if already running).")?;
+        writeln!(
+            out,
+            "Run `detachd start` (or `restart`, if already running)."
+        )?;
     } else {
         writeln!(out, "Already installed and enabled: {unit}")?;
     }
@@ -228,11 +231,7 @@ pub fn stop(paths: &Paths, systemd: &Systemd, out: &mut impl Write) -> Result<()
         Ok(Reply::Error(message)) => return Err(LifecycleError::Refused(message)),
         Ok(Reply::Status(_)) => return Err(LifecycleError::Refused("unexpected reply".into())),
         Err(CallError::NotRunning { .. }) => {
-            let outcome = if service {
-                "stopped"
-            } else {
-                "is not running"
-            };
+            let outcome = if service { "stopped" } else { "is not running" };
             writeln!(out, "The daemon {outcome}.")?;
             return Ok(());
         }
@@ -336,7 +335,10 @@ mod tests {
         assert!(report.contains("detachd start"));
         assert!(report.contains("detachd service install"));
         assert!(calls.borrow().is_empty());
-        assert!(!dir.path().join("detachd").exists(), "status changes nothing");
+        assert!(
+            !dir.path().join("detachd").exists(),
+            "status changes nothing"
+        );
     }
 
     #[test]
@@ -397,9 +399,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
         let (systemd, calls) = fake(dir.path(), "active");
-        systemd
-            .install(&unit_spec(&paths, Path::new(EXE)))
-            .unwrap();
+        systemd.install(&unit_spec(&paths, Path::new(EXE))).unwrap();
         calls.borrow_mut().clear();
         let mut out = Vec::new();
 

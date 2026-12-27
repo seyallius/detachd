@@ -355,7 +355,10 @@ pub(crate) mod tests {
 
         let moved = spec("/new/detachd");
 
-        assert_eq!(systemd.registration(&moved).unwrap(), Registration::Outdated);
+        assert_eq!(
+            systemd.registration(&moved).unwrap(),
+            Registration::Outdated
+        );
         assert!(systemd.install(&moved).unwrap());
         let unit = fs::read_to_string(systemd.unit_file()).unwrap();
         assert!(unit.contains("ExecStart=\"/new/detachd\" run\n"));
