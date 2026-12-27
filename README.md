@@ -20,7 +20,8 @@ detachd service remove    # keeps configuration and data
 
 Remote work is only ever allowed inside directories you register. A subdirectory
 belongs to its most specific registered ancestor. These commands need a running
-daemon.
+daemon. A directory that does not answer within 2 seconds, such as one on a dead
+network mount, is shown as unavailable.
 
 ```sh
 detachd project add [path] [--name <name>]   # defaults to the current directory

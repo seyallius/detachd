@@ -22,7 +22,7 @@ Exit: daemon can be managed locally, with no root runtime or TCP listener. Verif
 
 ## Milestone 3 — Project and agent integration
 
-- [ ] Implement project registration, naming, enable/disable and canonical path matching.
+- [x] Implement project registration, naming, enable/disable and canonical path matching.
 - [ ] Discover and validate Claude Code.
 - [ ] Install/remove owned hooks without disturbing existing settings.
 - [ ] Normalize agent events and persist discovered sessions.

@@ -1,6 +1,6 @@
 # Detachd — Architecture
 
-Status: approved architectural direction; the project is under development. Milestones 1 (foundation) and 2 (daemon and local communication) are implemented and verified. Milestone 3 is in progress: the parts noted below as implemented are not yet verified. Everything else is intended design, not yet implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
+Status: approved architectural direction; the project is under development. Milestones 1 (foundation) and 2 (daemon and local communication) are implemented and verified. Milestone 3 is in progress: project registration is implemented and verified, except where noted below. Everything else is intended design, not yet implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
 
 ## 1. Architectural approach
 
@@ -56,10 +56,12 @@ The same binary supports daemon, CLI and hook invocations. The daemon owns norma
 
 Systemd user service supervises the daemon; foreground operation is independent. Enforce single instance even outside systemd. On shutdown stop accepting new work and coordinate running subprocesses, persistence and delivery. Exact drain/termination policy is open. Privileged executable replacement/removal must be narrowly scoped and authorized; never elevate the daemon.
 
-Implemented in Milestone 3, pending verification:
+Implemented in Milestone 3 so far:
 
 - `detachd project ...` commands go to the daemon over IPC and need it running; there is no direct database path. This is narrower than "maintenance works without a daemon", which covers installation, setup and recovery.
 - The client only makes paths absolute. The daemon canonicalizes them, checks for a readable directory and validates names. Stored paths are canonical; one that no longer resolves to itself is shown as unavailable.
+- Pending verification: project directories are checked on Tokio's blocking pool, never on the database thread, at most 16 at a time and with a 2 s wait per round. A check cannot be cancelled: after the wait the request carries on (the project reads as unavailable, or `add` and `which` fail having changed nothing) while the thread stays busy until the kernel returns. Against a dead mount, repeated requests can occupy all 16, and every project then reads as unavailable until it answers; database work is unaffected.
+- Pending verification: the daemon leaves its runtime without waiting for such checks. This does not make shutdown bounded: the database thread is still joined without a limit, and a thread in uninterruptible kernel I/O can delay process exit.
 - A directory is owned by its deepest registered ancestor, matched by path component. A disabled owner does not fall back to an enabled parent.
 - The IPC additions are new `project` requests and a `projects` reply; the protocol version is unchanged. A reply that exceeds one frame is reported as an error.
 
@@ -115,7 +117,7 @@ Implemented so far (Milestone 1):
 - Migrations are `migrations/NNNN_*.sql`, embedded at build time and tracked in `PRAGMA user_version`. Each runs in one immediate transaction together with its version bump, so concurrent processes cannot double-apply. A database from a newer build is refused. Shipped migrations are append-only.
 - Migration `0001` creates the four ER entities and enforces identity invariants in the schema: native session ids unique per agent, one session per `(provider instance, conversation, message)`, at most one `running` execution per session, FIFO `sequence`, case-insensitive unique project names, `RESTRICT` foreign keys, and paths stored as `BLOB` so non-UTF-8 paths are preserved. Removal semantics for projects with sessions are deferred to Milestone 3.
 - Connections enable WAL (verified after setting it), foreign keys and a busy timeout; `synchronous` keeps SQLite's default (`FULL`) so a committed acceptance survives power loss.
-- The daemon opens and migrates the database before serving. In Milestone 3 (pending verification) it then hands it to one dedicated thread that runs queued jobs in order, including the filesystem checks of project requests. Removing a project that has sessions is refused; the final removal semantics are still open.
+- The daemon opens and migrates the database before serving. Since Milestone 3 it then hands it to one dedicated thread that runs queued database jobs in order, and nothing that touches project directories. Removing a project that has sessions is refused; disabling it remains available.
 
 ## 7. Project layout
 
