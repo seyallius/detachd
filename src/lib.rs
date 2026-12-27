@@ -10,4 +10,5 @@ pub mod domain;
 pub mod ipc;
 pub mod logging;
 pub mod paths;
+mod projects;
 pub mod service;

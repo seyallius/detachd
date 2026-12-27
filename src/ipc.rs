@@ -5,6 +5,7 @@
 //! The server side lives in [`crate::daemon`]. The client here is synchronous so
 //! that commands (and later agent hooks) need no async runtime.
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -13,18 +14,63 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Bumped on any incompatible change to [`Request`] or [`Response`].
+/// Bumped when an existing message changes shape or meaning. New commands and
+/// replies are additive: a daemon that lacks one rejects it as malformed.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Largest accepted JSON payload, checked before anything is allocated.
 pub const MAX_FRAME: usize = 64 * 1024;
 
 /// What a client may ask the daemon to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
     Status,
     Stop,
+    Project(ProjectRequest),
+}
+
+/// An operation on the project registry. The daemon validates every field.
+///
+/// Paths travel as `OsString`, which survives non-UTF-8 names; they must be
+/// absolute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectRequest {
+    Add {
+        path: OsString,
+        /// Defaults to the directory's name.
+        name: Option<String>,
+    },
+    List,
+    Info {
+        name: String,
+    },
+    /// Which project, if any, owns a directory.
+    Which {
+        path: OsString,
+    },
+    Rename {
+        name: String,
+        new_name: String,
+    },
+    SetEnabled {
+        name: String,
+        enabled: bool,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+/// A registered project as reported by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub name: String,
+    pub path: OsString,
+    pub enabled: bool,
+    /// The directory still exists, is readable and resolves to itself.
+    pub available: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +90,8 @@ pub struct Response {
 pub enum Reply {
     Status(Status),
     Stopping,
+    /// The projects the request concerned. For `Which`, empty if none.
+    Projects(Vec<ProjectInfo>),
     Error(String),
 }
 
@@ -173,6 +221,22 @@ mod tests {
         let len = payload_len(u32::from_be_bytes(header.try_into().unwrap())).unwrap();
         assert_eq!(len, payload.len());
         assert_eq!(decode::<Request>(payload).unwrap(), request);
+    }
+
+    #[test]
+    fn a_path_that_is_not_utf_8_round_trips() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            command: Command::Project(ProjectRequest::Which {
+                path: OsString::from_vec(b"/caf\xff".to_vec()),
+            }),
+        };
+
+        let frame = encode(&request).unwrap();
+
+        assert_eq!(decode::<Request>(&frame[4..]).unwrap(), request);
     }
 
     #[test]

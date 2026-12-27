@@ -4,6 +4,9 @@ mod migrations;
 mod projects;
 mod worker;
 
+pub(crate) use projects::ProjectStoreError;
+pub(crate) use worker::Worker;
+
 use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;

@@ -14,9 +14,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
-use crate::adapters::persistence::{Database, DatabaseError};
+use crate::adapters::persistence::{Database, DatabaseError, Worker};
 use crate::ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response};
 use crate::paths::{Paths, PathsError, create_private_dir, own_uid};
+use crate::projects;
 
 /// Process exit code for "another daemon is running". The service unit does not
 /// restart on it.
@@ -50,6 +51,8 @@ pub enum DaemonError {
     },
     #[error("cannot start the async runtime or signal handlers")]
     Runtime(#[source] io::Error),
+    #[error("cannot start the database thread")]
+    DatabaseThread(#[source] io::Error),
 }
 
 fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> DaemonError {
@@ -113,17 +116,18 @@ struct Daemon {
     context: Arc<Context>,
     io_timeout: Duration,
     drain_timeout: Duration,
-    _database: Database,
     // Declared last and released last: held until the socket has been removed.
     _locks: [File; 2],
 }
 
-/// Read-only facts shared by connection handlers.
+/// What connection handlers share.
 struct Context {
     uid: u32,
     started: Instant,
     schema_version: i64,
     data_dir: String,
+    /// Closes the database when the last reference goes, before the locks do.
+    database: Worker,
 }
 
 impl Daemon {
@@ -147,6 +151,7 @@ impl Daemon {
 
         let database = Database::open(&paths.database_file())?;
         let schema_version = database.schema_version()?;
+        let database = Worker::spawn(database).map_err(DaemonError::DatabaseThread)?;
 
         remove_stale_socket(&socket)?;
         let listener = UnixListener::bind(&socket).map_err(io_error("bind", &socket))?;
@@ -162,10 +167,10 @@ impl Daemon {
                 started: Instant::now(),
                 schema_version,
                 data_dir: paths.data_dir().display().to_string(),
+                database,
             }),
             io_timeout: IO_TIMEOUT,
             drain_timeout: DRAIN_TIMEOUT,
-            _database: database,
             _locks: locks,
         })
     }
@@ -294,12 +299,8 @@ async fn exchange(stream: &mut UnixStream, context: &Context) -> io::Result<bool
         }
         Err(error) => Err(error),
     };
-    let (reply, stop) = respond(request, context);
-    let frame = ipc::encode(&Response {
-        version: PROTOCOL_VERSION,
-        reply,
-    })
-    .map_err(io::Error::other)?;
+    let (reply, stop) = respond(request, context).await;
+    let frame = response_frame(reply).map_err(io::Error::other)?;
     let written = stream.write_all(&frame).await;
     // An accepted stop request stands even if the client has already gone.
     if stop {
@@ -308,7 +309,26 @@ async fn exchange(stream: &mut UnixStream, context: &Context) -> io::Result<bool
     written.map(|()| false)
 }
 
-fn respond(request: Result<Request, ProtocolError>, context: &Context) -> (Reply, bool) {
+/// Encodes a reply. One too large to send is replaced by an explanation, so the
+/// client is never left with a silently closed connection.
+fn response_frame(reply: Reply) -> Result<Vec<u8>, ProtocolError> {
+    let encode = |reply| {
+        ipc::encode(&Response {
+            version: PROTOCOL_VERSION,
+            reply,
+        })
+    };
+    match encode(reply) {
+        // shortcut: one frame holds a few hundred projects; page `list` if
+        // anyone ever registers that many.
+        Err(ProtocolError::Length(len)) => encode(Reply::Error(format!(
+            "the reply ({len} bytes) is too large to send"
+        ))),
+        encoded => encoded,
+    }
+}
+
+async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> (Reply, bool) {
     match request.map(|request| request.command) {
         Ok(Command::Status) => {
             let status = ipc::Status {
@@ -321,6 +341,14 @@ fn respond(request: Result<Request, ProtocolError>, context: &Context) -> (Reply
             (Reply::Status(status), false)
         }
         Ok(Command::Stop) => (Reply::Stopping, true),
+        Ok(Command::Project(request)) => {
+            let reply = context
+                .database
+                .run(move |database| projects::handle(database, request))
+                .await
+                .unwrap_or_else(|error| Reply::Error(error.to_string()));
+            (reply, false)
+        }
         Err(error) => {
             tracing::debug!(%error, "rejected a request");
             (Reply::Error(error.to_string()), false)
@@ -338,7 +366,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::ipc::CallError;
+    use crate::domain::{AbsolutePath, Project, ProjectId, ProjectName};
+    use crate::ipc::{CallError, ProjectRequest};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -507,6 +536,58 @@ mod tests {
 
         assert!(matches!(run(&paths), Err(DaemonError::NotASocket(_))));
         assert_eq!(fs::read_to_string(socket).unwrap(), "precious");
+    }
+
+    #[test]
+    fn project_requests_reach_the_database_and_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let work = dir.path().canonicalize().unwrap().join("work");
+        fs::create_dir(&work).unwrap();
+        let add = Command::Project(ProjectRequest::Add {
+            path: work.clone().into(),
+            name: None,
+        });
+        let daemon = start(&paths, WAIT);
+        assert!(matches!(daemon.call(add), Ok(Reply::Projects(added)) if added.len() == 1));
+        daemon.stop();
+
+        let daemon = start(&paths, WAIT);
+        let listed = daemon.call(Command::Project(ProjectRequest::List));
+
+        let Ok(Reply::Projects(projects)) = listed else {
+            panic!("expected projects, got {listed:?}");
+        };
+        assert_eq!(projects[0].path, work.into_os_string());
+        daemon.stop();
+    }
+
+    #[test]
+    fn a_reply_too_large_to_send_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let mut database = Database::open(&paths.database_file()).unwrap();
+        for index in 0..400 {
+            let path = format!("/{index}/{}", "a".repeat(200));
+            let project = Project {
+                id: ProjectId::random(),
+                name: ProjectName::new(format!("p{index}")).unwrap(),
+                path: AbsolutePath::new(path).unwrap(),
+                enabled: true,
+            };
+            database.add_project(&project).unwrap();
+        }
+        drop(database);
+        let daemon = start(&paths, WAIT);
+
+        let reply = daemon.call(Command::Project(ProjectRequest::List));
+
+        assert!(
+            matches!(&reply, Ok(Reply::Error(message)) if message.contains("too large")),
+            "{reply:?}"
+        );
+        daemon.stop();
     }
 
     #[test]
