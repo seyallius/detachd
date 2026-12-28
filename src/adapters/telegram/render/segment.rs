@@ -38,35 +38,35 @@ const SEGMENTATION: &[u8] = b"detachd-segmentation-1";
 
 /// The parts of one message, in order, with a fingerprint of how they were cut.
 #[derive(Debug)]
-pub(super) struct Plan {
+pub(crate) struct Plan {
     parts: Vec<Vec<Block>>,
     fingerprint: u64,
 }
 
 impl Plan {
-    pub(super) fn part_count(&self) -> usize {
+    pub(crate) fn part_count(&self) -> usize {
         self.parts.len()
     }
 
-    pub(super) fn part(&self, index: usize) -> Option<&[Block]> {
+    pub(crate) fn part(&self, index: usize) -> Option<&[Block]> {
         self.parts.get(index).map(Vec::as_slice)
     }
 
     /// Changes when the message, the splitting rules or the renderers change.
     /// A stored cursor from another fingerprint must not be resumed.
-    pub(super) fn fingerprint(&self) -> u64 {
+    pub(crate) fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
 }
 
 /// One part in every rendering. Each is what Telegram receives for that format.
-pub(super) struct Forms {
-    pub(super) html: String,
-    pub(super) plain: String,
-    pub(super) rich: Value,
+pub(crate) struct Forms {
+    pub(crate) html: String,
+    pub(crate) plain: String,
+    pub(crate) rich: Value,
 }
 
-pub(super) fn forms(part: &[Block]) -> Forms {
+pub(crate) fn forms(part: &[Block]) -> Forms {
     Forms {
         html: text::html(part),
         plain: text::plain(part),
@@ -76,7 +76,7 @@ pub(super) fn forms(part: &[Block]) -> Forms {
 
 /// Splits a message. A message that cannot be split within the budgets is
 /// refused with a reason, never cut.
-pub(super) fn plan(markdown: &Markdown) -> Result<Plan, DeliveryError> {
+pub(crate) fn plan(markdown: &Markdown) -> Result<Plan, DeliveryError> {
     let source = markdown.as_str();
     if source.len() > MAX_SOURCE {
         return Err(too_large());

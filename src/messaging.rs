@@ -4,7 +4,7 @@
 //! wire details stay inside the provider's adapter; the application only deals
 //! in [`Markdown`] content and the outcome classes below.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, ops::Range, time::Duration};
 
 use crate::domain::{ConversationId, DomainError, MessageId, ProviderInstanceId};
 
@@ -28,10 +28,40 @@ impl Markdown {
     }
 }
 
-/// A message the provider accepted, identified within its conversation.
+/// A position in one notification's delivery. Each provider decides what it
+/// holds and checks it again when it is read back; the queue only stores the
+/// text and never interprets it. A position that does not match its content or
+/// settings is refused, not guessed at.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Delivered {
+pub struct Cursor(String);
+
+impl Cursor {
+    /// Restores a position saved by [`Cursor::as_stored`]. Its validity is for
+    /// the provider to decide when it is used.
+    pub fn from_stored(text: String) -> Self {
+        Self(text)
+    }
+
+    pub fn as_stored(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One provider message the provider accepted, and the units of the plan it
+/// covers. Its id belongs in the routing record, next to the units.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sent {
+    pub units: Range<usize>,
     pub message_id: MessageId,
+}
+
+/// The result of one attempt to send the next unit. `cursor` is the position
+/// after the attempt. It moves only when a unit was accepted, except that a
+/// provider may also record a format it has given up on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub cursor: Cursor,
+    pub outcome: Result<Sent, DeliveryError>,
 }
 
 /// Why a send did not succeed. Each variant says what the delivery queue does
@@ -72,89 +102,218 @@ pub enum DeliveryError {
     Paused { reason: String },
 }
 
-/// Sends messages to conversations of one provider instance.
+/// Sends notifications to conversations of one provider instance.
 ///
-/// One notification can become several provider messages, for example when a
-/// long reply is split. Each `send` covers exactly one provider message, and the
-/// caller tracks delivery and the message mapping of each one separately:
-/// success for one part says nothing about the others.
+/// A notification becomes a [`MessagingProvider::Plan`] of one or more units.
+/// Each unit is one provider message, and the caller records each accepted unit
+/// separately: success for one unit says nothing about the others. A unit that
+/// was accepted is never sent again, even if a later unit fails.
 ///
-/// The method returns `impl Future`, so the trait is not dyn-compatible and a
-/// `dyn MessagingProvider` cannot be built. Adapters are chosen at compile time,
-/// through a type parameter. A provider chosen at run time would need a boxed
-/// future wrapper, which should be added then, not now.
+/// The provider owns the format decisions. A plan and its units are fixed by the
+/// content, so a position from an earlier attempt points at the same units.
+///
+/// The methods return `impl Future`, so the trait is not dyn-compatible.
+/// Adapters are chosen at compile time, through a type parameter.
 pub trait MessagingProvider: Send + Sync {
+    /// The units of one notification, decided before the first send.
+    type Plan: Send + Sync;
+
     /// Identifies the instance: a different endpoint or bot is a different one.
     fn instance(&self) -> &ProviderInstanceId;
 
-    /// Sends one message. Success means the provider accepted exactly one
-    /// message, and its id is returned for the routing record.
-    fn send(
+    /// Splits `content` into units. Refuses content that cannot be split within
+    /// the provider's limits, with the reason; nothing is sent.
+    fn plan(&self, content: &Markdown) -> Result<Self::Plan, DeliveryError>;
+
+    /// The position before the first unit.
+    fn start(&self, plan: &Self::Plan) -> Cursor;
+
+    /// Whether every unit of `plan` has been accepted. A position that does not
+    /// match `plan` is not complete.
+    fn is_complete(&self, plan: &Self::Plan, cursor: &Cursor) -> bool;
+
+    /// Attempts the first unit after `cursor`. Must not send anything when the
+    /// position does not match the plan.
+    fn send_next(
         &self,
         conversation: &ConversationId,
-        content: &Markdown,
-    ) -> impl Future<Output = Result<Delivered, DeliveryError>> + Send;
+        plan: &Self::Plan,
+        cursor: &Cursor,
+    ) -> impl Future<Output = Step> + Send;
+}
+
+/// Sends the units of `plan` after `cursor` until the plan is complete or a
+/// step fails. `record` sees every step, failed ones included, before the next
+/// attempt, so a caller can persist each accepted unit at once.
+///
+/// Returns the last position and whether the plan completed. A step that
+/// reports success without moving the position stops the loop with `Paused`:
+/// repeating it would send the same unit again.
+pub async fn deliver<P: MessagingProvider>(
+    provider: &P,
+    conversation: &ConversationId,
+    plan: &P::Plan,
+    mut cursor: Cursor,
+    mut record: impl FnMut(&Step),
+) -> (Cursor, Result<(), DeliveryError>) {
+    loop {
+        if provider.is_complete(plan, &cursor) {
+            return (cursor, Ok(()));
+        }
+        let step = provider.send_next(conversation, plan, &cursor).await;
+        record(&step);
+        let advanced = step.cursor != cursor;
+        cursor = step.cursor;
+        match step.outcome {
+            Err(error) => return (cursor, Err(error)),
+            Ok(_) if !advanced => {
+                return (
+                    cursor,
+                    Err(DeliveryError::Paused {
+                        reason: "a delivery step succeeded without moving; it was stopped"
+                            .to_owned(),
+                    }),
+                );
+            }
+            Ok(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Accepts messages of up to ten bytes, like a provider with a small limit.
+    /// Splits text into units of up to `UNIT` bytes, like a provider with a
+    /// small limit. A unit whose index is `fail_at` is refused, to test stops.
+    const UNIT: usize = 10;
+
     struct Fake {
         instance: ProviderInstanceId,
+        fail_at: Option<usize>,
+        stall: bool,
     }
 
-    impl MessagingProvider for Fake {
-        fn instance(&self) -> &ProviderInstanceId {
-            &self.instance
-        }
-
-        async fn send(
-            &self,
-            _conversation: &ConversationId,
-            content: &Markdown,
-        ) -> Result<Delivered, DeliveryError> {
-            if content.as_str().len() <= 10 {
-                Ok(Delivered {
-                    message_id: MessageId::new("1").unwrap(),
-                })
-            } else {
-                Err(DeliveryError::Formatting {
-                    reason: "too long".to_owned(),
-                })
+    impl Fake {
+        fn new(fail_at: Option<usize>, stall: bool) -> Self {
+            Self {
+                instance: ProviderInstanceId::new("fake:1").unwrap(),
+                fail_at,
+                stall,
             }
         }
     }
 
-    #[tokio::test]
-    async fn a_generic_caller_sends_through_a_provider_on_another_task() {
-        async fn deliver<P: MessagingProvider>(
-            provider: &P,
-            text: &str,
-        ) -> Result<Delivered, DeliveryError> {
-            let conversation = ConversationId::new("42").unwrap();
-            provider
-                .send(&conversation, &Markdown::new(text).unwrap())
-                .await
-        }
-        let fake = Fake {
-            instance: ProviderInstanceId::new("fake:1").unwrap(),
-        };
-        assert_eq!(fake.instance().as_str(), "fake:1");
+    impl MessagingProvider for Fake {
+        /// The number of units.
+        type Plan = usize;
 
-        // Spawning requires the returned future to be Send.
-        let (short, long) = tokio::spawn(async move {
-            (
-                deliver(&fake, "short").await,
-                deliver(&fake, "a much longer text").await,
-            )
+        fn instance(&self) -> &ProviderInstanceId {
+            &self.instance
+        }
+
+        fn plan(&self, content: &Markdown) -> Result<usize, DeliveryError> {
+            Ok(content.as_str().len().div_ceil(UNIT))
+        }
+
+        fn start(&self, _plan: &usize) -> Cursor {
+            Cursor::from_stored("0".to_owned())
+        }
+
+        fn is_complete(&self, plan: &usize, cursor: &Cursor) -> bool {
+            cursor.as_stored().parse::<usize>().ok() == Some(*plan)
+        }
+
+        async fn send_next(
+            &self,
+            _conversation: &ConversationId,
+            _plan: &usize,
+            cursor: &Cursor,
+        ) -> Step {
+            let next: usize = cursor.as_stored().parse().unwrap_or(usize::MAX);
+            if self.stall {
+                return Step {
+                    cursor: cursor.clone(),
+                    outcome: Ok(Sent {
+                        units: next..next,
+                        message_id: MessageId::new("1").unwrap(),
+                    }),
+                };
+            }
+            if self.fail_at == Some(next) {
+                return Step {
+                    cursor: cursor.clone(),
+                    outcome: Err(DeliveryError::Formatting {
+                        reason: "too long".to_owned(),
+                    }),
+                };
+            }
+            Step {
+                cursor: Cursor::from_stored((next + 1).to_string()),
+                outcome: Ok(Sent {
+                    units: next..next + 1,
+                    message_id: MessageId::new((next + 1).to_string()).unwrap(),
+                }),
+            }
+        }
+    }
+
+    fn conversation() -> ConversationId {
+        ConversationId::new("42").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_generic_caller_delivers_every_unit_on_another_task() {
+        let fake = Fake::new(None, false);
+        let plan = fake.plan(&Markdown::new("twenty five bytes of text").unwrap()).unwrap();
+        let start = fake.start(&plan);
+
+        // Spawning requires the delivery future to be Send.
+        let (last, done, recorded) = tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            let (last, done) = deliver(&fake, &conversation(), &plan, start, |step| {
+                recorded.push(step.clone());
+            })
+            .await;
+            (last, done, recorded)
         })
         .await
         .unwrap();
 
-        assert!(short.is_ok());
-        assert!(matches!(long, Err(DeliveryError::Formatting { .. })));
+        assert!(done.is_ok());
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(last.as_stored(), "3");
+    }
+
+    #[tokio::test]
+    async fn a_failed_unit_stops_the_delivery_and_keeps_the_accepted_ones() {
+        let fake = Fake::new(Some(1), false);
+        let plan = fake.plan(&Markdown::new("twenty five bytes of text").unwrap()).unwrap();
+        let mut recorded = Vec::new();
+        let (last, done) = deliver(&fake, &conversation(), &plan, fake.start(&plan), |step| {
+            recorded.push(step.clone());
+        })
+        .await;
+
+        assert!(matches!(done, Err(DeliveryError::Formatting { .. })));
+        assert_eq!(last.as_stored(), "1");
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].outcome.is_ok());
+        assert!(recorded[1].outcome.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_step_that_claims_success_without_moving_is_stopped_not_repeated() {
+        let fake = Fake::new(None, true);
+        let plan = fake.plan(&Markdown::new("text").unwrap()).unwrap();
+        let mut recorded = 0;
+        let (_, done) = deliver(&fake, &conversation(), &plan, fake.start(&plan), |_| {
+            recorded += 1;
+        })
+        .await;
+
+        assert!(matches!(done, Err(DeliveryError::Paused { .. })));
+        assert_eq!(recorded, 1);
     }
 
     #[test]

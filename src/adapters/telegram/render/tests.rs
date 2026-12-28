@@ -3,8 +3,21 @@
 
 use serde_json::json;
 
-use super::{document::parse, html, plain, rich, rich_message, text};
+use super::{document::parse, rich, text};
 use crate::messaging::Markdown;
+
+/// The renderers applied to a whole message, as the tests compare them.
+fn html(markdown: &Markdown) -> String {
+    text::html(&parse(markdown.as_str()))
+}
+
+fn plain(markdown: &Markdown) -> String {
+    text::plain(&parse(markdown.as_str()))
+}
+
+fn rich_message(markdown: &Markdown) -> serde_json::Value {
+    rich::message(&parse(markdown.as_str()))
+}
 
 fn md(source: &str) -> Markdown {
     Markdown::new(source).expect("fixtures are not empty")

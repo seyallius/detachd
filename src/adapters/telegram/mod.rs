@@ -1,12 +1,9 @@
 //! The Telegram Bot API adapter. Telegram-compatible services that speak the same
 //! API, such as Rasagram, use it with a different endpoint.
 
-// The delivery path calls the HTML and rich sends from the next commit; until then only tests do.
-#[cfg_attr(not(test), allow(dead_code))]
 mod client;
+mod delivery;
 pub mod credentials;
-// Delivery uses the renderers from checkpoint 4; until then only the tests call them.
-#[cfg_attr(not(test), allow(dead_code))]
 mod render;
 pub mod settings;
 #[cfg(test)]
@@ -16,16 +13,13 @@ use std::time::Duration;
 
 use client::Api;
 use credentials::BotToken;
-use settings::{ApiEndpoint, ChatId, TelegramSettings};
+use render::Plan;
+use settings::{ApiEndpoint, ChatId, Format, TelegramSettings};
 
 use crate::{
-    domain::{ConversationId, DomainError, MessageId, ProviderInstanceId},
-    messaging::{Delivered, DeliveryError, Markdown, MessagingProvider},
+    domain::{ConversationId, DomainError, ProviderInstanceId},
+    messaging::{Cursor, DeliveryError, Markdown, MessagingProvider, Step},
 };
-
-/// Longest plain-text message sent as one message. This is an engineering
-/// budget; splitting a longer one is not implemented, so it is refused, never cut.
-const PLAIN_TEXT_LIMIT: usize = 4096;
 
 /// Bounds each request to the API, including reading the reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -70,6 +64,7 @@ pub struct TelegramProvider {
     instance: ProviderInstanceId,
     chat: ChatId,
     conversation: ConversationId,
+    format: Format,
 }
 
 impl TelegramProvider {
@@ -119,6 +114,7 @@ impl TelegramProvider {
             instance: instance_id(&settings.api_url, me.id)?,
             chat: settings.chat_id,
             conversation: ConversationId::new(chat_id.to_string())?,
+            format: settings.format,
         })
     }
 
@@ -128,37 +124,35 @@ impl TelegramProvider {
     }
 }
 
+/// A notification split into Telegram messages. Built from the content alone,
+/// so the same content always has the same parts.
+pub struct TelegramPlan(Plan);
+
 impl MessagingProvider for TelegramProvider {
+    type Plan = TelegramPlan;
+
     fn instance(&self) -> &ProviderInstanceId {
         &self.instance
     }
 
-    async fn send(
+    fn plan(&self, content: &Markdown) -> Result<TelegramPlan, DeliveryError> {
+        render::plan(content).map(TelegramPlan)
+    }
+
+    fn start(&self, plan: &TelegramPlan) -> Cursor {
+        delivery::start(self.format, &plan.0)
+    }
+
+    fn is_complete(&self, plan: &TelegramPlan, cursor: &Cursor) -> bool {
+        delivery::is_complete(self.format, &plan.0, cursor)
+    }
+
+    async fn send_next(
         &self,
         conversation: &ConversationId,
-        content: &Markdown,
-    ) -> Result<Delivered, DeliveryError> {
-        if conversation != &self.conversation {
-            return Err(DeliveryError::Rejected {
-                reason: "the conversation is not the verified private chat".to_owned(),
-            });
-        }
-        if content.as_str().len() > PLAIN_TEXT_LIMIT {
-            return Err(DeliveryError::Rejected {
-                reason: format!(
-                    "the message is longer than {PLAIN_TEXT_LIMIT} bytes and splitting is not available yet"
-                ),
-            });
-        }
-        // Plain text for now: the Markdown is sent as written, not rendered.
-        let sent = self
-            .api
-            .send_text(self.chat.get(), content.as_str())
-            .await?;
-        let message_id =
-            MessageId::new(sent.message_id.to_string()).map_err(|_| DeliveryError::Ambiguous {
-                reason: "the reply had no usable message id".to_owned(),
-            })?;
-        Ok(Delivered { message_id })
+        plan: &TelegramPlan,
+        cursor: &Cursor,
+    ) -> Step {
+        self.send_part(conversation, &plan.0, cursor).await
     }
 }

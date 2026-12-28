@@ -8,26 +8,9 @@
 mod document;
 mod rich;
 mod segment;
+
+pub(super) use segment::{Forms, Plan, forms, plan};
 #[cfg(test)]
 mod tests;
 mod text;
 
-use crate::messaging::Markdown;
-
-/// Telegram-compatible HTML. Text is escaped, and raw HTML in the Markdown is shown
-/// as text rather than passed through as markup.
-pub(super) fn html(markdown: &Markdown) -> String {
-    text::html(&document::parse(markdown.as_str()))
-}
-
-/// Readable plain text. It keeps headings, list structure, code and table cells,
-/// and it is the final fallback when a formatted form is rejected.
-pub(super) fn plain(markdown: &Markdown) -> String {
-    text::plain(&document::parse(markdown.as_str()))
-}
-
-/// The `rich_message` value for sendRichMessage: `{"blocks": [...]}`, with
-/// structured blocks only.
-pub(super) fn rich_message(markdown: &Markdown) -> serde_json::Value {
-    rich::message(&document::parse(markdown.as_str()))
-}

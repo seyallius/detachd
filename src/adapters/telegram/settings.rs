@@ -3,7 +3,7 @@
 //! The bot token is not here. It is a secret and lives in its own file; see
 //! [`super::credentials`].
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// Why an API address was refused. Messages never repeat the address, since it
@@ -111,7 +111,7 @@ impl ChatId {
 }
 
 /// How Markdown is sent: see the rendering checkpoint for what each mode does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
     #[default]

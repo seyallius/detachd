@@ -4,7 +4,10 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -13,7 +16,10 @@ use serde_json::Value;
 
 use super::settings::Format;
 use super::*;
-use crate::messaging::Markdown;
+use crate::{
+    domain::MessageId,
+    messaging::{Markdown, deliver},
+};
 
 const TOKEN: &str = "123:SECRET-test-token";
 const RATE_LIMITED: &str = r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 3","parameters":{"retry_after":3}}"#;
@@ -49,10 +55,10 @@ fn healthy(path: &str) -> Reply {
     }
 }
 
-/// `healthy`, except that `sendMessage` is answered by `answer`.
+/// `healthy`, except that both send methods are answered by `answer`.
 fn sending(answer: fn() -> Reply) -> impl Fn(&str, &str) -> Reply + Send + 'static {
     move |path, _body| {
-        if path.ends_with("/sendMessage") {
+        if path.ends_with("/sendMessage") || path.ends_with("/sendRichMessage") {
             answer()
         } else {
             healthy(path)
@@ -183,6 +189,30 @@ fn settings_for(endpoint: ApiEndpoint, chat: i64) -> TelegramSettings {
     }
 }
 
+/// Plans and delivers `text` as the notification path does. Returns the ids of
+/// the accepted messages, or the first refusal.
+async fn send(
+    provider: &TelegramProvider,
+    conversation: &ConversationId,
+    text: &Markdown,
+) -> Result<Vec<MessageId>, DeliveryError> {
+    let plan = provider.plan(text)?;
+    let mut ids = Vec::new();
+    let (_, outcome) = deliver(
+        provider,
+        conversation,
+        &plan,
+        provider.start(&plan),
+        |step| {
+            if let Ok(sent) = &step.outcome {
+                ids.push(sent.message_id.clone());
+            }
+        },
+    )
+    .await;
+    outcome.map(|()| ids)
+}
+
 fn conversation() -> ConversationId {
     ConversationId::new("42").unwrap()
 }
@@ -192,9 +222,15 @@ fn markdown(text: &str) -> Markdown {
 }
 
 async fn connected(mock: &Mock) -> TelegramProvider {
-    TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token())
-        .await
-        .unwrap()
+    connected_with(mock, Format::Auto).await
+}
+
+async fn connected_with(mock: &Mock, format: Format) -> TelegramProvider {
+    let settings = TelegramSettings {
+        format,
+        ..settings_for(mock.endpoint(), 42)
+    };
+    TelegramProvider::connect(&settings, token()).await.unwrap()
 }
 
 fn connect_error(result: Result<TelegramProvider, ConnectError>) -> ConnectError {
@@ -226,7 +262,7 @@ fn assert_redacted(error: &(dyn std::error::Error + 'static)) {
 }
 
 #[tokio::test]
-async fn verifies_the_bot_and_chat_then_sends_plain_text() {
+async fn verifies_the_bot_and_chat_then_sends_rich_blocks_by_default() {
     let mock = Mock::start(sending(|| {
         reply(200, r#"{"ok":true,"result":{"message_id":7}}"#)
     }));
@@ -236,15 +272,32 @@ async fn verifies_the_bot_and_chat_then_sends_plain_text() {
         provider.instance().as_str(),
         format!("telegram:{}#123", mock.base)
     );
-    let delivered = provider
-        .send(&conversation(), &markdown("**not** rendered"))
+    let ids = send(&provider, &conversation(), &markdown("**bold** text"))
         .await
         .unwrap();
 
-    assert_eq!(delivered.message_id.as_str(), "7");
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids[0].as_str(), "7");
+    let sent = mock.last_body("/sendRichMessage");
+    assert_eq!(sent["chat_id"], 42);
+    assert!(sent["rich_message"]["blocks"].is_array(), "{sent}");
+    assert_eq!(mock.count("/sendMessage"), 0);
+}
+
+#[tokio::test]
+async fn the_plain_format_sends_text_without_parse_mode() {
+    let mock = Mock::start(sending(|| {
+        reply(200, r#"{"ok":true,"result":{"message_id":7}}"#)
+    }));
+    let provider = connected_with(&mock, Format::Plain).await;
+
+    send(&provider, &conversation(), &markdown("**not** rendered"))
+        .await
+        .unwrap();
+
     let sent = mock.last_body("/sendMessage");
     assert_eq!(sent["chat_id"], 42);
-    assert_eq!(sent["text"], "**not** rendered");
+    assert_eq!(sent["text"], "not rendered");
     assert!(sent.get("parse_mode").is_none());
 }
 
@@ -423,7 +476,7 @@ async fn each_failed_send_is_classified_by_what_happens_next() {
                     r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}"#,
                 )
             },
-            "formatting",
+            "rejected",
         ),
         (
             || {
@@ -462,12 +515,13 @@ async fn each_failed_send_is_classified_by_what_happens_next() {
         ),
     ];
 
+    // The plain format sends one request and has no fallback, so each reply's
+    // classification is what shows. A too-long refusal here is a rejection.
     for (answer, expected) in cases {
         let mock = Mock::start(sending(answer));
-        let provider = connected(&mock).await;
+        let provider = connected_with(&mock, Format::Plain).await;
 
-        let error = provider
-            .send(&conversation(), &markdown("hello"))
+        let error = send(&provider, &conversation(), &markdown("hello"))
             .await
             .unwrap_err();
 
@@ -481,8 +535,7 @@ async fn rate_limiting_reports_the_retry_after_the_api_asked_for() {
     let mock = Mock::start(sending(|| reply(429, RATE_LIMITED)));
     let provider = connected(&mock).await;
 
-    let error = provider
-        .send(&conversation(), &markdown("hello"))
+    let error = send(&provider, &conversation(), &markdown("hello"))
         .await
         .unwrap_err();
 
@@ -505,13 +558,14 @@ async fn a_send_that_times_out_is_ambiguous_and_is_sent_once() {
     .await
     .unwrap();
 
-    let error = provider
-        .send(&conversation(), &markdown("hello"))
+    let error = send(&provider, &conversation(), &markdown("hello"))
         .await
         .unwrap_err();
 
     assert_eq!(kind(&error), "ambiguous", "{error}");
-    assert_eq!(mock.count("/sendMessage"), 1);
+    // An unknown outcome is never retried in another format: that could send twice.
+    assert_eq!(mock.count("/sendRichMessage"), 1);
+    assert_eq!(mock.count("/sendMessage"), 0);
 }
 
 #[tokio::test]
@@ -519,8 +573,7 @@ async fn replies_that_echo_the_token_never_leak_it() {
     let mock = Mock::start(sending(|| reply(400, ECHOES_TOKEN)));
     let provider = connected(&mock).await;
 
-    let error = provider
-        .send(&conversation(), &markdown("hello"))
+    let error = send(&provider, &conversation(), &markdown("hello"))
         .await
         .unwrap_err();
 
@@ -529,23 +582,198 @@ async fn replies_that_echo_the_token_never_leak_it() {
 }
 
 #[tokio::test]
-async fn refuses_another_conversation_or_oversized_text_without_sending() {
+async fn refuses_another_conversation_and_sends_nothing() {
     let mock = Mock::start(sending(|| {
         reply(200, r#"{"ok":true,"result":{"message_id":7}}"#)
     }));
     let provider = connected(&mock).await;
 
     let other = ConversationId::new("43").unwrap();
-    let error = provider.send(&other, &markdown("hi")).await.unwrap_err();
+    let error = send(&provider, &other, &markdown("hi")).await.unwrap_err();
     assert_eq!(kind(&error), "rejected", "{error}");
+    assert_eq!(mock.count("/sendRichMessage") + mock.count("/sendMessage"), 0);
+}
 
-    let long = "a".repeat(PLAIN_TEXT_LIMIT + 1);
-    let error = provider
-        .send(&conversation(), &markdown(&long))
+#[tokio::test]
+async fn a_long_message_is_sent_in_parts_that_each_arrive_once() {
+    let mock = Mock::start(sending(|| {
+        reply(200, r#"{"ok":true,"result":{"message_id":7}}"#)
+    }));
+    let provider = connected(&mock).await;
+
+    let ids = send(&provider, &conversation(), &markdown(&"word ".repeat(1500)))
+        .await
+        .unwrap();
+
+    assert!(ids.len() > 1, "expected parts, got {}", ids.len());
+    assert_eq!(mock.count("/sendRichMessage"), ids.len());
+}
+
+#[tokio::test]
+async fn a_word_longer_than_a_part_is_refused_before_anything_is_sent() {
+    let mock = Mock::start(sending(|| {
+        reply(200, r#"{"ok":true,"result":{"message_id":7}}"#)
+    }));
+    let provider = connected(&mock).await;
+
+    let error = send(&provider, &conversation(), &markdown(&"a".repeat(5000)))
         .await
         .unwrap_err();
+
     assert_eq!(kind(&error), "rejected", "{error}");
+    assert_eq!(mock.count("/sendRichMessage") + mock.count("/sendMessage"), 0);
+}
+
+/// Rasagram's reply to a rich block type it does not support (verified on a test bot).
+const RICH_UNSUPPORTED: &str = r#"{"ok":false,"error_code":500,"description":"Bad Request: rich block type \"detachd_unknown_probe\" is not supported"}"#;
+const TOKEN_INVALID: &str =
+    r#"{"ok":false,"error_code":500,"description":"rpc error: code = Code(400) desc = TOKEN_INVALID"}"#;
+/// Standard Telegram's wording for an HTML parse failure.
+const CANT_PARSE: &str = r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Can't find end tag corresponding to start tag \"b\""}"#;
+
+fn accepted(message_id: u64) -> Reply {
+    reply(
+        200,
+        &format!(r#"{{"ok":true,"result":{{"message_id":{message_id}}}}}"#),
+    )
+}
+
+#[tokio::test]
+async fn an_unsupported_rich_format_falls_back_to_html_and_stays_there() {
+    let sent_as_text = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&sent_as_text);
+    let mock = Mock::start(move |path, _| {
+        if path.ends_with("/sendRichMessage") {
+            reply(200, RICH_UNSUPPORTED)
+        } else if path.ends_with("/sendMessage") {
+            let id = counter.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            accepted(id)
+        } else {
+            healthy(path)
+        }
+    });
+    let provider = connected(&mock).await;
+
+    let ids = send(&provider, &conversation(), &markdown(&"word ".repeat(1500)))
+        .await
+        .unwrap();
+
+    assert!(ids.len() > 1, "expected parts, got {}", ids.len());
+    // Only the first part tried rich; the rest start in html.
+    assert_eq!(mock.count("/sendRichMessage"), 1);
+    assert_eq!(mock.count("/sendMessage"), ids.len());
+    assert_eq!(mock.last_body("/sendMessage")["parse_mode"], "HTML");
+}
+
+#[tokio::test]
+async fn an_explicit_html_format_refused_by_telegram_is_rejected_not_retried_as_plain() {
+    let mock = Mock::start(sending(|| reply(200, CANT_PARSE)));
+    let provider = connected_with(&mock, Format::Html).await;
+
+    let error = send(&provider, &conversation(), &markdown("**open"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(kind(&error), "rejected", "{error}");
+    assert_eq!(mock.count("/sendMessage"), 1);
+    assert_eq!(mock.count("/sendRichMessage"), 0);
+}
+
+#[tokio::test]
+async fn a_refused_token_pauses_without_trying_another_format() {
+    let mock = Mock::start(sending(|| reply(200, TOKEN_INVALID)));
+    let provider = connected(&mock).await;
+
+    let error = send(&provider, &conversation(), &markdown("hello"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(kind(&error), "paused", "{error}");
+    assert_redacted(&error);
     assert_eq!(mock.count("/sendMessage"), 0);
+}
+
+#[tokio::test]
+async fn an_accepted_part_is_never_sent_again_after_a_later_failure() {
+    let rich_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&rich_calls);
+    let mock = Mock::start(move |path, _| {
+        if path.ends_with("/sendRichMessage") {
+            // The second call fails transiently; every other call is accepted.
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                1 => reply(500, r#"{"ok":false,"error_code":500,"description":"Internal"}"#),
+                call => accepted(call as u64 + 1),
+            }
+        } else {
+            healthy(path)
+        }
+    });
+    let provider = connected(&mock).await;
+    let plan = provider
+        .plan(&markdown(&"word ".repeat(1500)))
+        .expect("the fixture fits");
+
+    let mut first_run = Vec::new();
+    let (position, first) = deliver(
+        &provider,
+        &conversation(),
+        &plan,
+        provider.start(&plan),
+        |step| {
+            if let Ok(sent) = &step.outcome {
+                first_run.push(sent.message_id.clone());
+            }
+        },
+    )
+    .await;
+    assert!(matches!(first, Err(DeliveryError::Transient { .. })), "{first:?}");
+
+    // The position is kept as text, as a restart would keep it.
+    let restored = Cursor::from_stored(position.as_stored().to_owned());
+    let mut second_run = Vec::new();
+    let (_, second) = deliver(&provider, &conversation(), &plan, restored, |step| {
+        if let Ok(sent) = &step.outcome {
+            second_run.push(sent.message_id.clone());
+        }
+    })
+    .await;
+
+    assert!(second.is_ok(), "{second:?}");
+    assert_eq!(first_run.len(), 1);
+    // One accepted part, one failed attempt, then each remaining part once.
+    assert_eq!(mock.count("/sendRichMessage"), 2 + second_run.len());
+}
+
+#[tokio::test]
+async fn a_position_for_other_content_settings_or_text_is_refused_without_sending() {
+    let mock = Mock::start(sending(|| {
+        reply(200, r#"{"ok":true,"result":{"message_id":7}}"#)
+    }));
+    let provider = connected(&mock).await;
+    let short = provider.plan(&markdown("one")).expect("fits");
+    let long = provider
+        .plan(&markdown(&"word ".repeat(1500)))
+        .expect("fits");
+    let cursor = provider.start(&short);
+    let conversation = conversation();
+
+    // A position from different content.
+    let step = provider.send_next(&conversation, &long, &cursor).await;
+    assert!(matches!(step.outcome, Err(DeliveryError::Paused { .. })), "{:?}", step.outcome);
+
+    // Text that is not a position.
+    let garbage = Cursor::from_stored("not a position".to_owned());
+    assert!(!provider.is_complete(&short, &garbage));
+    let step = provider.send_next(&conversation, &short, &garbage).await;
+    assert!(matches!(step.outcome, Err(DeliveryError::Paused { .. })), "{:?}", step.outcome);
+
+    // A position from another format setting.
+    let plain = connected_with(&mock, Format::Plain).await;
+    let plain_plan = plain.plan(&markdown("one")).expect("fits");
+    let step = plain.send_next(&conversation, &plain_plan, &cursor).await;
+    assert!(matches!(step.outcome, Err(DeliveryError::Paused { .. })), "{:?}", step.outcome);
+
+    assert_eq!(mock.count("/sendRichMessage") + mock.count("/sendMessage"), 0);
 }
 
 /// An instance is identified by its endpoint and bot, and by nothing else.

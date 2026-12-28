@@ -12,10 +12,10 @@ use crate::{
     adapters::telegram::{
         ConnectError, TelegramProvider,
         credentials::{CredentialError, load_bot_token},
-        settings::{Format, TelegramSettings},
+        settings::TelegramSettings,
     },
     domain::DomainError,
-    messaging::{DeliveryError, Markdown, MessagingProvider},
+    messaging::{DeliveryError, Markdown, MessagingProvider, deliver},
 };
 
 const TEST_TEXT: &str = "Detachd test message: if you can read this, Detachd can deliver to this chat. No action is needed.";
@@ -55,17 +55,6 @@ pub fn test(
         config: config_file.to_owned(),
         token: token_file.to_owned(),
     })?;
-    if settings.format != Format::Plain {
-        // Said before any request, so an explicit rich or HTML setting is never
-        // silently ignored.
-        let name = format!("{:?}", settings.format).to_lowercase();
-        writeln!(
-            out,
-            "Note: format is {name} in the configuration, but this test sends plain text only. \
-             It does not verify rich or HTML formatting."
-        )?;
-    }
-
     // A small runtime of its own: the daemon's runtime is not running here.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -92,17 +81,25 @@ async fn send_test(
     )?;
 
     let text = Markdown::new(TEST_TEXT)?;
-    match provider.send(provider.conversation(), &text).await {
-        Ok(delivered) => {
-            writeln!(
-                out,
-                "Sent the test message (message id {}).",
-                delivered.message_id.as_str()
-            )?;
-            Ok(())
-        }
-        Err(error) => Err(NotifyError::Send(send_failure(&error))),
-    }
+    let plan = provider
+        .plan(&text)
+        .map_err(|error| NotifyError::Send(send_failure(&error)))?;
+    let mut sent = Vec::new();
+    let (_, outcome) = deliver(
+        &provider,
+        provider.conversation(),
+        &plan,
+        provider.start(&plan),
+        |step| {
+            if let Ok(accepted) = &step.outcome {
+                sent.push(accepted.message_id.as_str().to_owned());
+            }
+        },
+    )
+    .await;
+    outcome.map_err(|error| NotifyError::Send(send_failure(&error)))?;
+    writeln!(out, "Sent the test message (message id {}).", sent.join(", "))?;
+    Ok(())
 }
 
 /// The owner's explanation of a failed test send. An unknown outcome is named as
@@ -126,7 +123,7 @@ fn send_failure(error: &DeliveryError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::telegram::settings::{ApiEndpoint, ChatId};
+    use crate::adapters::telegram::settings::{ApiEndpoint, ChatId, Format};
 
     fn settings(format: Format) -> TelegramSettings {
         TelegramSettings {
@@ -155,38 +152,22 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_rich_format_is_said_before_anything_is_sent() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing_token = dir.path().join("telegram.token");
-        let mut out = Vec::new();
+    fn a_missing_token_fails_before_any_request_for_every_format() {
+        for format in [Format::Auto, Format::Rich, Format::Html, Format::Plain] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut out = Vec::new();
 
-        // The token file does not exist, so the test fails before any request.
-        let result = test(
-            Some(&settings(Format::Rich)),
-            &dir.path().join("config.toml"),
-            &missing_token,
-            &mut out,
-        );
+            // The token file does not exist, so the test fails before any request.
+            let result = test(
+                Some(&settings(format)),
+                &dir.path().join("config.toml"),
+                &dir.path().join("telegram.token"),
+                &mut out,
+            );
 
-        let shown = String::from_utf8(out).unwrap();
-        assert!(shown.contains("format is rich"), "{shown}");
-        assert!(shown.contains("plain text only"), "{shown}");
-        assert!(matches!(result, Err(NotifyError::Token(_))));
-    }
-
-    #[test]
-    fn plain_format_needs_no_note() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut out = Vec::new();
-
-        let _ = test(
-            Some(&settings(Format::Plain)),
-            &dir.path().join("config.toml"),
-            &dir.path().join("telegram.token"),
-            &mut out,
-        );
-
-        assert!(out.is_empty());
+            assert!(matches!(result, Err(NotifyError::Token(_))), "{format:?}");
+            assert!(out.is_empty(), "{format:?}");
+        }
     }
 
     #[test]
