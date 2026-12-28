@@ -39,7 +39,7 @@ Verified against the real Claude Code with a mock model API, not the Anthropic A
 - [x] Implement Markdown rendering and lossless chunking.
 - [ ] Persist message associations for every delivered chunk.
 - [ ] Implement global and per-project notification controls.
-- [x] Validate provider limits and conversation structure.
+- [ ] Validate provider limits and conversation structure.
 
 Verified on the official Telegram Bot API and Rasagram: [Telegram compatibility](telegram.md).
 
