@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     TelegramProvider,
-    render::{Forms, Plan, forms},
+    render::{Forms, Plan},
     settings::Format,
 };
 use crate::{
@@ -140,10 +140,9 @@ impl TelegramProvider {
         let Some(mut stored) = read(cursor, plan, self.format) else {
             return refuse(REFUSED);
         };
-        let Some(part) = plan.part(stored.next) else {
+        let Some(part_forms) = plan.forms_at(stored.next) else {
             return refuse("there is no part left to send; the delivery is already complete");
         };
-        let part_forms = forms(part);
         let index = stored.next;
 
         loop {
@@ -160,16 +159,22 @@ impl TelegramProvider {
                 }
                 Err(DeliveryError::Formatting { .. }) => match (self.format, stored.rung.lower()) {
                     (Format::Auto, Some(lower)) => stored.rung = lower,
-                    _ => {
-                        // Not retried in another format: the setting is explicit,
-                        // or no plainer format exists. The part is refused.
-                        let reason = format!(
-                            "Telegram refused this part in the {} format; \
-                             the format setting does not fall back",
-                            stored.rung.name()
-                        );
+                    (format, _) => {
+                        // The part is refused, not retried. The position keeps any
+                        // fallback already taken, so a later resume starts there.
+                        let reason = match format {
+                            Format::Auto => {
+                                "Telegram refused this part in every format it can be sent in"
+                                    .to_owned()
+                            }
+                            _ => format!(
+                                "Telegram refused this part in the {} format; the format \
+                                 setting does not fall back to another",
+                                stored.rung.name()
+                            ),
+                        };
                         return Step {
-                            cursor: cursor.clone(),
+                            cursor: write(&stored),
                             outcome: Err(DeliveryError::Rejected { reason }),
                         };
                     }

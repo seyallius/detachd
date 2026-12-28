@@ -745,6 +745,87 @@ async fn an_accepted_part_is_never_sent_again_after_a_later_failure() {
 }
 
 #[tokio::test]
+async fn a_refusal_after_accepted_parts_continues_in_html_without_resending_them() {
+    let rich_calls = Arc::new(AtomicUsize::new(0));
+    let rich_counter = Arc::clone(&rich_calls);
+    let html_calls = Arc::new(AtomicUsize::new(0));
+    let html_counter = Arc::clone(&html_calls);
+    let mock = Mock::start(move |path, _| {
+        if path.ends_with("/sendRichMessage") {
+            // The first two parts are accepted; rich is refused from the third on.
+            match rich_counter.fetch_add(1, Ordering::SeqCst) {
+                call @ 0..=1 => accepted(call as u64 + 1),
+                _ => reply(200, RICH_UNSUPPORTED),
+            }
+        } else if path.ends_with("/sendMessage") {
+            accepted(100 + html_counter.fetch_add(1, Ordering::SeqCst) as u64)
+        } else {
+            healthy(path)
+        }
+    });
+    let provider = connected(&mock).await;
+    let text: String = (0..3000).map(|i| format!("w{i} ")).collect();
+
+    let ids = send(&provider, &conversation(), &markdown(&text))
+        .await
+        .unwrap();
+
+    assert!(ids.len() >= 4, "expected several parts, got {}", ids.len());
+    // Rich was tried for the first two parts and the refused third; the rest are html.
+    assert_eq!(mock.count("/sendRichMessage"), 3);
+    assert_eq!(mock.count("/sendMessage"), ids.len() - 2);
+    // The first part's words are never sent again in html.
+    let html_bodies: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .filter(|(path, _)| path.ends_with("/sendMessage"))
+        .map(|(_, body)| body)
+        .collect();
+    assert!(html_bodies.iter().all(|body| !body.contains("w0 ")));
+}
+
+#[tokio::test]
+async fn a_failure_after_a_fallback_resumes_in_the_fallback_format() {
+    let html_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&html_calls);
+    let mock = Mock::start(move |path, _| {
+        if path.ends_with("/sendRichMessage") {
+            reply(200, RICH_UNSUPPORTED)
+        } else if path.ends_with("/sendMessage") {
+            match counter.fetch_add(1, Ordering::SeqCst) {
+                0 => reply(500, r#"{"ok":false,"error_code":500,"description":"Internal"}"#),
+                call => accepted(call as u64 + 1),
+            }
+        } else {
+            healthy(path)
+        }
+    });
+    let provider = connected(&mock).await;
+    let plan = provider.plan(&markdown("short text")).expect("fits");
+
+    let (position, first) = deliver(
+        &provider,
+        &conversation(),
+        &plan,
+        provider.start(&plan),
+        |_| {},
+    )
+    .await;
+    assert!(matches!(first, Err(DeliveryError::Transient { .. })), "{first:?}");
+    assert_eq!(mock.count("/sendRichMessage"), 1);
+
+    // Restored from its stored text, the position resumes in html: the fallback
+    // is not undone by the failure.
+    let restored = Cursor::from_stored(position.as_stored().to_owned());
+    let (_, second) = deliver(&provider, &conversation(), &plan, restored, |_| {}).await;
+
+    assert!(second.is_ok(), "{second:?}");
+    assert_eq!(mock.count("/sendRichMessage"), 1);
+    assert_eq!(mock.count("/sendMessage"), 2);
+    assert_eq!(mock.last_body("/sendMessage")["parse_mode"], "HTML");
+}
+
+#[tokio::test]
 async fn a_position_for_other_content_settings_or_text_is_refused_without_sending() {
     let mock = Mock::start(sending(|| {
         reply(200, r#"{"ok":true,"result":{"message_id":7}}"#)

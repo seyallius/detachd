@@ -48,7 +48,13 @@ impl Plan {
         self.parts.len()
     }
 
-    pub(crate) fn part(&self, index: usize) -> Option<&[Block]> {
+    /// The renderings of one part. Block stays inside `render`.
+    pub(crate) fn forms_at(&self, index: usize) -> Option<Forms> {
+        self.parts.get(index).map(|part| forms(part))
+    }
+
+    #[cfg(test)]
+    pub(super) fn part(&self, index: usize) -> Option<&[Block]> {
         self.parts.get(index).map(Vec::as_slice)
     }
 
@@ -66,7 +72,7 @@ pub(crate) struct Forms {
     pub(crate) rich: Value,
 }
 
-pub(crate) fn forms(part: &[Block]) -> Forms {
+pub(super) fn forms(part: &[Block]) -> Forms {
     Forms {
         html: text::html(part),
         plain: text::plain(part),

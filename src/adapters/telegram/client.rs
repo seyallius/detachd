@@ -391,9 +391,8 @@ mod tests {
     const SEND_TEXT: Method = Method::SendText { html: false };
     const SEND_HTML: Method = Method::SendText { html: true };
 
-    // Replies observed from Rasagram, a Telegram-compatible endpoint, on a
-    // test bot in a private chat. Standard Telegram may differ; see the
-    // mock-tested and live-verified notes in the milestone docs.
+    // Replies observed from Rasagram, a Telegram-compatible endpoint, on a test
+    // bot in a private chat. Standard Telegram wording is marked where assumed.
     #[test]
     fn rasagram_unknown_rich_block_is_a_formatting_failure() {
         let body = r#"{"ok":false,"error_code":500,"description":"Bad Request: rich block type \"detachd_unknown_probe\" is not supported"}"#;

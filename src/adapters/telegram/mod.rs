@@ -2,8 +2,8 @@
 //! API, such as Rasagram, use it with a different endpoint.
 
 mod client;
-mod delivery;
 pub mod credentials;
+mod delivery;
 mod render;
 pub mod settings;
 #[cfg(test)]

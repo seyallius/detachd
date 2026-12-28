@@ -9,7 +9,7 @@ mod document;
 mod rich;
 mod segment;
 
-pub(super) use segment::{Forms, Plan, forms, plan};
+pub(super) use segment::{Forms, Plan, plan};
 #[cfg(test)]
 mod tests;
 mod text;
