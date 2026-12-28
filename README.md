@@ -39,7 +39,21 @@ detachd project remove <name>                # keeps the files
 Messages go to your private chat with a Telegram bot, or a Telegram-compatible
 service. Put the API address and your chat id in a `[telegram]` table in
 `config.toml`, and the bot token in `telegram.token` beside it (owner-only,
-mode `600`). Then check the setup and send one test message:
+mode `600`).
+
+`format` chooses how messages are shown:
+
+- `auto` (the default) sends rich blocks. If the service refuses that format
+  for a message, the message is sent as HTML, then as plain text. The fallback
+  holds for the rest of that message, including after a later failure.
+- `rich`, `html` or `plain` use that format only. A refusal is reported, not
+  retried in another format.
+
+A long message is sent as several messages, each within the service's limits.
+It is never cut short. A message that cannot be split, such as a single word
+longer than a message, is refused with the reason.
+
+Then check the setup and send one test message:
 
 ```sh
 detachd notify test       # works without the daemon; not retried

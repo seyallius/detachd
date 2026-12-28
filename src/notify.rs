@@ -180,3 +180,164 @@ mod tests {
         assert!(text.contains("not retried"), "{text}");
     }
 }
+
+#[cfg(test)]
+mod api_tests {
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    use super::test;
+    use crate::adapters::telegram::settings::{ApiEndpoint, ChatId, Format, TelegramSettings};
+
+    /// A dummy token; the loopback API never checks it.
+    const TOKEN: &str = "123:FAKE-test-secret";
+    const ACCEPTED_RICH: &str = r#"{"ok":true,"result":{"message_id":7}}"#;
+    const RICH_UNSUPPORTED: &str = r#"{"ok":false,"error_code":500,"description":"Bad Request: rich block type \"x\" is not supported"}"#;
+    const ACCEPTED_TEXT: &str = r#"{"ok":true,"result":{"message_id":8}}"#;
+
+    /// A loopback Bot API. It answers `sendRichMessage` with `rich`, and it
+    /// records the path of every request it receives.
+    fn api(rich: &'static str) -> (ApiEndpoint, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&paths);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = answer(stream, rich, &log);
+            }
+        });
+        let endpoint = ApiEndpoint::try_from(format!("http://127.0.0.1:{port}")).unwrap();
+        (endpoint, paths)
+    }
+
+    fn answer(stream: TcpStream, rich: &str, log: &Mutex<Vec<String>>) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line)?;
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+
+        let mut length = 0_usize;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header)?;
+            if header.trim_end().is_empty() {
+                break;
+            }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        // Read the body so the client is not reset while it is still sending.
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        log.lock().unwrap().push(path.clone());
+
+        let (status, answer_body) = if path.ends_with("/getMe") {
+            (200, r#"{"ok":true,"result":{"id":123,"is_bot":true}}"#)
+        } else if path.ends_with("/getChat") {
+            (200, r#"{"ok":true,"result":{"id":42,"type":"private"}}"#)
+        } else if path.ends_with("/sendRichMessage") {
+            (200, rich)
+        } else if path.ends_with("/sendMessage") {
+            (200, ACCEPTED_TEXT)
+        } else {
+            (404, "Not Found")
+        };
+        let mut stream = reader.into_inner();
+        write!(
+            stream,
+            "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{answer_body}",
+            answer_body.len()
+        )
+    }
+
+    fn token_file(dir: &Path) -> PathBuf {
+        let path = dir.join("telegram.token");
+        fs::write(&path, format!("{TOKEN}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn settings(endpoint: ApiEndpoint, format: Format) -> TelegramSettings {
+        TelegramSettings {
+            api_url: endpoint,
+            chat_id: ChatId::try_from(42).unwrap(),
+            format,
+        }
+    }
+
+    #[test]
+    fn the_test_message_goes_out_as_rich_blocks_and_reports_its_id() {
+        let (endpoint, paths) = api(ACCEPTED_RICH);
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+
+        test(
+            Some(&settings(endpoint, Format::Auto)),
+            &dir.path().join("config.toml"),
+            &token_file(dir.path()),
+            &mut out,
+        )
+        .unwrap();
+
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.contains("Sent the test message (message id 7)."), "{shown}");
+        assert!(!shown.contains("FAKE-test-secret"), "{shown}");
+        let paths = paths.lock().unwrap();
+        assert!(paths.iter().any(|path| path.ends_with("/sendRichMessage")));
+        assert!(!paths.iter().any(|path| path.ends_with("/sendMessage")));
+    }
+
+    #[test]
+    fn an_unsupported_rich_format_falls_back_and_the_test_still_reports_its_message() {
+        let (endpoint, paths) = api(RICH_UNSUPPORTED);
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+
+        test(
+            Some(&settings(endpoint, Format::Auto)),
+            &dir.path().join("config.toml"),
+            &token_file(dir.path()),
+            &mut out,
+        )
+        .unwrap();
+
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.contains("Sent the test message (message id 8)."), "{shown}");
+        let paths = paths.lock().unwrap();
+        assert_eq!(paths.iter().filter(|p| p.ends_with("/sendRichMessage")).count(), 1);
+        assert_eq!(paths.iter().filter(|p| p.ends_with("/sendMessage")).count(), 1);
+    }
+
+    #[test]
+    fn an_explicit_plain_format_sends_plain_text_only() {
+        let (endpoint, paths) = api(RICH_UNSUPPORTED);
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+
+        test(
+            Some(&settings(endpoint, Format::Plain)),
+            &dir.path().join("config.toml"),
+            &token_file(dir.path()),
+            &mut out,
+        )
+        .unwrap();
+
+        let paths = paths.lock().unwrap();
+        assert!(!paths.iter().any(|p| p.ends_with("/sendRichMessage")));
+        assert_eq!(paths.iter().filter(|p| p.ends_with("/sendMessage")).count(), 1);
+    }
+}
