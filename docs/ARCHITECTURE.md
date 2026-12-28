@@ -158,7 +158,7 @@ Illustrative layout; create modules when needed, not empty scaffolding. Follow e
 |---|---|
 | clap | CLI parsing |
 | tokio, tokio-util | Runtime, IPC, subprocesses, cancellation |
-| reqwest | HTTP APIs |
+| reqwest | HTTP APIs; Telegram client with Rustls and no default features |
 | serde, serde_json | Serialization, agent events and IPC |
 | toml | Configuration |
 | url | Messaging API address validation and normalization |
