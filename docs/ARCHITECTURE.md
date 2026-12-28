@@ -110,9 +110,11 @@ Neither `AgentAdapter` nor `ServiceManager` is a trait yet. `adapters/claude/` i
 |---|---|
 | SQLite | Projects, sessions, message mappings, execution queues/status, delivery records, polling offsets, mutable preferences. |
 | TOML | Application settings, integration configuration and operational defaults. |
-| Protected credentials | Messaging tokens and other secrets; exact storage mechanism pending. |
+| Protected credentials | Messaging bot token in `$XDG_CONFIG_HOME/detachd/telegram.token`, owner-only (see below); other secrets pending. |
 
 Use rusqlite with a dedicated blocking database worker, WAL mode and transactions. No large connection pool. Version schema through migrations. Proposed transaction boundaries: persist incoming update identity, prompt, mapping and applicable polling progress together; persist execution outcome and pending delivery together. A durable delivery queue separates external messaging failure from agent execution. External send success followed by a crash may still cause duplicate delivery; do not claim exactly-once semantics. Retain enough state to diagnose uncertainty. Define retention, migration rollback and backup policy during implementation.
+
+The Telegram bot token is read from `telegram.token` beside the configuration. The file must be a regular file owned by the user, with no group or other access, and is opened without following links. Its contents never appear in errors, and `Debug` output is redacted. Milestone 4 checkpoint 1 adds the reader; the token is not used yet.
 
 Implemented so far (Milestone 1):
 
