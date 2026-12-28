@@ -11,7 +11,7 @@ use std::{io, ops::Range};
 use serde_json::Value;
 
 use super::{
-    document::{Block, parse},
+    document::{Block, Inline, parse},
     rich, text,
     units::{self, Unit, assemble},
 };
@@ -108,6 +108,13 @@ impl Plan {
                 None => high = middle,
             }
         }
+        // A run that shows no text is replaced by a marker, so no message is sent
+        // blank and the form is not refused for it.
+        let payload = if payload.shows() {
+            payload
+        } else {
+            placeholder(form)
+        };
         Some(Chunk {
             units: from..from + low,
             payload,
@@ -116,14 +123,26 @@ impl Plan {
 }
 
 /// Renders `blocks` in `form`, and returns the payload only if it is within
-/// that form's budget and shows some text. A rendering with no text is not sent.
+/// that form's budget.
 pub(super) fn within_budget(blocks: &[Block], form: Form) -> Option<Payload> {
     let payload = match form {
         Form::Rich => Payload::Rich(rich::message(blocks)),
         Form::Html => Payload::Html(text::html(blocks)),
         Form::Plain => Payload::Plain(text::plain(blocks)),
     };
-    (payload.fits() && payload.shows()).then_some(payload)
+    payload.fits().then_some(payload)
+}
+
+/// The message sent in place of a run that shows no text in `form`, such as
+/// blank code lines or a non-breaking space. The units are kept, so progress
+/// is unchanged, and the marker says what was there.
+fn placeholder(form: Form) -> Payload {
+    let blocks = [Block::Paragraph(vec![Inline::Text("(empty)".to_owned())])];
+    match form {
+        Form::Rich => Payload::Rich(rich::message(&blocks)),
+        Form::Html => Payload::Html(text::html(&blocks)),
+        Form::Plain => Payload::Plain(text::plain(&blocks)),
+    }
 }
 
 impl Payload {
@@ -161,14 +180,18 @@ fn html_shows(body: &str) -> bool {
     })
 }
 
-/// Only string values are text. The `type` and `language` labels of blocks are not.
+/// Text is what shows: string values, and a divider, which is a visible line.
+/// The other `type` and `language` labels of blocks are not text.
 fn rich_shows(value: &Value) -> bool {
     match value {
         Value::String(text) => !text.trim().is_empty(),
         Value::Array(items) => items.iter().any(rich_shows),
-        Value::Object(map) => map.iter().any(|(key, value)| {
-            !matches!(key.as_str(), "type" | "language") && rich_shows(value)
-        }),
+        Value::Object(map) => {
+            map.get("type").and_then(Value::as_str) == Some("divider")
+                || map.iter().any(|(key, value)| {
+                    !matches!(key.as_str(), "type" | "language") && rich_shows(value)
+                })
+        }
         _ => false,
     }
 }

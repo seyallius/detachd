@@ -720,48 +720,73 @@ fn constructs_with_no_text_still_show_something_in_plain_text() {
 }
 
 #[test]
-fn a_rendering_with_no_text_is_not_offered_as_a_message() {
-    // An empty code block shows no text as HTML or rich blocks, so delivery
-    // falls back to plain text, where its fences are shown.
-    let planned = plan(&md("```\n```"));
-    assert!(planned.chunk(0, Form::Rich).is_none());
-    assert!(planned.chunk(0, Form::Html).is_none());
-    assert!(planned.chunk(0, Form::Plain).is_some());
+fn blank_content_is_sent_as_a_marker_in_every_form() {
+    // Each source shows no text in some form. Each is still offered in every
+    // form, as one message, so no form is refused for it.
+    for source in [">", "#", "```\n```", "- \n- ", "&nbsp;", "---"] {
+        let planned = plan(&md(source));
+        for form in [Form::Rich, Form::Html, Form::Plain] {
+            let chunk = planned
+                .chunk(0, form)
+                .expect("a blank message is replaced, not refused");
+            assert!(chunk.payload.shows(), "{source:?} in {form:?}");
+            assert_eq!(
+                chunk.units,
+                0..planned.unit_count(),
+                "{source:?} in {form:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn blank_code_lines_after_visible_text_keep_the_text() {
+    let source = format!("visible\n\n```\n{}```", "\n".repeat(20_000));
+    assert!(all_text(&source, Form::Html).contains("visible"));
+    assert!(all_text(&source, Form::Plain).contains("visible"));
+}
+
+#[test]
+fn an_empty_link_label_shows_its_destination() {
+    let source = "[](https://example.com)";
+    assert!(all_text(source, Form::Html).contains("https://example.com"));
+    assert!(all_text(source, Form::Rich).contains("https://example.com"));
 }
 
 #[test]
 fn a_ten_thousand_level_blockquote_is_shown_as_its_text_without_loss() {
-    let source = format!("{} x", ">".repeat(10_000));
+    let source = format!("{} LEAF", ">".repeat(10_000));
     // Too deep to read as quotes, so the source is shown as written.
     assert_eq!(
         without_spaces(&all_text(&source, Form::Plain)),
         without_spaces(&source)
     );
-    assert!(!all_text(&source, Form::Rich).is_empty());
-    assert!(!all_text(&source, Form::Html).is_empty());
+    for form in [Form::Rich, Form::Html] {
+        assert!(all_text(&source, form).contains("LEAF"), "{form:?}");
+    }
 }
 
 #[test]
 fn deep_lists_and_mixed_nesting_are_delivered_in_every_form() {
     let sources = [
-        format!("{}x", "- ".repeat(10_000)),
-        format!("{}x", "> - ".repeat(3_000)),
-        format!("{}x", "1. ".repeat(10_000)),
+        format!("{}LEAF", "- ".repeat(10_000)),
+        format!("{}LEAF", "> - ".repeat(3_000)),
+        format!("{}LEAF", "1. ".repeat(10_000)),
     ];
     for source in &sources {
         for form in [Form::Rich, Form::Html, Form::Plain] {
-            assert!(all_text(source, form).contains('x'), "{form:?}");
+            assert!(all_text(source, form).contains("LEAF"), "{form:?}");
         }
     }
 }
 
 #[test]
 fn long_runs_of_emphasis_and_image_markers_keep_their_content() {
-    let emphasis = format!("{}x{}", "*".repeat(10_000), "*".repeat(10_000));
-    let images = format!("{}a{}", "![".repeat(3_000), "](a)".repeat(3_000));
+    let emphasis = format!("{}LEAF{}", "*".repeat(10_000), "*".repeat(10_000));
+    let images = format!("{}LEAF{}", "![".repeat(3_000), "](a)".repeat(3_000));
     for source in [&emphasis, &images] {
         for form in [Form::Rich, Form::Html, Form::Plain] {
-            assert!(all_text(source, form).contains(['x', 'a']), "{form:?}");
+            assert!(all_text(source, form).contains("LEAF"), "{form:?}");
         }
     }
 }

@@ -675,29 +675,41 @@ fn accepted(message_id: u64) -> Reply {
 }
 
 #[tokio::test]
-async fn an_empty_quote_is_sent_as_its_marker_in_every_format() {
-    for format in [Format::Auto, Format::Rich, Format::Html, Format::Plain] {
-        let mock = Mock::start(sending(|| accepted(7)));
-        let provider = connected_with(&mock, format).await;
+async fn blank_content_is_sent_in_every_format_as_one_message() {
+    for source in [
+        ">",
+        "---\n\ntext",
+        "```\n```",
+        "&nbsp;\n\nreal content",
+        "- \n- ",
+    ] {
+        for format in [Format::Auto, Format::Rich, Format::Html, Format::Plain] {
+            let mock = Mock::start(sending(|| accepted(7)));
+            let provider = connected_with(&mock, format).await;
 
-        let ids = send(&provider, &conversation(), &markdown(">")).await.unwrap();
+            let ids = send(&provider, &conversation(), &markdown(source))
+                .await
+                .unwrap();
 
-        assert_eq!(ids.len(), 1, "{format:?}");
-        let sends: Vec<String> = mock
-            .requests()
-            .into_iter()
-            .filter(|(path, _)| {
-                path.ends_with("/sendMessage") || path.ends_with("/sendRichMessage")
-            })
-            .map(|(_, body)| body)
-            .collect();
-        assert_eq!(sends.len(), 1, "{format:?}");
-        // HTML escapes the marker, so either spelling shows it.
-        assert!(
-            sends[0].contains('>') || sends[0].contains("&gt;"),
-            "{format:?}: {}",
-            sends[0]
-        );
+            assert_eq!(ids.len(), 1, "{source:?} in {format:?}");
+            let sends: Vec<String> = mock
+                .requests()
+                .into_iter()
+                .filter(|(path, _)| {
+                    path.ends_with("/sendMessage") || path.ends_with("/sendRichMessage")
+                })
+                .map(|(_, body)| body)
+                .collect();
+            assert_eq!(sends.len(), 1, "{source:?} in {format:?}");
+            if source == ">" {
+                // HTML escapes the marker, so either spelling shows it.
+                assert!(
+                    sends[0].contains('>') || sends[0].contains("&gt;"),
+                    "{format:?}: {}",
+                    sends[0]
+                );
+            }
+        }
     }
 }
 

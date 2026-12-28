@@ -559,6 +559,12 @@ fn tokens(inlines: Vec<Inline>, cap: usize, depth: usize) -> Vec<Inline> {
                 destination,
                 text: label,
             } => {
+                // A link with no label shows its destination, so the anchor is never empty.
+                let label = if text::plain_inlines(&label).trim().is_empty() {
+                    vec![Inline::Text(destination.clone())]
+                } else {
+                    label
+                };
                 if destination.len() + inlines_weight(&label) <= cap {
                     out.push(Inline::Link {
                         destination,
