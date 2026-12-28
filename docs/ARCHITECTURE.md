@@ -161,6 +161,8 @@ Illustrative layout; create modules when needed, not empty scaffolding. Follow e
 | reqwest | HTTP APIs |
 | serde, serde_json | Serialization, agent events and IPC |
 | toml | Configuration |
+| url | Messaging API address validation and normalization |
+| libc | Open flags for the bot token file (`O_NOFOLLOW`, `O_NONBLOCK`) |
 | rusqlite | Embedded persistence |
 | pulldown-cmark | Markdown parsing |
 | tracing, tracing-subscriber | Structured logs |
