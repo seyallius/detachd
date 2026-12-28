@@ -1,11 +1,23 @@
 //! Command-line interface: argument definitions and command implementations.
 
-use std::{ffi::OsString, io::{self, Read, Write}, path::{Path, PathBuf}, time::Duration};
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use clap::{Parser, Subcommand};
 
 use crate::{
-    adapters::{claude::{discovery, hook::{PayloadError, completed_turn}, settings::{self, HookState, SettingsError}}, persistence::{Database, DatabaseError}},
+    adapters::{
+        claude::{
+            discovery,
+            hook::{PayloadError, completed_turn},
+            settings::{self, HookState, SettingsError},
+        },
+        persistence::{Database, DatabaseError},
+    },
     domain::{AgentKind, ProjectName},
     ipc::{self, CallError, ProjectInfo, ProjectRequest, Reply, SessionInfo},
     logging::LogLevel,

@@ -4,7 +4,12 @@
 //! directories are looked at separately, through [`Directories`], so that one on
 //! a mount that stopped answering cannot hold up the database.
 
-use std::{fs, io, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{sync::Semaphore, task::JoinSet};
 
@@ -236,7 +241,11 @@ fn info(project: Project, available: bool) -> ProjectInfo {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::{OsStr, OsString}, os::unix::{ffi::OsStrExt, fs::symlink}, thread};
+    use std::{
+        ffi::{OsStr, OsString},
+        os::unix::{ffi::OsStrExt, fs::symlink},
+        thread,
+    };
 
     use super::*;
     use crate::adapters::persistence::Database;

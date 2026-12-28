@@ -1,6 +1,9 @@
 //! Storage of registered projects.
 
-use std::{ffi::OsString, os::unix::ffi::{OsStrExt, OsStringExt}};
+use std::{
+    ffi::OsString,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+};
 
 use rusqlite::{Connection, OptionalExtension, Params, Row, TransactionBehavior, params};
 

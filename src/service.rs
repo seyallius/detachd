@@ -1,7 +1,12 @@
 //! The daemon lifecycle commands: `status`, `start`, `stop`, `restart` and
 //! `service install`/`service remove`.
 
-use std::{error::Error, io::{self, Write}, path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{
+    error::Error,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use crate::{
     adapters::systemd::{Registration, ServiceError, Systemd, UnitSpec},

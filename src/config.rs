@@ -1,6 +1,9 @@
 //! Application settings loaded from an optional TOML file.
 
-use std::{io, path::{Path, PathBuf}};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use serde::Deserialize;
 

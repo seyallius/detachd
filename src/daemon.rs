@@ -377,9 +377,12 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsString, io::{Read, Write}};
     use std::os::unix::net::UnixStream as ClientStream;
     use std::thread::JoinHandle;
+    use std::{
+        ffi::OsString,
+        io::{Read, Write},
+    };
 
     use tokio::sync::oneshot;
 

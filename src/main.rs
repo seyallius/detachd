@@ -6,8 +6,7 @@ use detachd::{
     cli::{self, Cli, Command, NotifyCommand, ServiceCommand},
     config::Config,
     daemon::{self, DaemonError},
-    logging,
-    notify,
+    logging, notify,
     paths::Paths,
     service::{self, Health},
 };

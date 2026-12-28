@@ -3,7 +3,11 @@
 //! SQLite calls block, so async code hands them to one thread that owns the
 //! [`Database`] and runs jobs one at a time, in the order submitted.
 
-use std::{io, panic::{AssertUnwindSafe, catch_unwind}, thread::{self, JoinHandle}};
+use std::{
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    thread::{self, JoinHandle},
+};
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -81,7 +85,13 @@ impl Drop for Worker {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
 
     use super::*;
 

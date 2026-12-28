@@ -1,6 +1,9 @@
 //! The hook payload Detachd reads, reduced to the agent-neutral event.
 
-use std::{ffi::OsString, io::{self, Read}};
+use std::{
+    ffi::OsString,
+    io::{self, Read},
+};
 
 use serde::Deserialize;
 

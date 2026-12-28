@@ -8,7 +8,9 @@ use std::path::Path;
 
 use crate::{
     adapters::persistence::{StoreError, StoredSession, Worker, WorkerError},
-    domain::{Access, AgentKind, DomainError, NativeSession, NativeSessionId, Session, SessionId, access},
+    domain::{
+        Access, AgentKind, DomainError, NativeSession, NativeSessionId, Session, SessionId, access,
+    },
     ipc::{CompletedTurn, Reply, SessionInfo},
     projects::{Directories, ProjectError},
     service::with_causes,

@@ -9,7 +9,13 @@ pub(crate) use projects::StoreError;
 pub(crate) use sessions::StoredSession;
 pub(crate) use worker::{Worker, WorkerError};
 
-use std::{fs::OpenOptions, io, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}, time::Duration};
+use std::{
+    fs::OpenOptions,
+    io,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use rusqlite::Connection;
 

@@ -3,10 +3,17 @@
 //! It runs without the daemon. It never retries: a retry could duplicate the
 //! message, so an unknown outcome is reported for the owner to check.
 
-use std::{io::Write, path::{Path, PathBuf}};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use crate::{
-    adapters::telegram::{ConnectError, TelegramProvider, credentials::{CredentialError, load_bot_token}, settings::{Format, TelegramSettings}},
+    adapters::telegram::{
+        ConnectError, TelegramProvider,
+        credentials::{CredentialError, load_bot_token},
+        settings::{Format, TelegramSettings},
+    },
     domain::DomainError,
     messaging::{DeliveryError, Markdown, MessagingProvider},
 };
