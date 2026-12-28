@@ -213,7 +213,9 @@ fn classify<T: DeserializeOwned>(
             retry_after: retry_after.map(Duration::from_secs),
         },
         300..=399 => DeliveryError::Paused {
-            reason: format!("{method}: the API address redirects; set api_url to its final address"),
+            reason: format!(
+                "{method}: the API address redirects; set api_url to its final address"
+            ),
         },
         401 | 403 | 404 => DeliveryError::Paused {
             reason: format!(

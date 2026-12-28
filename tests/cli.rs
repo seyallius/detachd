@@ -122,7 +122,10 @@ fn notify_test_says_what_to_add_when_messaging_is_not_configured() {
 #[test]
 fn notify_test_reports_an_invalid_config_as_invalid() {
     let home = tempfile::tempdir().unwrap();
-    write_config(home.path(), "[telegram]\napi_url = \"https://rasagram.example\"\nchat_id = 0\n");
+    write_config(
+        home.path(),
+        "[telegram]\napi_url = \"https://rasagram.example\"\nchat_id = 0\n",
+    );
 
     let output = detachd(Some(home.path()), &["notify", "test"]);
 

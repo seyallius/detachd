@@ -256,9 +256,13 @@ async fn refuses_a_group_and_sends_nothing() {
         }
     });
 
-    let error = connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
+    let error =
+        connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
 
-    assert!(matches!(error, ConnectError::NotPrivate { chat: 42 }), "{error}");
+    assert!(
+        matches!(error, ConnectError::NotPrivate { chat: 42 }),
+        "{error}"
+    );
     assert_eq!(mock.count("/sendMessage"), 0);
 }
 
@@ -272,10 +276,17 @@ async fn refuses_a_token_whose_bot_is_not_the_one_at_the_endpoint() {
         }
     });
 
-    let error = connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
+    let error =
+        connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
 
     assert!(
-        matches!(error, ConnectError::BotMismatch { token_bot: 123, reported_bot: 999 }),
+        matches!(
+            error,
+            ConnectError::BotMismatch {
+                token_bot: 123,
+                reported_bot: 999
+            }
+        ),
         "{error}"
     );
     assert_eq!(mock.count("/getChat"), 0);
@@ -291,7 +302,8 @@ async fn refuses_an_account_that_is_not_a_bot() {
         }
     });
 
-    let error = connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
+    let error =
+        connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
 
     assert!(matches!(error, ConnectError::NotABot), "{error}");
 }
@@ -306,9 +318,13 @@ async fn refuses_a_chat_that_answers_with_another_id() {
         }
     });
 
-    let error = connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
+    let error =
+        connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
 
-    assert!(matches!(error, ConnectError::ChatMismatch { chat: 42 }), "{error}");
+    assert!(
+        matches!(error, ConnectError::ChatMismatch { chat: 42 }),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -324,7 +340,8 @@ async fn a_refused_token_is_paused_and_its_secret_never_appears() {
         }
     });
 
-    let error = connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
+    let error =
+        connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
 
     assert!(
         matches!(error, ConnectError::Identity(DeliveryError::Paused { .. })),
@@ -347,7 +364,8 @@ async fn a_redirect_is_reported_and_not_followed() {
         }
     });
 
-    let error = connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
+    let error =
+        connect_error(TelegramProvider::connect(&settings_for(mock.endpoint(), 42), token()).await);
 
     assert!(
         matches!(error, ConnectError::Identity(DeliveryError::Paused { .. })),
@@ -365,20 +383,31 @@ async fn a_refused_connection_is_transient() {
         .port();
     let endpoint = ApiEndpoint::try_from(format!("http://127.0.0.1:{port}")).unwrap();
 
-    let error = connect_error(TelegramProvider::connect(&settings_for(endpoint, 42), token()).await);
+    let error =
+        connect_error(TelegramProvider::connect(&settings_for(endpoint, 42), token()).await);
 
     assert!(
-        matches!(error, ConnectError::Identity(DeliveryError::Transient { .. })),
+        matches!(
+            error,
+            ConnectError::Identity(DeliveryError::Transient { .. })
+        ),
         "{error}"
     );
 }
 
 #[tokio::test]
 async fn each_failed_send_is_classified_by_what_happens_next() {
-    let cases: [(fn() -> Reply, &str); 11] = [
+    type FailureCase = (fn() -> Reply, &'static str);
+
+    let cases: [FailureCase; 11] = [
         (|| reply(429, RATE_LIMITED), "rate-limited"),
         (
-            || reply(500, r#"{"ok":false,"error_code":500,"description":"Internal"}"#),
+            || {
+                reply(
+                    500,
+                    r#"{"ok":false,"error_code":500,"description":"Internal"}"#,
+                )
+            },
             "transient",
         ),
         (|| reply(502, "<html>bad gateway</html>"), "ambiguous"),
@@ -413,7 +442,12 @@ async fn each_failed_send_is_classified_by_what_happens_next() {
             "paused",
         ),
         (
-            || reply(404, r#"{"ok":false,"error_code":404,"description":"Not Found"}"#),
+            || {
+                reply(
+                    404,
+                    r#"{"ok":false,"error_code":404,"description":"Not Found"}"#,
+                )
+            },
             "paused",
         ),
         (

@@ -68,7 +68,10 @@ pub struct TelegramProvider {
 impl TelegramProvider {
     /// Checks the bot behind `token` and the configured chat, with one read-only
     /// request each. Nothing is sent.
-    pub async fn connect(settings: &TelegramSettings, token: BotToken) -> Result<Self, ConnectError> {
+    pub async fn connect(
+        settings: &TelegramSettings,
+        token: BotToken,
+    ) -> Result<Self, ConnectError> {
         Self::connect_within(settings, token, REQUEST_TIMEOUT).await
     }
 
@@ -78,7 +81,8 @@ impl TelegramProvider {
         request_timeout: Duration,
     ) -> Result<Self, ConnectError> {
         let token_bot = token.bot_id();
-        let api = Api::new(&settings.api_url, token, request_timeout).map_err(ConnectError::Identity)?;
+        let api =
+            Api::new(&settings.api_url, token, request_timeout).map_err(ConnectError::Identity)?;
 
         let me = api.get_me().await.map_err(ConnectError::Identity)?;
         if !me.is_bot {
@@ -92,7 +96,10 @@ impl TelegramProvider {
         }
 
         let chat_id = settings.chat_id.get();
-        let chat = api.get_chat(chat_id).await.map_err(ConnectError::Destination)?;
+        let chat = api
+            .get_chat(chat_id)
+            .await
+            .map_err(ConnectError::Destination)?;
         if chat.id != chat_id {
             return Err(ConnectError::ChatMismatch { chat: chat_id });
         }
@@ -137,12 +144,14 @@ impl MessagingProvider for TelegramProvider {
             });
         }
         // Plain text for now: the Markdown is sent as written, not rendered.
-        let sent = self.api.send_text(self.chat.get(), content.as_str()).await?;
-        let message_id = MessageId::new(sent.message_id.to_string()).map_err(|_| {
-            DeliveryError::Ambiguous {
+        let sent = self
+            .api
+            .send_text(self.chat.get(), content.as_str())
+            .await?;
+        let message_id =
+            MessageId::new(sent.message_id.to_string()).map_err(|_| DeliveryError::Ambiguous {
                 reason: "the reply had no usable message id".to_owned(),
-            }
-        })?;
+            })?;
         Ok(Delivered { message_id })
     }
 }

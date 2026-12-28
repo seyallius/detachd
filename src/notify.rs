@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::adapters::telegram::credentials::{CredentialError, load_bot_token};
-use crate::adapters::telegram::settings::{ApiEndpoint, ChatId, Format, TelegramSettings};
+use crate::adapters::telegram::settings::{Format, TelegramSettings};
 use crate::adapters::telegram::{ConnectError, TelegramProvider};
 use crate::domain::DomainError;
 use crate::messaging::{DeliveryError, Markdown, MessagingProvider};
@@ -22,10 +22,7 @@ pub enum NotifyError {
         .config.display(),
         .token.display()
     )]
-    NotConfigured {
-        config: PathBuf,
-        token: PathBuf,
-    },
+    NotConfigured { config: PathBuf, token: PathBuf },
     #[error(transparent)]
     Token(#[from] CredentialError),
     #[error(transparent)]
@@ -123,6 +120,7 @@ fn send_failure(error: &DeliveryError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::telegram::settings::{ApiEndpoint, ChatId};
 
     fn settings(format: Format) -> TelegramSettings {
         TelegramSettings {
