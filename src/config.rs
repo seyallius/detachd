@@ -29,23 +29,22 @@ pub struct LoggingConfig {
 pub enum ConfigError {
     #[error("cannot read config file {}", .path.display())]
     Read { path: PathBuf, source: io::Error },
-    /// `problem` is a redacted description with a line and column. The TOML
-    /// error itself is not kept, because its text can quote the file's values.
+    /// The file is not valid configuration. Nothing from the file is included:
+    /// neither the TOML error's message nor the text around the problem, which
+    /// may hold a secret. `problem` gives only where it is.
     #[error("invalid config file {}: {problem}", .path.display())]
     Parse { path: PathBuf, problem: String },
 }
 
-/// Describes a parse failure without the document. TOML and serde quote values
-/// and key names in their messages, so quoted runs are replaced; the line and
-/// column say where to look.
+/// Describes a parse failure by its location only. The error's message is not
+/// used: TOML and serde quote values and key names in it.
 fn parse_error(path: &Path, text: &str, error: &toml::de::Error) -> ConfigError {
-    let message = redact(error.message());
     let problem = match error.span() {
         Some(span) => {
             let (line, column) = position(text, span.start);
-            format!("line {line}, column {column}: {message}")
+            format!("line {line}, column {column}: the configuration is not valid")
         }
-        None => message,
+        None => "the configuration is not valid".to_owned(),
     };
     ConfigError::Parse {
         path: path.to_owned(),
@@ -59,31 +58,6 @@ fn position(text: &str, offset: usize) -> (usize, usize) {
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
     (line, column)
-}
-
-/// Replaces the values and key names that TOML and serde quote in messages.
-///
-/// A back-quoted run ends at its closing quote, which is exact because nothing
-/// is escaped inside one. A double quote may start a value whose escapes cannot
-/// be located reliably, so everything from it on is replaced. An unterminated run
-/// also drops the rest, so the redaction fails closed.
-fn redact(message: &str) -> String {
-    let mut out = String::new();
-    let mut in_ticks = false;
-    for c in message.chars() {
-        if in_ticks {
-            in_ticks = c != '`';
-        } else if c == '`' {
-            out.push('…');
-            in_ticks = true;
-        } else if c == '"' {
-            out.push('…');
-            break;
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 impl Config {
@@ -236,16 +210,6 @@ format = "html"
     fn parse_errors_say_where_the_problem_is() {
         let message = parse_failure("[logging]\nlevel = \"debug\"\nbroken line\n").to_string();
         assert!(message.contains("line 3"), "{message}");
-    }
-
-    #[test]
-    fn redaction_keeps_the_shape_of_messages() {
-        assert_eq!(
-            redact("unknown field `token`, expected one of `logging`"),
-            "unknown field …, expected one of …"
-        );
-        assert_eq!(redact("invalid type: string \"x\", expected i64"), "invalid type: string …");
-        assert_eq!(redact("bad `unterminated"), "bad …");
     }
 
     #[test]
