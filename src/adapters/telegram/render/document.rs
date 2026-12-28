@@ -10,7 +10,7 @@ use std::iter::Peekable;
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Block {
     Paragraph(Vec<Inline>),
     Heading {
@@ -33,7 +33,7 @@ pub(super) enum Block {
 
 /// A pipe table. Every row has the same number of cells: short rows are padded
 /// with empty cells, so no content is ever dropped.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Table {
     pub(super) head: Vec<Cell>,
     pub(super) body: Vec<Vec<Cell>>,
@@ -41,7 +41,7 @@ pub(super) struct Table {
 
 pub(super) type Cell = Vec<Inline>;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Inline {
     Text(String),
     /// A line break inside a paragraph, from a soft or hard break.

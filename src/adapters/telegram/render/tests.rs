@@ -321,3 +321,176 @@ fn rich_blocks_match_the_verified_rasagram_shapes() {
         ]}]}]})
     );
 }
+
+mod segmentation {
+    use super::{html, md, plain, rich_message};
+    use crate::{
+        adapters::telegram::render::{
+            document::Block,
+            segment::{forms, plan},
+        },
+        messaging::DeliveryError,
+    };
+
+    fn parts_of(source: &str) -> Vec<Vec<Block>> {
+        let plan = plan(&md(source)).expect("the fixture fits in the part cap");
+        (0..plan.part_count())
+            .map(|index| plan.part(index).expect("index is in range").to_vec())
+            .collect()
+    }
+
+    fn assert_within_budgets(part: &[Block]) {
+        let forms = forms(part);
+        assert!(forms.html.len() <= 4096, "html part is {} bytes", forms.html.len());
+        assert!(forms.plain.len() <= 4096, "plain part is {} bytes", forms.plain.len());
+        let rich = serde_json::to_vec(&forms.rich).expect("rich encodes");
+        assert!(rich.len() <= 32_768, "rich part is {} bytes", rich.len());
+    }
+
+    #[test]
+    fn a_paragraph_that_fits_stays_one_paragraph_in_every_form() {
+        let source = "one *short* paragraph with [a link](https://example.com)";
+        let plan = plan(&md(source)).expect("fits");
+        assert_eq!(plan.part_count(), 1);
+        let forms = forms(plan.part(0).expect("one part"));
+        assert_eq!(forms.html, html(&md(source)));
+        assert_eq!(forms.plain, plain(&md(source)));
+        assert_eq!(forms.rich, rich_message(&md(source)));
+    }
+
+    #[test]
+    fn a_long_paragraph_splits_into_parts_that_fit_and_lose_no_words() {
+        let source: String = (0..2000).map(|i| format!("word{i} ")).collect();
+        let parts = parts_of(&source);
+        assert!(parts.len() > 3, "expected several parts, got {}", parts.len());
+        let mut words = Vec::new();
+        for part in &parts {
+            assert_within_budgets(part);
+            words.extend(forms(part).plain.split_whitespace().map(str::to_owned));
+        }
+        let expected: Vec<String> = source.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(words, expected);
+    }
+
+    #[test]
+    fn formatting_inside_a_split_paragraph_is_kept_in_every_part() {
+        let source = "**bold** ".repeat(800);
+        let parts = parts_of(&source);
+        assert!(parts.len() > 1);
+        let kept: usize = parts
+            .iter()
+            .map(|part| forms(part).html.matches("bold").count())
+            .sum();
+        assert_eq!(kept, 800);
+        assert_eq!(kept, html(&md(&source)).matches("bold").count());
+    }
+
+    #[test]
+    fn long_code_keeps_its_language_on_every_part_and_its_text_whole() {
+        let body = "let x = 1;\n".repeat(600);
+        let parts = parts_of(&format!("```rust\n{body}```\n"));
+        assert!(parts.len() > 1);
+        let mut text = String::new();
+        for part in &parts {
+            assert_within_budgets(part);
+            match part.as_slice() {
+                [Block::Code { language: Some(language), text: piece }] => {
+                    assert_eq!(language, "rust");
+                    text.push_str(piece);
+                }
+                other => panic!("expected one code block, got {other:?}"),
+            }
+        }
+        assert_eq!(text, body);
+    }
+
+    #[test]
+    fn a_long_language_is_shown_as_text_and_not_placed_in_the_code() {
+        let language = "x".repeat(100);
+        let parts = parts_of(&format!("```{language}\nprint(1)\n```\n"));
+        assert_eq!(parts.len(), 1);
+        assert!(matches!(
+            parts[0].as_slice(),
+            [Block::Paragraph(_), Block::Code { language: None, .. }]
+        ));
+    }
+
+    #[test]
+    fn a_long_table_repeats_its_head_on_every_part() {
+        let mut source = String::from("| a | b |\n| - | - |\n");
+        for i in 0..300 {
+            source.push_str(&format!("| row {i} | value {i} |\n"));
+        }
+        let parts = parts_of(&source);
+        assert!(parts.len() > 1);
+        let Block::Table(first) = &parts[0][0] else {
+            panic!("expected a table, got {:?}", parts[0]);
+        };
+        let mut rows = 0;
+        for part in &parts {
+            assert_within_budgets(part);
+            let [Block::Table(table)] = part.as_slice() else {
+                panic!("expected one table per part");
+            };
+            assert_eq!(table.head, first.head);
+            rows += table.body.len();
+        }
+        assert_eq!(rows, 300);
+    }
+
+    #[test]
+    fn a_long_ordered_list_keeps_its_numbers_across_parts() {
+        let source: String = (1..=400).map(|i| format!("{i}. item {i}\n")).collect();
+        let parts = parts_of(&source);
+        assert!(parts.len() > 1);
+        let mut seen = 0_u64;
+        for part in &parts {
+            assert_within_budgets(part);
+            let [Block::List { start, items }] = part.as_slice() else {
+                panic!("expected one list per part");
+            };
+            assert_eq!(*start, Some(seen + 1));
+            seen += items.len() as u64;
+        }
+        assert_eq!(seen, 400);
+    }
+
+    #[test]
+    fn a_long_quote_splits_into_quotes_that_keep_their_words() {
+        let source = format!("> {}", "word ".repeat(1500));
+        let parts = parts_of(&source);
+        assert!(parts.len() > 1);
+        let mut words = Vec::new();
+        for part in &parts {
+            assert_within_budgets(part);
+            assert!(matches!(part.as_slice(), [Block::Quote(_)]));
+            words.extend(
+                forms(part)
+                    .plain
+                    .split_whitespace()
+                    .filter(|word| *word != ">")
+                    .map(str::to_owned),
+            );
+        }
+        assert_eq!(words.len(), 1500);
+    }
+
+    #[test]
+    fn a_word_longer_than_a_part_is_refused_not_cut() {
+        let result = plan(&md(&"x".repeat(5000)));
+        assert!(matches!(result, Err(DeliveryError::Rejected { .. })));
+    }
+
+    #[test]
+    fn a_message_needing_more_parts_than_the_cap_is_refused() {
+        let source: String = (0..100).map(|_| format!("{}\n\n", "y".repeat(3000))).collect();
+        assert!(matches!(plan(&md(&source)), Err(DeliveryError::Rejected { .. })));
+    }
+
+    #[test]
+    fn the_fingerprint_follows_the_content_and_the_cut() {
+        let same = plan(&md("abc def")).expect("fits").fingerprint();
+        assert_eq!(same, plan(&md("abc def")).expect("fits").fingerprint());
+        assert_ne!(same, plan(&md("abc deg")).expect("fits").fingerprint());
+    }
+}
