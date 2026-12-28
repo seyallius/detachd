@@ -13,11 +13,20 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Block {
     Paragraph(Vec<Inline>),
-    Heading { level: u8, text: Vec<Inline> },
+    Heading {
+        level: u8,
+        text: Vec<Inline>,
+    },
     Quote(Vec<Block>),
-    Code { language: Option<String>, text: String },
+    Code {
+        language: Option<String>,
+        text: String,
+    },
     /// `start` is the first number of an ordered list and `None` for a bulleted one.
-    List { start: Option<u64>, items: Vec<Vec<Block>> },
+    List {
+        start: Option<u64>,
+        items: Vec<Vec<Block>>,
+    },
     Table(Table),
     Rule,
 }
@@ -40,8 +49,14 @@ pub(super) enum Inline {
     Emphasis(Vec<Inline>),
     Strong(Vec<Inline>),
     Code(String),
-    Link { destination: String, text: Vec<Inline> },
-    Image { destination: String, alt: Vec<Inline> },
+    Link {
+        destination: String,
+        text: Vec<Inline>,
+    },
+    Image {
+        destination: String,
+        alt: Vec<Inline>,
+    },
 }
 
 pub(super) fn parse(markdown: &str) -> Vec<Block> {
@@ -166,7 +181,7 @@ where
         CodeBlockKind::Indented => None,
     };
     let mut text = String::new();
-    while let Some(event) = events.next() {
+    for event in events.by_ref() {
         match event {
             Event::Text(part) => text.push_str(&part),
             Event::End(_) => break,

@@ -7,9 +7,9 @@
 
 mod document;
 mod rich;
-mod text;
 #[cfg(test)]
 mod tests;
+mod text;
 
 use crate::messaging::Markdown;
 

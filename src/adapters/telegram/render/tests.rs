@@ -79,7 +79,10 @@ fn fenced_code_keeps_its_language_and_text() {
 fn code_is_escaped_in_html_and_verbatim_in_plain() {
     let source = md("```\na < b && c\n```");
     assert_eq!(plain(&source), "```\na < b && c\n```");
-    assert_eq!(html(&source), "<pre><code>\na &lt; b &amp;&amp; c\n</code></pre>");
+    assert_eq!(
+        html(&source),
+        "<pre><code>\na &lt; b &amp;&amp; c\n</code></pre>"
+    );
 }
 
 #[test]
@@ -124,7 +127,10 @@ fn ordered_lists_count_from_their_first_number() {
 #[test]
 fn tables_align_columns_and_match_the_verified_rich_table() {
     let source = md("| Check | Result |\n| --- | --- |\n| Build | Passed |");
-    assert_eq!(plain(&source), "Check | Result\n------+-------\nBuild | Passed");
+    assert_eq!(
+        plain(&source),
+        "Check | Result\n------+-------\nBuild | Passed"
+    );
     assert_eq!(
         html(&source),
         "<pre>\nCheck | Result\n------+-------\nBuild | Passed\n</pre>"
@@ -231,7 +237,10 @@ fn raw_html_and_special_characters_are_escaped_in_html() {
 #[test]
 fn unsupported_constructs_keep_their_text() {
     let source = md("~~gone~~ and $x^2$ and [^1] and <!-- note -->");
-    assert_eq!(plain(&source), "~~gone~~ and $x^2$ and [^1] and <!-- note -->");
+    assert_eq!(
+        plain(&source),
+        "~~gone~~ and $x^2$ and [^1] and <!-- note -->"
+    );
     assert_eq!(
         html(&source),
         "~~gone~~ and $x^2$ and [^1] and &lt;!-- note --&gt;"
@@ -263,7 +272,10 @@ fn long_content_is_never_truncated() {
         .map(|index| format!("Line {index} café 🚀 /tmp/work/{index}"))
         .collect();
     let source = paragraphs.join("\n\n");
-    assert!(source.len() > 32_768, "the fixture must exceed the rich budget");
+    assert!(
+        source.len() > 32_768,
+        "the fixture must exceed the rich budget"
+    );
     let markdown = md(&source);
     assert_eq!(plain(&markdown), source);
     assert_eq!(html(&markdown), source);
