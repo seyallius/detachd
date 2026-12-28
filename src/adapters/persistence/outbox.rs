@@ -396,17 +396,17 @@ impl Database {
                 // already delivered are never recorded a second time.
                 // The provider acknowledged this message, so its mapping is recorded
                 // even when its units are not: a reply to it must find its session.
-                if let Some(part) = &part {
-                    if record_mapping(&tx, &current, part)? {
-                        let overlapping: i64 = tx.query_row(
-                            "SELECT count(*) FROM delivered_parts \
-                             WHERE outbox_sequence = ?1 AND unit_end > ?2",
-                            params![current.sequence, index(part.units.start)],
-                            |row| row.get(0),
-                        )?;
-                        if overlapping == 0 {
-                            record_units(&tx, &current, part)?;
-                        }
+                if let Some(part) = &part
+                    && record_mapping(&tx, &current, part)?
+                {
+                    let overlapping: i64 = tx.query_row(
+                        "SELECT count(*) FROM delivered_parts \
+                         WHERE outbox_sequence = ?1 AND unit_end > ?2",
+                        params![current.sequence, index(part.units.start)],
+                        |row| row.get(0),
+                    )?;
+                    if overlapping == 0 {
+                        record_units(&tx, &current, part)?;
                     }
                 }
                 fail(&tx, &current, attempt, cursor.as_deref(), &reason)?;
