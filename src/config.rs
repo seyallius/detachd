@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::adapters::telegram::settings::TelegramSettings;
 use crate::logging::LogLevel;
 
 /// Application settings. Every field has a default, so an absent file is valid.
@@ -12,6 +13,8 @@ use crate::logging::LogLevel;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub logging: LoggingConfig,
+    /// Messaging is off unless this table is present.
+    pub telegram: Option<TelegramSettings>,
 }
 
 /// The `[logging]` table.
@@ -60,6 +63,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::telegram::settings::Format;
 
     fn load_text(text: &str) -> (tempfile::TempDir, Result<Config, ConfigError>) {
         let dir = tempfile::tempdir().unwrap();
@@ -75,6 +79,7 @@ mod tests {
         let config = Config::load(&dir.path().join("absent.toml")).unwrap();
         assert_eq!(config, Config::default());
         assert_eq!(config.logging.level, LogLevel::Info);
+        assert!(config.telegram.is_none());
     }
 
     #[test]
@@ -92,6 +97,50 @@ mod tests {
     fn rejects_unknown_keys() {
         assert!(load_text("[logging]\nlevl = \"debug\"\n").1.is_err());
         assert!(load_text("[telemetry]\nenabled = true\n").1.is_err());
+    }
+
+    #[test]
+    fn telegram_needs_only_a_private_chat_and_takes_safe_defaults() {
+        let config = load_text("[telegram]\nchat_id = 42\n").1.unwrap();
+        let telegram = config.telegram.unwrap();
+        assert_eq!(telegram.api_url.as_str(), "https://api.telegram.org");
+        assert_eq!(telegram.chat_id.get(), 42);
+        assert_eq!(telegram.format, Format::Auto);
+    }
+
+    #[test]
+    fn reads_the_telegram_settings() {
+        let text = r#"[telegram]
+api_url = "http://127.0.0.1:8081/"
+chat_id = 42
+format = "html"
+"#;
+        let telegram = load_text(text).1.unwrap().telegram.unwrap();
+        assert_eq!(telegram.api_url.as_str(), "http://127.0.0.1:8081");
+        assert_eq!(telegram.format, Format::Html);
+    }
+
+    #[test]
+    fn telegram_formats_are_closed() {
+        for format in ["auto", "rich", "html", "plain"] {
+            let text = format!("[telegram]\nchat_id = 42\nformat = \"{format}\"\n");
+            assert!(load_text(&text).1.is_ok(), "{format}");
+        }
+        assert!(load_text("[telegram]\nchat_id = 42\nformat = \"markdown\"\n").1.is_err());
+    }
+
+    #[test]
+    fn telegram_rejects_missing_group_and_unsafe_values() {
+        for text in [
+            "[telegram]\n",
+            "[telegram]\nchat_id = 0\n",
+            "[telegram]\nchat_id = -1001234\n",
+            "[telegram]\nchat_id = 42\napi_url = \"https://user:pw@host\"\n",
+            "[telegram]\nchat_id = 42\napi_url = \"http://host\"\n",
+            "[telegram]\nchat_id = 42\ntoken = \"123:abc\"\n",
+        ] {
+            assert!(load_text(text).1.is_err(), "{text}");
+        }
     }
 
     #[test]

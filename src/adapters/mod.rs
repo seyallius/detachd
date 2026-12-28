@@ -3,3 +3,4 @@
 pub mod claude;
 pub mod persistence;
 pub mod systemd;
+pub mod telegram;
