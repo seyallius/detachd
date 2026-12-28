@@ -1,8 +1,7 @@
 //! Identifier types. Distinct types prevent mixing up ids that are all strings
 //! or UUIDs underneath.
 
-use std::fmt;
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
 
 use uuid::Uuid;
 

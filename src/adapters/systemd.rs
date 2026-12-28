@@ -3,11 +3,13 @@
 //! Detachd only ever writes, replaces or removes a unit file that carries its
 //! own marker line.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
 
 use crate::daemon::ALREADY_RUNNING_EXIT;
 
@@ -294,10 +296,7 @@ fn escape(path: &Path, forbidden: &[char]) -> Result<String, ServiceError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cell::RefCell;
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::ExitStatus;
-    use std::rc::Rc;
+    use std::{cell::RefCell, os::unix::process::ExitStatusExt, process::ExitStatus, rc::Rc};
 
     use super::*;
 

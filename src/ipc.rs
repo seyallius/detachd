@@ -5,14 +5,15 @@
 //! The server side lives in [`crate::daemon`]. The client here is synchronous so
 //! that commands (and later agent hooks) need no async runtime.
 
-use std::ffi::OsString;
-use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::time::Duration;
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    time::Duration,
+};
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped when an existing message changes shape or meaning. New commands and
 /// replies are additive: a daemon that lacks one rejects it as malformed.

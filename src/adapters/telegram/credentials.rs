@@ -1,11 +1,13 @@
 //! The bot token. It is read from a Detachd-owned file, never from an argument,
 //! an environment variable or the configuration file.
 
-use std::fmt;
-use std::fs::OpenOptions;
-use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    fs::OpenOptions,
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
 use crate::paths::own_uid;
 
@@ -147,9 +149,7 @@ pub fn load_bot_token(path: &Path) -> Result<BotToken, CredentialError> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::symlink;
-    use std::process::Command;
+    use std::{fs, os::unix::fs::symlink, process::Command};
 
     use super::*;
 

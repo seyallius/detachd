@@ -4,8 +4,7 @@
 //! wire details stay inside the provider's adapter; the application only deals
 //! in [`Markdown`] content and the outcome classes below.
 
-use std::future::Future;
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use crate::domain::{ConversationId, DomainError, MessageId, ProviderInstanceId};
 

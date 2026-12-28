@@ -9,11 +9,7 @@ pub(crate) use projects::StoreError;
 pub(crate) use sessions::StoredSession;
 pub(crate) use worker::{Worker, WorkerError};
 
-use std::fs::OpenOptions;
-use std::io;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::{fs::OpenOptions, io, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}, time::Duration};
 
 use rusqlite::Connection;
 
@@ -105,8 +101,7 @@ fn configure(conn: &Connection) -> Result<(), DatabaseError> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::{fs, os::unix::fs::PermissionsExt};
 
     use super::*;
 

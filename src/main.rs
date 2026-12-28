@@ -1,15 +1,16 @@
-use std::io;
-use std::process::ExitCode;
+use std::{io, process::ExitCode};
 
 use clap::Parser;
-use detachd::adapters::systemd::Systemd;
-use detachd::cli::{self, Cli, Command, NotifyCommand, ServiceCommand};
-use detachd::config::Config;
-use detachd::daemon::{self, DaemonError};
-use detachd::logging;
-use detachd::notify;
-use detachd::paths::Paths;
-use detachd::service::{self, Health};
+use detachd::{
+    adapters::systemd::Systemd,
+    cli::{self, Cli, Command, NotifyCommand, ServiceCommand},
+    config::Config,
+    daemon::{self, DaemonError},
+    logging,
+    notify,
+    paths::Paths,
+    service::{self, Health},
+};
 
 fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();

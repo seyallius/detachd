@@ -1,8 +1,10 @@
 //! The initial schema must enforce the identity and safety invariants of the
 //! specification, independently of application code.
 
-use detachd::adapters::persistence::Database;
-use detachd::domain::{ExecutionId, ExecutionState, ProjectId, SessionId};
+use detachd::{
+    adapters::persistence::Database,
+    domain::{ExecutionId, ExecutionState, ProjectId, SessionId},
+};
 use rusqlite::{Connection, ErrorCode};
 
 fn open() -> (tempfile::TempDir, Database) {

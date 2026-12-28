@@ -2,10 +2,7 @@
 //! environment and a throwaway `HOME`, so the real user's files are never read
 //! or written.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::{Command, Output}};
 
 fn detachd(home: Option<&Path>, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_detachd"));

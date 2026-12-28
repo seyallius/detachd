@@ -1,15 +1,14 @@
 //! The daemon lifecycle commands: `status`, `start`, `stop`, `restart` and
 //! `service install`/`service remove`.
 
-use std::error::Error;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::{error::Error, io::{self, Write}, path::{Path, PathBuf}, time::{Duration, Instant}};
 
-use crate::adapters::systemd::{Registration, ServiceError, Systemd, UnitSpec};
-use crate::config::Config;
-use crate::ipc::{self, CallError, Command, Reply, Status};
-use crate::paths::{Paths, PathsError};
+use crate::{
+    adapters::systemd::{Registration, ServiceError, Systemd, UnitSpec},
+    config::Config,
+    ipc::{self, CallError, Command, Reply, Status},
+    paths::{Paths, PathsError},
+};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -306,9 +305,7 @@ fn wait_for<T>(mut probe: impl FnMut() -> Option<T>) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    use std::io::Read;
-    use std::os::unix::net::UnixListener;
+    use std::{ffi::OsString, io::Read, os::unix::net::UnixListener};
 
     use super::*;
     use crate::adapters::systemd::tests::fake;

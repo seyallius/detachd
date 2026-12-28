@@ -4,19 +4,16 @@
 //! directories are looked at separately, through [`Directories`], so that one on
 //! a mount that stopped answering cannot hold up the database.
 
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::{fs, io, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::{sync::Semaphore, task::JoinSet};
 
-use crate::adapters::persistence::{StoreError, Worker, WorkerError};
-use crate::domain::{AbsolutePath, Access, DomainError, Project, ProjectId, ProjectName, access};
-use crate::ipc::{ProjectInfo, ProjectRequest, Reply};
-use crate::service::with_causes;
+use crate::{
+    adapters::persistence::{StoreError, Worker, WorkerError},
+    domain::{AbsolutePath, Access, DomainError, Project, ProjectId, ProjectName, access},
+    ipc::{ProjectInfo, ProjectRequest, Reply},
+    service::with_causes,
+};
 
 /// Longest wait for one round of directory checks. A request makes at most two
 /// rounds, which must fit within the 5 s that client and daemon allow.
@@ -239,10 +236,7 @@ fn info(project: Project, available: bool) -> ProjectInfo {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::{OsStr, OsString};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::symlink;
-    use std::thread;
+    use std::{ffi::{OsStr, OsString}, os::unix::{ffi::OsStrExt, fs::symlink}, thread};
 
     use super::*;
     use crate::adapters::persistence::Database;

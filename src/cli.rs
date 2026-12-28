@@ -1,21 +1,17 @@
 //! Command-line interface: argument definitions and command implementations.
 
-use std::ffi::OsString;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::{ffi::OsString, io::{self, Read, Write}, path::{Path, PathBuf}, time::Duration};
 
 use clap::{Parser, Subcommand};
 
-use crate::adapters::claude::discovery;
-use crate::adapters::claude::hook::{PayloadError, completed_turn};
-use crate::adapters::claude::settings::{self, HookState, SettingsError};
-use crate::adapters::persistence::{Database, DatabaseError};
-use crate::domain::{AgentKind, ProjectName};
-use crate::ipc::{self, CallError, ProjectInfo, ProjectRequest, Reply, SessionInfo};
-use crate::logging::LogLevel;
-use crate::paths::{Paths, PathsError, own_uid};
-use crate::service::with_causes;
+use crate::{
+    adapters::{claude::{discovery, hook::{PayloadError, completed_turn}, settings::{self, HookState, SettingsError}}, persistence::{Database, DatabaseError}},
+    domain::{AgentKind, ProjectName},
+    ipc::{self, CallError, ProjectInfo, ProjectRequest, Reply, SessionInfo},
+    logging::LogLevel,
+    paths::{Paths, PathsError, own_uid},
+    service::with_causes,
+};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest an agent is kept waiting for the daemon.
@@ -498,10 +494,7 @@ pub fn init(paths: &Paths, out: &mut impl Write) -> Result<(), InitError> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    use std::io::Read;
-    use std::os::unix::net::UnixListener;
-    use std::path::Path;
+    use std::{ffi::OsString, io::Read, os::unix::net::UnixListener, path::Path};
 
     use super::*;
 

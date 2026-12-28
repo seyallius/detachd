@@ -1,9 +1,11 @@
 //! The daemon as a real process: signals, exclusivity and crash recovery. Each
 //! test uses throwaway XDG directories and never touches systemd.
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
 
 use detachd::ipc::{self, Reply};
 

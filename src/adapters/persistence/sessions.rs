@@ -1,7 +1,6 @@
 //! Storage of agent sessions.
 
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::{ffi::OsString, os::unix::ffi::{OsStrExt, OsStringExt}};
 
 use rusqlite::{TransactionBehavior, params};
 

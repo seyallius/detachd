@@ -1,12 +1,10 @@
 //! Application settings loaded from an optional TOML file.
 
-use std::io;
-use std::path::{Path, PathBuf};
+use std::{io, path::{Path, PathBuf}};
 
 use serde::Deserialize;
 
-use crate::adapters::telegram::settings::TelegramSettings;
-use crate::logging::LogLevel;
+use crate::{adapters::telegram::settings::TelegramSettings, logging::LogLevel};
 
 /// Application settings. Every field has a default, so an absent file is valid.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]

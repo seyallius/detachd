@@ -1,12 +1,10 @@
 //! The hook payload Detachd reads, reduced to the agent-neutral event.
 
-use std::ffi::OsString;
-use std::io::{self, Read};
+use std::{ffi::OsString, io::{self, Read}};
 
 use serde::Deserialize;
 
-use crate::domain::AgentKind;
-use crate::ipc::CompletedTurn;
+use crate::{domain::AgentKind, ipc::CompletedTurn};
 
 /// Largest payload read. A `Stop` payload carries the whole final reply.
 const MAX_PAYLOAD: u64 = 8 * 1024 * 1024;

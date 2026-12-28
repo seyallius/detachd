@@ -1,24 +1,30 @@
 //! The foreground daemon: single-instance enforcement, the IPC socket and
 //! graceful shutdown.
 
-use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
-use std::future::Future;
-use std::io;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    fs::{self, File, OpenOptions, Permissions, TryLockError},
+    future::Future,
+    io,
+    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::task::JoinSet;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    signal::unix::{SignalKind, signal},
+    task::JoinSet,
+};
 
-use crate::adapters::persistence::{Database, DatabaseError, Worker};
-use crate::ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response};
-use crate::paths::{Paths, PathsError, create_private_dir, own_uid};
-use crate::projects::{self, Directories};
-use crate::sessions;
+use crate::{
+    adapters::persistence::{Database, DatabaseError, Worker},
+    ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response},
+    paths::{Paths, PathsError, create_private_dir, own_uid},
+    projects::{self, Directories},
+    sessions,
+};
 
 /// Process exit code for "another daemon is running". The service unit does not
 /// restart on it.
@@ -371,16 +377,17 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    use std::io::{Read, Write};
+    use std::{ffi::OsString, io::{Read, Write}};
     use std::os::unix::net::UnixStream as ClientStream;
     use std::thread::JoinHandle;
 
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::domain::{AbsolutePath, Project, ProjectId, ProjectName};
-    use crate::ipc::{CallError, CompletedTurn, ProjectRequest};
+    use crate::{
+        domain::{AbsolutePath, Project, ProjectId, ProjectName},
+        ipc::{CallError, CompletedTurn, ProjectRequest},
+    };
 
     const WAIT: Duration = Duration::from_secs(5);
 

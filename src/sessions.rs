@@ -6,13 +6,13 @@
 
 use std::path::Path;
 
-use crate::adapters::persistence::{StoreError, StoredSession, Worker, WorkerError};
-use crate::domain::{
-    Access, AgentKind, DomainError, NativeSession, NativeSessionId, Session, SessionId, access,
+use crate::{
+    adapters::persistence::{StoreError, StoredSession, Worker, WorkerError},
+    domain::{Access, AgentKind, DomainError, NativeSession, NativeSessionId, Session, SessionId, access},
+    ipc::{CompletedTurn, Reply, SessionInfo},
+    projects::{Directories, ProjectError},
+    service::with_causes,
 };
-use crate::ipc::{CompletedTurn, Reply, SessionInfo};
-use crate::projects::{Directories, ProjectError};
-use crate::service::with_causes;
 
 /// Sessions returned by one `session list`.
 const LISTED: u32 = 25;
@@ -107,13 +107,13 @@ fn info(session: StoredSession) -> SessionInfo {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::{fs, os::unix::fs::symlink, path::PathBuf};
 
     use super::*;
-    use crate::adapters::persistence::Database;
-    use crate::domain::{AbsolutePath, Project, ProjectId, ProjectName};
+    use crate::{
+        adapters::persistence::Database,
+        domain::{AbsolutePath, Project, ProjectId, ProjectName},
+    };
 
     /// `work` enabled, with `work/private` disabled inside it.
     struct Fixture {

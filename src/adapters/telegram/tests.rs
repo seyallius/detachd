@@ -1,11 +1,13 @@
 //! Tests of the Telegram adapter against a loopback mock of the Bot API. They use
 //! a dummy token and never contact a real service.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use serde_json::Value;
 

@@ -13,8 +13,10 @@ use client::Api;
 use credentials::BotToken;
 use settings::{ApiEndpoint, ChatId, TelegramSettings};
 
-use crate::domain::{ConversationId, DomainError, MessageId, ProviderInstanceId};
-use crate::messaging::{Delivered, DeliveryError, Markdown, MessagingProvider};
+use crate::{
+    domain::{ConversationId, DomainError, MessageId, ProviderInstanceId},
+    messaging::{Delivered, DeliveryError, Markdown, MessagingProvider},
+};
 
 /// Longest plain-text message sent as one message. This is an engineering
 /// budget; splitting a longer one is not implemented, so it is refused, never cut.

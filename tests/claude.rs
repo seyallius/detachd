@@ -2,12 +2,14 @@
 //! Code runs it, and installing it. Everything lives in throwaway directories;
 //! the real `claude` and its settings are never touched.
 
-use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::net::UnixListener,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 const STOP: &str = include_str!("fixtures/claude/stop.json");

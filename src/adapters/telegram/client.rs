@@ -8,12 +8,10 @@
 use std::time::Duration;
 
 use reqwest::{Client, Response, StatusCode, redirect, retry};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 
-use super::credentials::BotToken;
-use super::settings::ApiEndpoint;
+use super::{credentials::BotToken, settings::ApiEndpoint};
 use crate::messaging::DeliveryError;
 
 /// Bounds connecting on its own: a connection that cannot be made sends nothing.
