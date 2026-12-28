@@ -23,15 +23,18 @@ Exit: daemon can be managed locally, with no root runtime or TCP listener. Verif
 ## Milestone 3 — Project and agent integration
 
 - [x] Implement project registration, naming, enable/disable and canonical path matching.
-- [ ] Discover and validate Claude Code.
-- [ ] Install/remove owned hooks without disturbing existing settings.
-- [ ] Normalize agent events and persist discovered sessions.
-- [ ] Investigate native-session activity, unattended permissions and hook delivery failure behavior.
+- [x] Discover and validate Claude Code.
+- [x] Install/remove owned hooks without disturbing existing settings.
+- [x] Normalize agent events and persist discovered sessions.
+- [x] Investigate native-session activity, unattended permissions and hook delivery failure behavior.
 
 Exit: Detachd recognizes authorized local Claude activity, preserves actual working directory and rejects unauthorized paths.
 
+Verified against the real Claude Code with a mock model API, not the Anthropic API. Only the completed-turn (`Stop`) event is normalized, and reply text is not read yet. The investigation settled no policy for native activity or unattended permissions. Findings and limits: [Claude Code integration](claude-code.md).
+
 ## Milestone 4 — Outbound messaging
 
+- [ ] Decide whether completions lost while the daemon is down or unresponsive need buffering.
 - [ ] Implement Telegram-compatible provider and owner configuration.
 - [ ] Implement Markdown rendering and lossless chunking.
 - [ ] Persist message associations for every delivered chunk.
@@ -42,6 +45,7 @@ Exit: authorized local Claude responses reach the owner's phone; muting works an
 
 ## Milestone 5 — Bidirectional messaging
 
+- [ ] Before enabling remote execution, settle native-session activity detection and unattended execution permissions.
 - [ ] Poll incoming updates with authentication and durable acceptance/deduplication.
 - [ ] Resolve replies to agent responses, user prompts and response chunks.
 - [ ] Resume the correct native session in its actual working directory.
@@ -59,6 +63,7 @@ Exit: original prototype workflow works end to end in Rust, plus remote creation
 - [ ] Test permission boundaries, owner checks, path revalidation and credential redaction.
 - [ ] Test project directory checks against a really stalled filesystem (only simulated so far).
 - [ ] Verify native CLI overlap policy and document remaining limitations.
+- [ ] Verify the Claude Code integration with a real model on the Anthropic API.
 - [ ] Measure idle CPU/memory and processing latency; optimize only where evidence warrants.
 
 Exit: dependable daily-use application with explicit failure behavior. Durability and security foundations must already exist in earlier milestones; this milestone validates and hardens them.

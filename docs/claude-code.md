@@ -57,7 +57,9 @@ python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd -
 It runs the installed `claude` against a mock API with a dummy key, in a scratch
 `/tmp` directory holding its own Claude config and Detachd state, and compares
 your Claude settings before and after. Run it as a normal user. It passed with
-2.1.207 and 2.1.358; the interactive form was tried with 2.1.207 only.
+2.1.207 and 2.1.358; the interactive form was tried with 2.1.207 only. On
+2026-12-28 both forms also passed on a second Linux machine with 2.1.207,
+including an interactive resume with several turns.
 
 Interactive first-run onboarding quits unless `api.anthropic.com` is reachable,
 even with another base URL, so the check marks its scratch config as onboarded.
@@ -81,11 +83,14 @@ None of this is used yet.
 
 ## Unresolved
 
+The first two must be settled before remote execution is enabled.
+
 - **Native activity.** `agents --json` is the only signal found. It was not
   tried against a real long-running session, and whether it is reliable enough
   to hold back a remote prompt is for Milestone 5.
 - **Unattended permissions.** Which tools a remote run may use (`--allowedTools`,
   permission mode) is a Milestone 5 decision. Detachd changes nothing today.
+- **Real model.** Everything here was run against a mock API.
 - **Lost events.** A turn that ends while the daemon is down, or whose hook times
   out, is not buffered. The next turn records the session; Milestone 4 must
   decide whether a lost completion can be tolerated.

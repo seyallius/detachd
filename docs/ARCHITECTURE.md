@@ -1,6 +1,6 @@
 # Detachd — Architecture
 
-Status: approved architectural direction; the project is under development. Milestones 1 (foundation) and 2 (daemon and local communication) are implemented and verified. Milestone 3 is in progress: project registration is implemented and verified; the Claude Code integration is implemented but not yet verified. Everything else is intended design, not yet implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
+Status: approved architectural direction; the project is under development. Milestones 1 (foundation), 2 (daemon and local communication) and 3 (project and agent integration) are implemented and verified, the Claude Code integration against a mock model API only. Everything else is intended design, not yet implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
 
 ## 1. Architectural approach
 
@@ -56,7 +56,7 @@ The same binary supports daemon, CLI and hook invocations. The daemon owns norma
 
 Systemd user service supervises the daemon; foreground operation is independent. Enforce single instance even outside systemd. On shutdown stop accepting new work and coordinate running subprocesses, persistence and delivery. Exact drain/termination policy is open. Privileged executable replacement/removal must be narrowly scoped and authorized; never elevate the daemon.
 
-Implemented in Milestone 3 so far:
+Implemented in Milestone 3:
 
 - `detachd project ...` commands go to the daemon over IPC and need it running; there is no direct database path. This is narrower than "maintenance works without a daemon", which covers installation, setup and recovery.
 - The client only makes paths absolute. The daemon canonicalizes them, checks for a readable directory and validates names. Stored paths are canonical; one that no longer resolves to itself is shown as unavailable.
@@ -70,7 +70,7 @@ Implemented in Milestone 2:
 
 - `detachd run` is the foreground daemon on a current-thread Tokio runtime. Exclusive `flock`s on `$XDG_RUNTIME_DIR/detachd/socket.lock` and `<data dir>/database.lock` enforce one instance per socket and database; the files are never deleted. A second instance exits with code 75.
 - The socket is `$XDG_RUNTIME_DIR/detachd/daemon.sock` (directory `0700`, socket `0600`); `XDG_RUNTIME_DIR` is required, with no fallback; it must already be a directory owned by the user, and is never created. A dead socket is replaced; anything else at that path is left alone. Peers must have the daemon's UID.
-- One request and one response per connection, each a big-endian `u32` length plus at most 64 KiB of JSON carrying a protocol version. Requests were `status` and `stop` (Milestone 3 adds project requests). At most 32 connections, each bounded to 5 s.
+- One request and one response per connection, each a big-endian `u32` length plus at most 64 KiB of JSON carrying a protocol version. Requests were `status` and `stop` (Milestone 3 adds those listed above). At most 32 connections, each bounded to 5 s.
 - SIGTERM, SIGINT or a `stop` request stops accepting, drains connections for up to 5 s, then removes the socket. The CLI client is synchronous.
 - `detachd service install|remove` manages `$XDG_CONFIG_HOME/systemd/user/detachd.service`, pinning the installing shell's XDG config and data directories. Only a unit carrying Detachd's marker is replaced or removed. `start` and `restart` confirm readiness over IPC; `stop` also stops a foreground daemon. Lingering is explained, never changed.
 - The daemon refuses to run with effective UID 0, before touching anything, and so do `service install`, `start` and `restart`. The root check does not block `status`, `stop` or `service remove`, though `status` and `stop` still need a runtime directory owned by the caller. There is no override.
@@ -90,7 +90,7 @@ stateDiagram-v2
     Running --> Uncertain
 ```
 
-Execution state and notification delivery state are separate. Persist accepted prompts and their mapping atomically where applicable. Claim queued work without allowing two active managed executions for one session. After an uncertain crash do not automatically replay the running prompt. Proposed safety rule: hold subsequent work for that session until it is safe to resume; define reconciliation and owner controls during implementation. Cancellation is not rollback of agent side effects. Native CLI concurrency detection is unresolved; verify available hooks and session behavior before claiming safety against concurrent native use.
+Execution state and notification delivery state are separate. Persist accepted prompts and their mapping atomically where applicable. Claim queued work without allowing two active managed executions for one session. After an uncertain crash do not automatically replay the running prompt. Proposed safety rule: hold subsequent work for that session until it is safe to resume; define reconciliation and owner controls during implementation. Cancellation is not rollback of agent side effects. Native CLI concurrency detection is unresolved: nothing locks a session, and the one activity signal found is not yet proven ([findings](claude-code.md#unresolved)). Settle it, and unattended permissions, before enabling remote execution.
 
 ## 5. Integration ports
 
@@ -118,7 +118,7 @@ Implemented so far (Milestone 1):
 
 - Locations follow XDG: configuration `$XDG_CONFIG_HOME/detachd/config.toml` (optional; absent means defaults, unknown keys are rejected), state in `$XDG_DATA_HOME/detachd/` (directory `0700`, `detachd.db` `0600`; WAL sidecar files inherit the file mode).
 - Migrations are `migrations/NNNN_*.sql`, embedded at build time and tracked in `PRAGMA user_version`. Each runs in one immediate transaction together with its version bump, so concurrent processes cannot double-apply. A database from a newer build is refused. Shipped migrations are append-only.
-- Migration `0001` creates the four ER entities and enforces identity invariants in the schema: native session ids unique per agent, one session per `(provider instance, conversation, message)`, at most one `running` execution per session, FIFO `sequence`, case-insensitive unique project names, `RESTRICT` foreign keys, and paths stored as `BLOB` so non-UTF-8 paths are preserved. Removal semantics for projects with sessions are deferred to Milestone 3.
+- Migration `0001` creates the four ER entities and enforces identity invariants in the schema: native session ids unique per agent, one session per `(provider instance, conversation, message)`, at most one `running` execution per session, FIFO `sequence`, case-insensitive unique project names, `RESTRICT` foreign keys, and paths stored as `BLOB` so non-UTF-8 paths are preserved. Removal of projects with sessions was left to Milestone 3 (below).
 - Connections enable WAL (verified after setting it), foreign keys and a busy timeout; `synchronous` keeps SQLite's default (`FULL`) so a committed acceptance survives power loss.
 - The daemon opens and migrates the database before serving. Since Milestone 3 it then hands it to one dedicated thread that runs queued database jobs in order, and nothing that touches project directories. Removing a project that has sessions is refused; disabling it remains available.
 
@@ -179,7 +179,7 @@ Use XDG paths, restrictive file/socket permissions, authenticated messaging owne
 |---|---|
 | Native session concurrency | Real Claude lifecycle events and behavior during local/headless overlap. |
 | Headless permissions | Safe unattended behavior without bypassing native permissions. |
-| Hook delivery | Failure behavior, deduplication and offline durability. |
+| Hook delivery | Offline durability; failure behavior and deduplication were settled in Milestone 3. |
 | Telegram compatibility | Supported update types, message limits, chat identity and formatting. |
 | IPC | Framing, limits, authentication, versioning and shutdown tests. |
 | Persistence | Transaction boundaries, crash recovery, migrations and uncertain outcomes. |
