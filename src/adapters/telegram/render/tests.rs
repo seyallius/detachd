@@ -356,6 +356,7 @@ mod segmentation {
                 .chunk(next, form)
                 .expect("every unit fits every form alone");
             assert_eq!(chunk.units.start, next, "messages must follow each other");
+            assert!(chunk.payload.shows(), "a message must show some text");
             assert!(chunk.units.end > next, "a message must make progress");
             next = chunk.units.end;
             messages.push((chunk.units, chunk.payload));
@@ -709,6 +710,23 @@ fn all_text(source: &str, form: Form) -> String {
 
 fn without_spaces(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[test]
+fn constructs_with_no_text_still_show_something_in_plain_text() {
+    for source in [">", "> >", "#", "## ", "> # ", "- \n- ", "```\n```", "|a|\n|-|"] {
+        assert!(!all_text(source, Form::Plain).trim().is_empty(), "{source:?}");
+    }
+}
+
+#[test]
+fn a_rendering_with_no_text_is_not_offered_as_a_message() {
+    // An empty code block shows no text as HTML or rich blocks, so delivery
+    // falls back to plain text, where its fences are shown.
+    let planned = plan(&md("```\n```"));
+    assert!(planned.chunk(0, Form::Rich).is_none());
+    assert!(planned.chunk(0, Form::Html).is_none());
+    assert!(planned.chunk(0, Form::Plain).is_some());
 }
 
 #[test]

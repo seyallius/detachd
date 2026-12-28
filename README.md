@@ -56,7 +56,10 @@ HTML or plain text. Nothing is cut short, and nothing already sent is sent
 again. A paragraph that fits one message stays one paragraph, even when it is
 long. A word, code line, list item or table cell larger than a message is cut
 at character boundaries, or shown as text, rather than refused. A message is
-refused only when the service cannot show it in any format.
+refused only when the service cannot show it in any format. A message is never
+sent blank: an empty quote or heading shows its marker (`>` or `#`), and a
+rendering that shows no text (such as an empty code block as HTML) is not sent
+in that format, so the next format is used.
 
 A message whose structure is nested deeper than 16 levels of quotes and lists
 is shown flat from that depth, with list numbers kept as text. Input nested

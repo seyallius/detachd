@@ -27,7 +27,7 @@ const RICH_BYTES: usize = 32_768;
 const RICH_OBJECTS: usize = 500;
 /// Names the splitting rules. Changing the rules changes this, and so the
 /// fingerprint of every message split under the old rules.
-const SEGMENTATION: &[u8] = b"detachd-segmentation-2";
+const SEGMENTATION: &[u8] = b"detachd-segmentation-3";
 
 /// The renderings a message can be sent in, from richest to plainest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,14 +116,14 @@ impl Plan {
 }
 
 /// Renders `blocks` in `form`, and returns the payload only if it is within
-/// that form's budget.
+/// that form's budget and shows some text. A rendering with no text is not sent.
 pub(super) fn within_budget(blocks: &[Block], form: Form) -> Option<Payload> {
     let payload = match form {
         Form::Rich => Payload::Rich(rich::message(blocks)),
         Form::Html => Payload::Html(text::html(blocks)),
         Form::Plain => Payload::Plain(text::plain(blocks)),
     };
-    payload.fits().then_some(payload)
+    (payload.fits() && payload.shows()).then_some(payload)
 }
 
 impl Payload {
@@ -135,6 +135,41 @@ impl Payload {
             }
             Self::Html(body) | Self::Plain(body) => body.len() <= TEXT_BYTES,
         }
+    }
+
+    /// Whether the message shows some text once markup is removed. A message that
+    /// shows none is not offered, so an empty body is never sent.
+    pub(super) fn shows(&self) -> bool {
+        match self {
+            Self::Rich(value) => rich_shows(value),
+            Self::Html(body) => html_shows(body),
+            Self::Plain(body) => !body.trim().is_empty(),
+        }
+    }
+}
+
+/// Every `<` in the HTML output starts a tag, because text is escaped, so the
+/// text is what follows each tag's `>`, and the text before the first tag.
+fn html_shows(body: &str) -> bool {
+    body.split('<').enumerate().any(|(index, part)| {
+        let text = if index == 0 {
+            part
+        } else {
+            part.split_once('>').map_or("", |(_, rest)| rest)
+        };
+        !text.trim().is_empty()
+    })
+}
+
+/// Only string values are text. The `type` and `language` labels of blocks are not.
+fn rich_shows(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => items.iter().any(rich_shows),
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            !matches!(key.as_str(), "type" | "language") && rich_shows(value)
+        }),
+        _ => false,
     }
 }
 

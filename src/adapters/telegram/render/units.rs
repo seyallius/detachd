@@ -99,8 +99,8 @@ enum Leaf {
         cells: Vec<Cell>,
     },
     Rule,
-    /// A container with no content. It keeps its place, so an empty list item
-    /// keeps its number and an empty quote keeps its structure.
+    /// A container with no content of its own. It keeps its place, so an empty
+    /// list item keeps its number and a table with no rows keeps its head.
     Nothing,
 }
 
@@ -165,8 +165,12 @@ impl Flattener {
                 let origin = self.origin();
                 self.text(origin, None, inlines, path, UNIT_BYTES);
             }
-            Block::Heading { level, text } => {
+            Block::Heading { level, mut text } => {
                 let origin = self.origin();
+                // A heading with no text shows its marker, so it is never blank.
+                if text::plain_inlines(&text).trim().is_empty() {
+                    text.insert(0, Inline::Text("#".repeat(usize::from(level))));
+                }
                 self.text(origin, Some(level), text, path, UNIT_BYTES);
             }
             Block::Code { language, text } => self.code(language, &text, path),
@@ -179,7 +183,16 @@ impl Flattener {
                     path.push(Frame::Quote { origin });
                 }
                 if children.is_empty() {
-                    self.push(path, Leaf::Nothing);
+                    // The marker is shown, so a message holding only this quote is never blank.
+                    let origin = self.origin();
+                    self.push(
+                        path,
+                        Leaf::Text {
+                            origin,
+                            heading: None,
+                            inlines: vec![Inline::Text(">".to_owned())],
+                        },
+                    );
                 } else {
                     self.blocks(children, path);
                 }
