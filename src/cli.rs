@@ -57,6 +57,9 @@ pub enum Command {
     /// Show the agent sessions Detachd has discovered (needs the daemon).
     #[command(subcommand)]
     Session(SessionCommand),
+    /// Check messaging and send a test message; works without the daemon.
+    #[command(subcommand)]
+    Notify(NotifyCommand),
     /// Manage the Claude Code hook that reports sessions.
     #[command(subcommand)]
     Hooks(HooksCommand),
@@ -69,6 +72,12 @@ pub enum Command {
 pub enum SessionCommand {
     /// List the most recently discovered sessions.
     List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotifyCommand {
+    /// Verify the bot and your private chat, then send one test message. Not retried.
+    Test,
 }
 
 #[derive(Debug, Subcommand)]
@@ -123,7 +132,7 @@ impl Command {
     /// Whether an invalid configuration file must stop the command. Commands
     /// that diagnose or shut down have to work regardless.
     pub fn requires_config(&self) -> bool {
-        matches!(self, Self::Init | Self::Run)
+        matches!(self, Self::Init | Self::Run | Self::Notify(_))
     }
 
     /// Whether the command installs or starts the service. As root these are
@@ -594,10 +603,12 @@ mod tests {
     }
 
     #[test]
-    fn only_init_and_run_depend_on_a_valid_config() {
+    fn only_commands_that_read_the_config_depend_on_it_being_valid() {
         let requires = |args: &[&str]| parse(args).unwrap().command.requires_config();
         assert!(requires(&["detachd", "init"]));
         assert!(requires(&["detachd", "run"]));
+        // Reported as invalid, rather than silently treated as absent.
+        assert!(requires(&["detachd", "notify", "test"]));
         for args in [
             &["detachd", "status"][..],
             &["detachd", "stop"],

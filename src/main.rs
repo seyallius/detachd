@@ -3,10 +3,11 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use detachd::adapters::systemd::Systemd;
-use detachd::cli::{self, Cli, Command, ServiceCommand};
+use detachd::cli::{self, Cli, Command, NotifyCommand, ServiceCommand};
 use detachd::config::Config;
 use detachd::daemon::{self, DaemonError};
 use detachd::logging;
+use detachd::notify;
 use detachd::paths::Paths;
 use detachd::service::{self, Health};
 
@@ -55,6 +56,12 @@ fn main() -> anyhow::Result<ExitCode> {
         Command::Service(ServiceCommand::Remove) => service::remove(&systemd, out)?,
         Command::Project(command) => cli::project(&paths, command, out)?,
         Command::Session(command) => cli::sessions(&paths, command, out)?,
+        Command::Notify(NotifyCommand::Test) => notify::test(
+            config.telegram.as_ref(),
+            &paths.config_file(),
+            &paths.telegram_token_file(),
+            out,
+        )?,
         Command::Hooks(command) => {
             let executable = service::current_executable()?;
             cli::hooks(command, |name| std::env::var_os(name), &executable, out)?;

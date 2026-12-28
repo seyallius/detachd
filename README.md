@@ -34,6 +34,17 @@ detachd project enable <name>
 detachd project remove <name>                # keeps the files
 ```
 
+## Messaging
+
+Messages go to your private chat with a Telegram bot, or a Telegram-compatible
+service. Put the API address and your chat id in a `[telegram]` table in
+`config.toml`, and the bot token in `telegram.token` beside it (owner-only,
+mode `600`). Then check the setup and send one test message:
+
+```sh
+detachd notify test       # works without the daemon; not retried
+```
+
 ## Claude Code
 
 Detachd learns about your sessions from a hook it adds to your Claude Code user

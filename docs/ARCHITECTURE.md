@@ -114,7 +114,7 @@ Neither `AgentAdapter` nor `ServiceManager` is a trait yet. `adapters/claude/` i
 
 Use rusqlite with a dedicated blocking database worker, WAL mode and transactions. No large connection pool. Version schema through migrations. Proposed transaction boundaries: persist incoming update identity, prompt, mapping and applicable polling progress together; persist execution outcome and pending delivery together. A durable delivery queue separates external messaging failure from agent execution. External send success followed by a crash may still cause duplicate delivery; do not claim exactly-once semantics. Retain enough state to diagnose uncertainty. Define retention, migration rollback and backup policy during implementation.
 
-The Telegram bot token is read from `telegram.token` beside the configuration. The file must be a regular file owned by the user, with no group or other access, and is opened without following links. Its contents never appear in errors, and `Debug` output is redacted. Milestone 4 checkpoint 1 adds the reader; the token is not used yet.
+The Telegram bot token is read from `telegram.token` beside the configuration. The file must be a regular file owned by the user, with no group or other access, and is opened without following links. Its contents never appear in errors, and `Debug` output is redacted. `detachd notify test` uses it to verify the bot and send one test message. The daemon does not send messages yet.
 
 Implemented so far (Milestone 1):
 

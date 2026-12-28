@@ -75,7 +75,7 @@ impl fmt::Debug for BotToken {
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
     #[error(
-        "cannot open the bot token file {}; it must be a regular file, not a symbolic link",
+        "cannot open the bot token file {}: create it containing the bot token, run `chmod 600` on it, and do not make it a symbolic link",
         .path.display()
     )]
     Open { path: PathBuf, source: io::Error },
