@@ -35,11 +35,13 @@ Verified against the real Claude Code with a mock model API, not the Anthropic A
 ## Milestone 4 — Outbound messaging
 
 - [ ] Decide whether completions lost while the daemon is down or unresponsive need buffering.
-- [ ] Implement Telegram-compatible provider and owner configuration.
-- [ ] Implement Markdown rendering and lossless chunking.
+- [x] Implement Telegram-compatible provider and owner configuration.
+- [x] Implement Markdown rendering and lossless chunking.
 - [ ] Persist message associations for every delivered chunk.
 - [ ] Implement global and per-project notification controls.
-- [ ] Validate provider limits and conversation structure.
+- [x] Validate provider limits and conversation structure.
+
+Verified on the official Telegram Bot API and Rasagram: [Telegram compatibility](telegram.md).
 
 Exit: authorized local Claude responses reach the owner's phone; muting works and routing metadata survives restart.
 
