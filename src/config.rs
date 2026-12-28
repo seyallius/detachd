@@ -29,12 +29,61 @@ pub struct LoggingConfig {
 pub enum ConfigError {
     #[error("cannot read config file {}", .path.display())]
     Read { path: PathBuf, source: io::Error },
-    #[error("invalid config file {}", .path.display())]
-    Parse {
-        path: PathBuf,
-        // Boxed: `toml::de::Error` is large and would bloat every `Result`.
-        source: Box<toml::de::Error>,
-    },
+    /// `problem` is a redacted description with a line and column. The TOML
+    /// error itself is not kept, because its text can quote the file's values.
+    #[error("invalid config file {}: {problem}", .path.display())]
+    Parse { path: PathBuf, problem: String },
+}
+
+/// Describes a parse failure without the document. TOML and serde quote values
+/// and key names in their messages, so quoted runs are replaced; the line and
+/// column say where to look.
+fn parse_error(path: &Path, text: &str, error: &toml::de::Error) -> ConfigError {
+    let message = redact(error.message());
+    let problem = match error.span() {
+        Some(span) => {
+            let (line, column) = position(text, span.start);
+            format!("line {line}, column {column}: {message}")
+        }
+        None => message,
+    };
+    ConfigError::Parse {
+        path: path.to_owned(),
+        problem,
+    }
+}
+
+/// The 1-based line and column of byte `offset` in `text`.
+fn position(text: &str, offset: usize) -> (usize, usize) {
+    let before = text.get(..offset).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+    (line, column)
+}
+
+/// Replaces the values and key names that TOML and serde quote in messages.
+///
+/// A back-quoted run ends at its closing quote, which is exact because nothing
+/// is escaped inside one. A double quote may start a value whose escapes cannot
+/// be located reliably, so everything from it on is replaced. An unterminated run
+/// also drops the rest, so the redaction fails closed.
+fn redact(message: &str) -> String {
+    let mut out = String::new();
+    let mut in_ticks = false;
+    for c in message.chars() {
+        if in_ticks {
+            in_ticks = c != '`';
+        } else if c == '`' {
+            out.push('…');
+            in_ticks = true;
+        } else if c == '"' {
+            out.push('…');
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 impl Config {
@@ -47,10 +96,9 @@ impl Config {
     /// are rejected so that typos are not silently ignored.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
-                path: path.to_owned(),
-                source: Box::new(source),
-            }),
+            Ok(text) => {
+                toml::from_str(&text).map_err(|error| parse_error(path, &text, &error))
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(ConfigError::Read {
                 path: path.to_owned(),
@@ -149,6 +197,55 @@ format = "html"
         ] {
             assert!(load_text(text).1.is_err(), "{text}");
         }
+    }
+
+    /// Dummy secrets, placed where a mistake could put a real one. The tail is
+    /// separated from the head by an escaped quote, to test the unsafe case.
+    const SECRET: &str = "SECRETHEAD";
+    const TAIL: &str = "TAILPART";
+
+    fn parse_failure(text: &str) -> ConfigError {
+        load_text(text).1.unwrap_err()
+    }
+
+    #[test]
+    fn parse_errors_never_repeat_the_file_values() {
+        let cases = [
+            format!("[telegram]\ntoken = \"{SECRET}\"\n"),
+            format!("[telegram]\nchat_id = \"{SECRET}\"\n"),
+            format!("[telegram]\nchat_id = 1\nformat = \"{SECRET}\"\n"),
+            format!("[telegram]\nchat_id = 1\napi_url = \"https://user:{SECRET}@host\"\n"),
+            format!("[telegram]\nchat_id = 1\napi_url = https://user:{SECRET}@host\n"),
+            format!("[telegram]\ntoken = \"{SECRET}\n"),
+            format!("{SECRET} = 1\n"),
+            format!("[telegram]\nchat_id = \"{SECRET}\\\"{TAIL}\"\n"),
+        ];
+        for text in cases {
+            let error = parse_failure(&text);
+            let message = error.to_string();
+            assert!(!message.contains(SECRET), "{text}\n=> {message}");
+            assert!(!message.contains(TAIL), "{text}\n=> {message}");
+            assert!(
+                std::error::Error::source(&error).is_none(),
+                "the source chain must not carry the TOML text"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_errors_say_where_the_problem_is() {
+        let message = parse_failure("[logging]\nlevel = \"debug\"\nbroken line\n").to_string();
+        assert!(message.contains("line 3"), "{message}");
+    }
+
+    #[test]
+    fn redaction_keeps_the_shape_of_messages() {
+        assert_eq!(
+            redact("unknown field `token`, expected one of `logging`"),
+            "unknown field …, expected one of …"
+        );
+        assert_eq!(redact("invalid type: string \"x\", expected i64"), "invalid type: string …");
+        assert_eq!(redact("bad `unterminated"), "bad …");
     }
 
     #[test]
