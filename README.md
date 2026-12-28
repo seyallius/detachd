@@ -68,6 +68,11 @@ Then check the setup and send one test message:
 detachd notify test       # works without the daemon; not retried
 ```
 
+The test message is a short Markdown sample: a heading, bold, italic, inline
+code, a Rust code block, a nested list, a small table, a quote and Unicode
+text. It fits one message in every format, so the chat shows how the chosen
+format renders each of them.
+
 ## Claude Code
 
 Detachd learns about your sessions from a hook it adds to your Claude Code user

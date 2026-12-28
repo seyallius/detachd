@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::{document::parse, rich, text};
+use super::{Form, document::parse, plan, rich, text};
 use crate::messaging::Markdown;
 
 /// The renderers applied to a whole message, as the tests compare them.
@@ -661,4 +661,28 @@ mod segmentation {
         assert_eq!(same, plan(&md("abc def")).fingerprint());
         assert_ne!(same, plan(&md("abc deg")).fingerprint());
     }
+}
+
+#[test]
+fn the_test_message_is_one_message_in_every_format_and_shows_each_construct() {
+    use crate::notify::TEST_MARKDOWN;
+
+    let source = md(TEST_MARKDOWN);
+    let planned = plan(&source);
+    for form in [Form::Rich, Form::Html, Form::Plain] {
+        let chunk = planned.chunk(0, form).expect("the test message fits");
+        assert_eq!(chunk.units, 0..planned.unit_count(), "{form:?}");
+    }
+    let shown = html(&source);
+    for construct in [
+        "<b>bold</b>",
+        "<i>italic</i>",
+        "<code>inline code</code>",
+        "language-rust",
+        "<blockquote>",
+        "Deeper item",
+    ] {
+        assert!(shown.contains(construct), "missing {construct}: {shown}");
+    }
+    assert!(plain(&source).contains("API  | ok"));
 }

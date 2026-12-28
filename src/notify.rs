@@ -18,7 +18,29 @@ use crate::{
     messaging::{DeliveryError, Markdown, MessagingProvider, deliver},
 };
 
-const TEST_TEXT: &str = "Detachd test message: if you can read this, Detachd can deliver to this chat. No action is needed.";
+/// The test message is a short Markdown sample, so the chat shows how the
+/// configured format renders each common construct, not just that it connects.
+/// It stays within one message in every format.
+pub(crate) const TEST_MARKDOWN: &str = r#"# Detachd formatting check
+
+This line has **bold**, *italic* and `inline code`. Unicode: café, naïve, 日本語, 🚀.
+
+```rust
+fn main() {
+    println!("hello");
+}
+```
+
+- Outer item
+  - Nested item
+    - Deeper item
+
+| Name | Status |
+|------|--------|
+| API  | ok     |
+
+> Detachd test message: if you can read this, Detachd can deliver to this chat. No action is needed.
+"#;
 
 /// Why the test did not complete.
 #[derive(Debug, thiserror::Error)]
@@ -80,7 +102,7 @@ async fn send_test(
         settings.api_url.as_str()
     )?;
 
-    let text = Markdown::new(TEST_TEXT)?;
+    let text = Markdown::new(TEST_MARKDOWN)?;
     let plan = provider
         .plan(&text)
         .map_err(|error| NotifyError::Send(send_failure(&error)))?;
@@ -306,6 +328,32 @@ mod api_tests {
         let paths = paths.lock().unwrap();
         assert!(paths.iter().any(|path| path.ends_with("/sendRichMessage")));
         assert!(!paths.iter().any(|path| path.ends_with("/sendMessage")));
+    }
+
+    #[test]
+    fn the_test_message_is_sent_once_in_every_format() {
+        for format in [Format::Auto, Format::Rich, Format::Html, Format::Plain] {
+            let (endpoint, paths) = api(ACCEPTED_RICH);
+            let dir = tempfile::tempdir().unwrap();
+            let mut out = Vec::new();
+
+            test(
+                Some(&settings(endpoint, format)),
+                &dir.path().join("config.toml"),
+                &token_file(dir.path()),
+                &mut out,
+            )
+            .unwrap();
+
+            let paths = paths.lock().unwrap();
+            let sends = paths
+                .iter()
+                .filter(|path| {
+                    path.ends_with("/sendRichMessage") || path.ends_with("/sendMessage")
+                })
+                .count();
+            assert_eq!(sends, 1, "{format:?}: {paths:?}");
+        }
     }
 
     #[test]
