@@ -127,7 +127,7 @@ Implemented so far (Milestone 1):
 - Each attempt is claimed in one transaction, sent outside the database, and its outcome is settled in one transaction with the message mapping and any delivered part. A settlement is idempotent per attempt number, so a failed commit is retried with the same outcome and never re-sends. A restart returns in-flight rows to the queue as possibly ambiguous, and only under the instance locks, never in `Database::open`.
 - Duplicate-delivery window: a send that completes but is not recorded before a crash is sent again on restart. An ambiguous transport outcome is retried and may also reach the owner twice. This is at-least-once delivery, not exactly-once.
 - Admission (queue policy, not provider limits): 2 MiB of canonical Markdown per notification, 500 non-terminal notifications and 16 MiB pending globally, counting rows for all destinations. Refusals change nothing else. Canonical content is cleared after delivery. Failed content is kept within a 16 MiB budget, oldest evicted first; metadata, delivered parts and mappings are kept. Retention of metadata and long-term database maintenance are future work.
-- Disabling a project discards its remaining notifications; in-flight rows are discarded when their outcome arrives. Muting is wired in a later milestone.
+- Disabling a project discards its remaining notifications; an in-flight row is marked discarded at once, and the outcome of a send already under way is still recorded when it arrives. Muting is wired in a later milestone.
 
 ## 7. Project layout
 
