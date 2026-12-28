@@ -9,12 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::paths::own_uid;
 
-/// Linux `O_NOFOLLOW` and `O_NONBLOCK`, with the values used on x86_64 and
-/// aarch64. Without the first, a symbolic link is followed; without the second,
-/// opening a named pipe would wait for a writer. Opening with both and checking
-/// the open handle is what keeps the file checked the same as the file read.
-const O_NOFOLLOW: i32 = 0o400_000;
-const O_NONBLOCK: i32 = 0o4_000;
+// Without O_NOFOLLOW a symbolic link would be followed; without O_NONBLOCK,
+// opening a named pipe would wait for a writer. The checks below run on the
+// handle opened with both, so they describe the file that is read.
 
 /// Longest token file accepted. A real token is under 100 bytes.
 const MAX_TOKEN_FILE: u64 = 4096;
@@ -111,7 +108,7 @@ pub enum CredentialError {
 pub fn load_bot_token(path: &Path) -> Result<BotToken, CredentialError> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|source| CredentialError::Open {
             path: path.to_owned(),
