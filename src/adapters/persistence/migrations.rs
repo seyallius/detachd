@@ -11,10 +11,16 @@ struct Migration {
 
 /// Append-only and numbered consecutively from 1. Once released, a migration
 /// must never be edited; add a new one instead.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("../../../migrations/0001_initial.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("../../../migrations/0001_initial.sql"),
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("../../../migrations/0002_outbox.sql"),
+    },
+];
 
 /// Brings the database up to the latest schema.
 ///
@@ -87,7 +93,14 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
         assert_eq!(schema_version(&conn).unwrap(), latest());
-        let expected = ["executions", "message_mappings", "projects", "sessions"];
+        let expected = [
+            "delivered_parts",
+            "executions",
+            "message_mappings",
+            "outbox",
+            "projects",
+            "sessions",
+        ];
         assert_eq!(table_names(&conn), expected);
     }
 
@@ -108,6 +121,26 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(schema_version(&conn).unwrap(), latest());
+    }
+
+    #[test]
+    fn upgrading_from_the_first_schema_keeps_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, &MIGRATIONS[..1]).unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, path) VALUES ('p', 'demo', x'2f61')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(schema_version(&conn).unwrap(), latest());
+        assert!(table_names(&conn).iter().any(|name| name == "outbox"));
     }
 
     #[test]

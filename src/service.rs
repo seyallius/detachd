@@ -16,7 +16,9 @@ use crate::{
 };
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+// Must exceed the daemon's worst-case shutdown: the 10 s notification grace plus
+// the abort that follows it. Otherwise a clean stop is reported as a failure.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(100);
 const LOGS_HINT: &str = "see `journalctl --user -u detachd`";
 

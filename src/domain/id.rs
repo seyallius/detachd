@@ -116,6 +116,10 @@ uuid_id!(
     /// Stable internal identity of one prompt execution.
     ExecutionId
 );
+uuid_id!(
+    /// Stable internal identity of one outbound notification.
+    NotificationId
+);
 
 opaque_id!(
     /// A native agent session id. Only meaningful together with its agent; see

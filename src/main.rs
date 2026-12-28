@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<ExitCode> {
     let systemd = Systemd::new(paths.config_home());
     match cli.command {
         Command::Init => cli::init(&paths, out)?,
-        Command::Run => match daemon::run(&paths) {
+        Command::Run => match daemon::run(&paths, config.telegram.as_ref()) {
             Err(error @ DaemonError::AlreadyRunning) => {
                 eprintln!("Error: {error}");
                 return Ok(ExitCode::from(daemon::ALREADY_RUNNING_EXIT));

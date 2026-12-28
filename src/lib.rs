@@ -11,6 +11,7 @@ pub mod ipc;
 pub mod logging;
 pub mod messaging;
 pub mod notify;
+mod outbox;
 pub mod paths;
 mod projects;
 pub mod service;

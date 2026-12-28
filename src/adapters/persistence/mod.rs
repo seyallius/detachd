@@ -1,13 +1,18 @@
 //! SQLite persistence adapter (Linux).
 
 mod migrations;
+mod outbox;
 mod projects;
 mod sessions;
 mod worker;
 
+pub(crate) use outbox::{Claim, Part, Settled, Settlement, Work};
 pub(crate) use projects::StoreError;
 pub(crate) use sessions::StoredSession;
 pub(crate) use worker::{Worker, WorkerError};
+
+#[cfg(test)]
+pub(crate) use outbox::NewNotification;
 
 use std::{
     fs::OpenOptions,

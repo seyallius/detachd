@@ -122,7 +122,7 @@ pub enum Format {
 }
 
 /// The `[telegram]` table. Its presence turns messaging on.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramSettings {
     /// Required, with no default. A default would send a Telegram-compatible

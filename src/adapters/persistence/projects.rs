@@ -106,6 +106,11 @@ impl Database {
             "UPDATE projects SET enabled = ?1 WHERE id = ?2",
             params![enabled, project.id.to_string()],
         )?;
+        if !enabled {
+            // Disabling stops the remaining notifications in the same transaction, so
+            // no message for the project can be sent after the change is saved.
+            super::outbox::discard_for_project(&tx, &project.id)?;
+        }
         tx.commit()?;
         project.enabled = enabled;
         Ok(project)

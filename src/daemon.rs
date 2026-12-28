@@ -19,8 +19,13 @@ use tokio::{
 };
 
 use crate::{
-    adapters::persistence::{Database, DatabaseError, Worker},
+    adapters::{
+        persistence::{Database, DatabaseError, Worker},
+        telegram::{TelegramProvider, credentials::load_bot_token, settings::TelegramSettings},
+    },
+    domain::ConversationId,
     ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response},
+    outbox::{Delivery, Timing},
     paths::{Paths, PathsError, create_private_dir, own_uid},
     projects::{self, Directories},
     sessions,
@@ -33,6 +38,9 @@ pub const ALREADY_RUNNING_EXIT: u8 = 75;
 const MAX_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an in-flight notification may finish after shutdown starts. Past this,
+/// it is abandoned and recovered as possibly ambiguous on the next start.
+const DELIVERY_GRACE: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Failure to start or run the daemon.
@@ -60,6 +68,8 @@ pub enum DaemonError {
     Runtime(#[source] io::Error),
     #[error("cannot start the database thread")]
     DatabaseThread(#[source] io::Error),
+    #[error("cannot recover the notification queue: {0}")]
+    Queue(String),
 }
 
 fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> DaemonError {
@@ -89,13 +99,17 @@ fn refuse_root(uid: u32) -> Result<(), DaemonError> {
 }
 
 /// Runs the daemon until SIGTERM, SIGINT or a stop request. Refuses root before
-/// touching anything.
-pub fn run(paths: &Paths) -> Result<(), DaemonError> {
-    run_as(current_uid()?, paths)
+/// touching anything. With `telegram` settings, also sends queued notifications.
+pub fn run(paths: &Paths, telegram: Option<&TelegramSettings>) -> Result<(), DaemonError> {
+    run_as(current_uid()?, paths, telegram)
 }
 
 /// [`run`] with the user id injected, so that refusing root can be tested.
-fn run_as(uid: u32, paths: &Paths) -> Result<(), DaemonError> {
+fn run_as(
+    uid: u32,
+    paths: &Paths,
+    telegram: Option<&TelegramSettings>,
+) -> Result<(), DaemonError> {
     refuse_root(uid)?;
     block_on_then_abandon(async {
         // Before binding, so a signal can never kill a daemon that owns a socket.
@@ -107,9 +121,50 @@ fn run_as(uid: u32, paths: &Paths) -> Result<(), DaemonError> {
                 _ = interrupt.recv() => {}
             }
         };
-        Daemon::bind(paths)?.serve(shutdown).await;
+        let daemon = Daemon::bind(paths)?;
+        let delivery = telegram.map(|settings| {
+            start_telegram(
+                settings,
+                &paths.telegram_token_file(),
+                Arc::clone(&daemon.context.database),
+            )
+        });
+        daemon.serve(shutdown, delivery).await;
         Ok::<(), DaemonError>(())
     })?
+}
+
+/// Starts sending queued notifications to the configured bot. Nothing is sent until
+/// a connection attempt verifies the bot and chat. Each attempt re-reads the token
+/// file, and failed attempts are retried with backoff, so the queue is kept and the
+/// daemon keeps serving.
+fn start_telegram(
+    settings: &TelegramSettings,
+    token_file: &Path,
+    database: Arc<Worker>,
+) -> Delivery {
+    let settings = settings.clone();
+    let token_file = token_file.to_path_buf();
+    Delivery::spawn(
+        move || connect_telegram(settings.clone(), token_file.clone()),
+        database,
+        Timing::DEFAULT,
+    )
+}
+
+/// One connection attempt. Its error text is logged, so it names what failed and
+/// never contains the token.
+async fn connect_telegram(
+    settings: TelegramSettings,
+    token_file: PathBuf,
+) -> Result<(TelegramProvider, ConversationId), String> {
+    let token = load_bot_token(&token_file)
+        .map_err(|error| format!("the bot token cannot be read: {error}"))?;
+    let provider = TelegramProvider::connect(&settings, token)
+        .await
+        .map_err(|error| format!("the bot or chat could not be verified: {error}"))?;
+    let conversation = provider.conversation().clone();
+    Ok((provider, conversation))
 }
 
 /// Runs `future` on a single-threaded runtime, then leaves without waiting for
@@ -142,8 +197,9 @@ struct Context {
     started: Instant,
     schema_version: i64,
     data_dir: String,
-    /// Closes the database when the last reference goes, before the locks do.
-    database: Worker,
+    /// Closes the database when the last reference goes, before the locks do. The
+    /// notification sender holds a reference too, and is finished before serving ends.
+    database: Arc<Worker>,
     directories: Directories,
 }
 
@@ -168,7 +224,18 @@ impl Daemon {
 
         let database = Database::open(&paths.database_file())?;
         let schema_version = database.schema_version()?;
-        let database = Worker::spawn(database).map_err(DaemonError::DatabaseThread)?;
+        // Recovery is safe only under the instance locks taken above. It must not move
+        // into `Database::open`, which `detachd init` also calls without them.
+        let interrupted = database
+            .reclaim_in_flight()
+            .map_err(|error| DaemonError::Queue(error.to_string()))?;
+        if interrupted > 0 {
+            tracing::warn!(
+                count = interrupted,
+                "notifications were interrupted while sending; they will be sent again and may arrive twice"
+            );
+        }
+        let database = Arc::new(Worker::spawn(database).map_err(DaemonError::DatabaseThread)?);
 
         remove_stale_socket(&socket)?;
         let listener = UnixListener::bind(&socket).map_err(io_error("bind", &socket))?;
@@ -195,7 +262,7 @@ impl Daemon {
 
     /// Serves until `shutdown` resolves or a client asks to stop, then gives
     /// in-flight connections a bounded time to finish.
-    async fn serve(self, shutdown: impl Future<Output = ()>) {
+    async fn serve(self, shutdown: impl Future<Output = ()>, delivery: Option<Delivery>) {
         tracing::info!(socket = %self.socket.display(), "daemon listening");
         // Each task returns whether its client asked the daemon to stop.
         let mut tasks = JoinSet::new();
@@ -224,14 +291,28 @@ impl Daemon {
             }
         }
         tracing::info!("daemon shutting down");
-        let drain = async { while tasks.join_next().await.is_some() {} };
-        if tokio::time::timeout(self.drain_timeout, drain)
-            .await
-            .is_err()
-        {
-            tracing::warn!("abandoning connections that did not finish in time");
-            tasks.shutdown().await;
+        if let Some(delivery) = &delivery {
+            // Claim nothing new while connections drain.
+            delivery.request_stop();
         }
+        // Both are bounded, so they run together: the stop waits for the longer one.
+        // Both finish before `self` is dropped, so the database closes only afterwards.
+        let drain = async {
+            let drained = tokio::time::timeout(self.drain_timeout, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if drained.is_err() {
+                tracing::warn!("abandoning connections that did not finish in time");
+                tasks.shutdown().await;
+            }
+        };
+        let finish_delivery = async {
+            if let Some(delivery) = delivery {
+                delivery.finish(DELIVERY_GRACE).await;
+            }
+        };
+        tokio::join!(drain, finish_delivery);
     }
 }
 
@@ -388,8 +469,14 @@ mod tests {
 
     use super::*;
     use crate::{
-        domain::{AbsolutePath, Project, ProjectId, ProjectName},
+        adapters::persistence::{Claim, NewNotification},
+        domain::{
+            AbsolutePath, AgentKind, ConversationId, NativeSession, NativeSessionId,
+            NotificationId, Project, ProjectId, ProjectName, ProviderInstanceId, Session,
+            SessionId,
+        },
         ipc::{CallError, CompletedTurn, ProjectRequest},
+        messaging::Markdown,
     };
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -401,6 +488,98 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Seeds one queued notification and claims it, as a sender would before a crash.
+    fn seed_in_flight(paths: &Paths) -> NotificationId {
+        let mut db = Database::open(&paths.database_file()).unwrap();
+        let project = Project {
+            id: ProjectId::random(),
+            name: ProjectName::new("app").unwrap(),
+            path: AbsolutePath::new("/w/app").unwrap(),
+            enabled: true,
+        };
+        db.add_project(&project).unwrap();
+        let session = Session {
+            id: SessionId::random(),
+            project_id: project.id,
+            native: NativeSession {
+                agent: AgentKind::Claude,
+                id: NativeSessionId::new("n1").unwrap(),
+            },
+            working_dir: AbsolutePath::new("/w/app").unwrap(),
+        };
+        db.record_session(&session).unwrap();
+        let instance = ProviderInstanceId::new("telegram:a#1").unwrap();
+        let conversation = ConversationId::new("-100").unwrap();
+        let content = Markdown::new("in flight").unwrap();
+        let id = db
+            .enqueue(
+                &NewNotification {
+                    session: &session.id,
+                    instance: &instance,
+                    conversation: &conversation,
+                    content: &content,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            db.claim_next(&instance, &conversation, 0).unwrap(),
+            Claim::Due(_)
+        ));
+        id
+    }
+
+    /// The state and ambiguity count of one notification, read on a fresh connection.
+    fn outbox_row(paths: &Paths, id: &NotificationId) -> (String, i64) {
+        let db = Database::open(&paths.database_file()).unwrap();
+        db.connection()
+            .query_row(
+                "SELECT state, ambiguous_count FROM outbox WHERE id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn an_interrupted_send_is_requeued_by_the_next_daemon_as_possibly_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let id = seed_in_flight(&paths);
+
+        block_on_then_abandon(async {
+            let _daemon = Daemon::bind(&paths).unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(outbox_row(&paths, &id), ("queued".to_owned(), 1));
+    }
+
+    #[test]
+    fn a_second_daemon_cannot_recover_a_send_the_first_still_owns() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let id = seed_in_flight(&paths);
+
+        block_on_then_abandon(async {
+            let _first = Daemon::bind(&paths).unwrap();
+            // The first daemon's own recovery has run. Now a send is in flight again.
+            let mut db = Database::open(&paths.database_file()).unwrap();
+            let instance = ProviderInstanceId::new("telegram:a#1").unwrap();
+            let conversation = ConversationId::new("-100").unwrap();
+            assert!(matches!(
+                db.claim_next(&instance, &conversation, i64::MAX).unwrap(),
+                Claim::Due(_)
+            ));
+            assert!(Daemon::bind(&paths).is_err());
+        })
+        .unwrap();
+
+        assert_eq!(outbox_row(&paths, &id), ("sending".to_owned(), 1));
     }
 
     struct Running {
@@ -422,9 +601,12 @@ mod tests {
                 daemon.drain_timeout = Duration::from_millis(200);
                 ready.send(()).unwrap();
                 daemon
-                    .serve(async {
-                        let _ = stopped.await;
-                    })
+                    .serve(
+                        async {
+                            let _ = stopped.await;
+                        },
+                        None,
+                    )
                     .await;
             })
             .unwrap();
@@ -491,7 +673,7 @@ mod tests {
         // No XDG_RUNTIME_DIR, as under sudo: the root error must still win.
         let paths = Paths::resolve(|name| (name == "HOME").then(|| dir.path().into())).unwrap();
 
-        assert!(matches!(run_as(0, &paths), Err(DaemonError::Root)));
+        assert!(matches!(run_as(0, &paths, None), Err(DaemonError::Root)));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
