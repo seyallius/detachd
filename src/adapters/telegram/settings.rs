@@ -4,6 +4,7 @@
 //! [`super::credentials`].
 
 use serde::Deserialize;
+use url::Url;
 
 /// Why an API address was refused. Messages never repeat the address, since it
 /// may contain credentials.
@@ -17,18 +18,18 @@ pub enum EndpointError {
     Credentials,
     #[error("the API URL must not contain a query or fragment")]
     QueryOrFragment,
-    #[error("the API URL must not contain spaces or control characters")]
+    #[error("the API URL must not contain spaces, control characters or backslashes")]
     Characters,
-    #[error("the API URL has an invalid host or port")]
-    Host,
+    #[error("the API URL must be an absolute https:// address with a valid host and port")]
+    Invalid,
     #[error(
         "the API URL must end at the host or a path prefix; the bot token is added by Detachd"
     )]
     Path,
 }
 
-/// The base address of a Bot API. Validated: `https`, or `http` to a loopback
-/// address for isolated testing, with no credentials, query or fragment.
+/// The base address of a Bot API, normalized. Validated: `https`, or `http` to a
+/// loopback address for isolated testing, with no credentials, query or fragment.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ApiEndpoint(String);
@@ -44,74 +45,37 @@ impl TryFrom<String> for ApiEndpoint {
     type Error = EndpointError;
 
     fn try_from(text: String) -> Result<Self, EndpointError> {
-        if text.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        // Checked before parsing: the parser drops tabs and newlines silently and
+        // reads backslashes as slashes, so the address would not be the one written.
+        if text
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        {
             return Err(EndpointError::Characters);
         }
-        if text.contains(['?', '#']) {
-            return Err(EndpointError::QueryOrFragment);
-        }
-        let (scheme, rest) = text.split_once("://").ok_or(EndpointError::Scheme)?;
-        let authority = rest.split('/').next().unwrap_or_default();
-        if authority.contains('@') {
+        let url = Url::parse(&text).map_err(|_| EndpointError::Invalid)?;
+        if !url.username().is_empty() || url.password().is_some() {
             return Err(EndpointError::Credentials);
         }
-        // A colon in the path is how a pasted `/bot<token>` URL would look.
-        if rest.split_once('/').is_some_and(|(_, path)| path.contains(':')) {
-            return Err(EndpointError::Path);
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(EndpointError::QueryOrFragment);
         }
-        let host = host_of(authority)?;
-        match scheme {
+        let host = url.host_str().ok_or(EndpointError::Invalid)?;
+        match url.scheme() {
             "https" => {}
-            "http" if is_loopback(host) => {}
+            "http" if matches!(host, "localhost" | "127.0.0.1" | "[::1]") => {}
             _ => return Err(EndpointError::Scheme),
         }
-        Ok(Self(text.trim_end_matches('/').to_owned()))
+        // A colon in the path is how a pasted `/bot<token>` URL would look.
+        if url.path().contains(':') {
+            return Err(EndpointError::Path);
+        }
+        // The parser lowercases the scheme and host and drops default ports. Path
+        // case is kept: it can matter to the server.
+        let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
+        let path = url.path().trim_end_matches('/');
+        Ok(Self(format!("{}://{host}{port}{path}", url.scheme())))
     }
-}
-
-/// The host of `authority` (`host`, `host:port` or `[ipv6]:port`), checked to
-/// use only characters that every URL parser reads the same way.
-fn host_of(authority: &str) -> Result<&str, EndpointError> {
-    let (host, port) = if authority.starts_with('[') {
-        let end = authority.find(']').ok_or(EndpointError::Host)?;
-        let (host, rest) = authority.split_at(end + 1);
-        let port = match rest {
-            "" => None,
-            _ => Some(rest.strip_prefix(':').ok_or(EndpointError::Host)?),
-        };
-        (host, port)
-    } else {
-        match authority.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        }
-    };
-    let valid_host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        Some(ip) => {
-            !ip.is_empty()
-                && ip
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        }
-        None => {
-            !host.is_empty()
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        }
-    };
-    let valid_port = port.is_none_or(|p| {
-        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
-    });
-    if valid_host && valid_port {
-        Ok(host)
-    } else {
-        Err(EndpointError::Host)
-    }
-}
-
-fn is_loopback(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
 /// A private chat's id. Telegram gives private chats positive ids; groups and
@@ -174,15 +138,16 @@ mod tests {
     }
 
     #[test]
-    fn accepts_https_prefixes_and_loopback_for_testing() {
+    fn normalizes_equivalent_addresses_and_keeps_meaningful_paths() {
         for (given, kept) in [
             ("https://api.telegram.org", "https://api.telegram.org"),
-            ("https://rasagram.example", "https://rasagram.example"),
+            ("HTTPS://API.Telegram.ORG:443/", "https://api.telegram.org"),
             ("https://rasagram.example/", "https://rasagram.example"),
             ("https://rasagram.example:8443/api/", "https://rasagram.example:8443/api"),
+            ("https://rasagram.example/API/", "https://rasagram.example/API"),
             ("https://[2001:db8::1]:8443", "https://[2001:db8::1]:8443"),
             ("http://127.0.0.1:8081", "http://127.0.0.1:8081"),
-            ("http://localhost", "http://localhost"),
+            ("http://LOCALHOST:80/", "http://localhost"),
             ("http://[::1]:8081", "http://[::1]:8081"),
         ] {
             assert_eq!(endpoint(given).unwrap().as_str(), kept, "{given}");
@@ -196,19 +161,19 @@ mod tests {
             ("http://localhost.evil.example", EndpointError::Scheme),
             ("http://127.0.0.1.evil.example", EndpointError::Scheme),
             ("ftp://rasagram.example", EndpointError::Scheme),
-            ("rasagram.example", EndpointError::Scheme),
-            ("https://", EndpointError::Host),
-            ("https://:443", EndpointError::Host),
-            ("https://host:", EndpointError::Host),
-            ("https://host:99999", EndpointError::Host),
-            ("https://host:+443", EndpointError::Host),
-            ("https://[::1", EndpointError::Host),
-            ("https://host\\@evil.example", EndpointError::Credentials),
+            ("rasagram.example", EndpointError::Invalid),
+            ("https://", EndpointError::Invalid),
+            ("https://:443", EndpointError::Invalid),
+            ("https://host:99999", EndpointError::Invalid),
+            ("https://[::1", EndpointError::Invalid),
             ("https://user:secret@host", EndpointError::Credentials),
+            ("https://user@host", EndpointError::Credentials),
             ("https://host?token=1", EndpointError::QueryOrFragment),
+            ("https://host?", EndpointError::QueryOrFragment),
             ("https://host/#", EndpointError::QueryOrFragment),
             ("https://host with space", EndpointError::Characters),
             ("https://host\n", EndpointError::Characters),
+            ("https://host\\@evil.example", EndpointError::Characters),
             ("https://host/bot123:secret", EndpointError::Path),
         ];
         for (given, expected) in cases {

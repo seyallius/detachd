@@ -40,10 +40,22 @@ mod tests {
     }
 
     #[test]
-    fn a_trailing_slash_does_not_change_the_identity() {
+    fn equivalent_spellings_of_one_endpoint_share_an_identity() {
         assert_eq!(
             id("https://rasagram.example/api/", 7),
             id("https://rasagram.example/api", 7)
+        );
+        assert_eq!(
+            id("HTTPS://Rasagram.Example:443/", 7),
+            id("https://rasagram.example", 7)
+        );
+    }
+
+    #[test]
+    fn meaningful_path_differences_separate_identities() {
+        assert_ne!(
+            id("https://rasagram.example/a", 7),
+            id("https://rasagram.example/b", 7)
         );
     }
 }
