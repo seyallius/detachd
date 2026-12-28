@@ -22,9 +22,7 @@ pub enum EndpointError {
     Characters,
     #[error("the API URL must be an absolute https:// address with a valid host and port")]
     Invalid,
-    #[error(
-        "the API URL must end at the host or a path prefix; the bot token is added by Detachd"
-    )]
+    #[error("the API URL must end at the host or a path prefix; the bot token is added by Detachd")]
     Path,
 }
 
@@ -72,7 +70,10 @@ impl TryFrom<String> for ApiEndpoint {
         }
         // The parser lowercases the scheme and host and drops default ports. Path
         // case is kept: it can matter to the server.
-        let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
+        let port = url
+            .port()
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
         let path = url.path().trim_end_matches('/');
         Ok(Self(format!("{}://{host}{port}{path}", url.scheme())))
     }
@@ -95,7 +96,11 @@ impl TryFrom<i64> for ChatId {
     type Error = NotPrivateChat;
 
     fn try_from(id: i64) -> Result<Self, NotPrivateChat> {
-        if id > 0 { Ok(Self(id)) } else { Err(NotPrivateChat) }
+        if id > 0 {
+            Ok(Self(id))
+        } else {
+            Err(NotPrivateChat)
+        }
     }
 }
 
@@ -143,8 +148,14 @@ mod tests {
             ("https://api.telegram.org", "https://api.telegram.org"),
             ("HTTPS://API.Telegram.ORG:443/", "https://api.telegram.org"),
             ("https://rasagram.example/", "https://rasagram.example"),
-            ("https://rasagram.example:8443/api/", "https://rasagram.example:8443/api"),
-            ("https://rasagram.example/API/", "https://rasagram.example/API"),
+            (
+                "https://rasagram.example:8443/api/",
+                "https://rasagram.example:8443/api",
+            ),
+            (
+                "https://rasagram.example/API/",
+                "https://rasagram.example/API",
+            ),
             ("https://[2001:db8::1]:8443", "https://[2001:db8::1]:8443"),
             ("http://127.0.0.1:8081", "http://127.0.0.1:8081"),
             ("http://LOCALHOST:80/", "http://localhost"),
@@ -183,7 +194,9 @@ mod tests {
 
     #[test]
     fn errors_do_not_repeat_the_address() {
-        let message = endpoint("https://user:secret@host").unwrap_err().to_string();
+        let message = endpoint("https://user:secret@host")
+            .unwrap_err()
+            .to_string();
         assert!(!message.contains("secret"), "{message}");
     }
 

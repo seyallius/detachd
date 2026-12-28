@@ -165,7 +165,12 @@ mod tests {
     #[test]
     fn loads_a_private_token_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write(dir.path(), "telegram.token", format!("{TOKEN}\n").as_bytes(), 0o600);
+        let path = write(
+            dir.path(),
+            "telegram.token",
+            format!("{TOKEN}\n").as_bytes(),
+            0o600,
+        );
 
         let token = load_bot_token(&path).unwrap();
 
@@ -184,7 +189,12 @@ mod tests {
             (0o660, false),
             (0o666, false),
         ] {
-            let path = write(dir.path(), &format!("token-{mode:o}"), TOKEN.as_bytes(), mode);
+            let path = write(
+                dir.path(),
+                &format!("token-{mode:o}"),
+                TOKEN.as_bytes(),
+                mode,
+            );
             assert_eq!(load_bot_token(&path).is_ok(), accepted, "{mode:o}");
         }
     }
@@ -213,7 +223,13 @@ mod tests {
         ));
 
         let pipe = dir.path().join("pipe");
-        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(
+            Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(matches!(
             load_bot_token(&pipe),
             Err(CredentialError::NotRegular(_))

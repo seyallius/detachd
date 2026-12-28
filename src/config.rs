@@ -56,7 +56,13 @@ fn parse_error(path: &Path, text: &str, error: &toml::de::Error) -> ConfigError 
 fn position(text: &str, offset: usize) -> (usize, usize) {
     let before = text.get(..offset).unwrap_or(text);
     let line = before.matches('\n').count() + 1;
-    let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
     (line, column)
 }
 
@@ -70,9 +76,7 @@ impl Config {
     /// are rejected so that typos are not silently ignored.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str(&text).map_err(|error| parse_error(path, &text, &error))
-            }
+            Ok(text) => toml::from_str(&text).map_err(|error| parse_error(path, &text, &error)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(ConfigError::Read {
                 path: path.to_owned(),

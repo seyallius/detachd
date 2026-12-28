@@ -135,7 +135,9 @@ mod tests {
             text: &str,
         ) -> Result<Delivered, DeliveryError> {
             let conversation = ConversationId::new("42").unwrap();
-            provider.send(&conversation, &Markdown::new(text).unwrap()).await
+            provider
+                .send(&conversation, &Markdown::new(text).unwrap())
+                .await
         }
         let fake = Fake {
             instance: ProviderInstanceId::new("fake:1").unwrap(),
