@@ -9,6 +9,7 @@
 use std::iter::Peekable;
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Block {
@@ -41,7 +42,9 @@ pub(super) struct Table {
 
 pub(super) type Cell = Vec<Inline>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Serialize` is only for the segmentation fingerprint, which needs an encoding
+/// that does not change with the compiler.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) enum Inline {
     Text(String),
     /// A line break inside a paragraph, from a soft or hard break.

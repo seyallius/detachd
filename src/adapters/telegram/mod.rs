@@ -124,8 +124,8 @@ impl TelegramProvider {
     }
 }
 
-/// A notification split into Telegram messages. Built from the content alone,
-/// so the same content always has the same parts.
+/// A notification as its canonical units. Built from the content alone, so the
+/// same content always has the same units, whatever format it is sent in.
 pub struct TelegramPlan(Plan);
 
 impl MessagingProvider for TelegramProvider {
@@ -136,7 +136,7 @@ impl MessagingProvider for TelegramProvider {
     }
 
     fn plan(&self, content: &Markdown) -> Result<TelegramPlan, DeliveryError> {
-        render::plan(content).map(TelegramPlan)
+        Ok(TelegramPlan(render::plan(content)))
     }
 
     fn start(&self, plan: &TelegramPlan) -> Cursor {

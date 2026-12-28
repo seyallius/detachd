@@ -105,9 +105,9 @@ pub enum DeliveryError {
 /// Sends notifications to conversations of one provider instance.
 ///
 /// A notification becomes a [`MessagingProvider::Plan`] of one or more units.
-/// Each unit is one provider message, and the caller records each accepted unit
-/// separately: success for one unit says nothing about the others. A unit that
-/// was accepted is never sent again, even if a later unit fails.
+/// Each provider message covers a run of those units. The caller records each
+/// accepted message with the units it covers, and says nothing about the rest. A
+/// unit that was accepted is never sent again, even if a later message fails.
 ///
 /// The provider owns the format decisions. A plan and its units are fixed by the
 /// content, so a position from an earlier attempt points at the same units.
@@ -121,8 +121,9 @@ pub trait MessagingProvider: Send + Sync {
     /// Identifies the instance: a different endpoint or bot is a different one.
     fn instance(&self) -> &ProviderInstanceId;
 
-    /// Splits `content` into units. Refuses content that cannot be split within
-    /// the provider's limits, with the reason; nothing is sent.
+    /// Splits `content` into units. A provider refuses content only when it cannot
+    /// represent it at all, with the reason; nothing is sent. Size alone is never
+    /// a reason: a long message is simply more units.
     fn plan(&self, content: &Markdown) -> Result<Self::Plan, DeliveryError>;
 
     /// The position before the first unit.

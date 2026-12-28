@@ -601,27 +601,57 @@ async fn a_long_message_is_sent_in_parts_that_each_arrive_once() {
     }));
     let provider = connected(&mock).await;
 
-    let ids = send(&provider, &conversation(), &markdown(&"word ".repeat(1500)))
+    // Larger than one rich message, so it must be sent in several.
+    let ids = send(&provider, &conversation(), &markdown(&"word ".repeat(9000)))
         .await
         .unwrap();
 
-    assert!(ids.len() > 1, "expected parts, got {}", ids.len());
+    assert!(ids.len() > 1, "expected several messages, got {}", ids.len());
     assert_eq!(mock.count("/sendRichMessage"), ids.len());
 }
 
 #[tokio::test]
-async fn a_word_longer_than_a_part_is_refused_before_anything_is_sent() {
+async fn a_word_longer_than_a_message_is_sent_without_loss() {
     let mock = Mock::start(sending(|| {
         reply(200, r#"{"ok":true,"result":{"message_id":7}}"#)
     }));
     let provider = connected(&mock).await;
 
-    let error = send(&provider, &conversation(), &markdown(&"a".repeat(5000)))
+    // Cyrillic letters are two bytes each and occur nowhere in the JSON keys,
+    // so counting them in the bodies counts exactly the text sent.
+    let ids = send(&provider, &conversation(), &markdown(&"Ж".repeat(20_000)))
         .await
-        .unwrap_err();
+        .unwrap();
 
-    assert_eq!(kind(&error), "rejected", "{error}");
-    assert_eq!(mock.count("/sendRichMessage") + mock.count("/sendMessage"), 0);
+    assert!(ids.len() >= 2, "a word over 32 KiB needs several messages");
+    let sent: usize = mock
+        .requests()
+        .iter()
+        .filter(|(path, _)| path.ends_with("/sendRichMessage"))
+        .map(|(_, body)| body.matches('Ж').count())
+        .sum();
+    assert_eq!(sent, 20_000);
+}
+
+/// The numbered words (`w0`, `w1`, …) in each body, in order. JSON keys in these
+/// bodies never look like this, so the sequence is exactly the text that was sent.
+fn numbered_words(bodies: &[String]) -> Vec<u64> {
+    bodies
+        .iter()
+        .flat_map(|body| {
+            body.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter_map(|token| token.strip_prefix('w')?.parse::<u64>().ok())
+                .collect::<Vec<u64>>()
+        })
+        .collect()
+}
+
+fn bodies_at(mock: &Mock, suffix: &str) -> Vec<String> {
+    mock.requests()
+        .into_iter()
+        .filter(|(path, _)| path.ends_with(suffix))
+        .map(|(_, body)| body)
+        .collect()
 }
 
 /// Rasagram's reply to a rich block type it does not support (verified on a test bot).
@@ -710,7 +740,7 @@ async fn an_accepted_part_is_never_sent_again_after_a_later_failure() {
     });
     let provider = connected(&mock).await;
     let plan = provider
-        .plan(&markdown(&"word ".repeat(1500)))
+        .plan(&markdown(&"word ".repeat(9000)))
         .expect("the fixture fits");
 
     let mut first_run = Vec::new();
@@ -764,24 +794,84 @@ async fn a_refusal_after_accepted_parts_continues_in_html_without_resending_them
         }
     });
     let provider = connected(&mock).await;
-    let text: String = (0..3000).map(|i| format!("w{i} ")).collect();
+    // About 130 KB: several rich messages, then html messages for the rest.
+    let text: String = (0..20_000).map(|i| format!("w{i} ")).collect();
 
     let ids = send(&provider, &conversation(), &markdown(&text))
         .await
         .unwrap();
 
-    assert!(ids.len() >= 4, "expected several parts, got {}", ids.len());
-    // Rich was tried for the first two parts and the refused third; the rest are html.
+    assert!(ids.len() >= 4, "expected several messages, got {}", ids.len());
+    // Rich was tried for the two accepted messages and the refused third; the rest are html.
     assert_eq!(mock.count("/sendRichMessage"), 3);
     assert_eq!(mock.count("/sendMessage"), ids.len() - 2);
-    // The first part's words are never sent again in html.
-    let html_bodies: Vec<String> = mock
-        .requests()
+    // The accepted rich messages and then the html messages, in order, hold every
+    // word exactly once: nothing accepted is sent again, and html starts where rich stopped.
+    let accepted_rich: Vec<String> = bodies_at(&mock, "/sendRichMessage")
         .into_iter()
-        .filter(|(path, _)| path.ends_with("/sendMessage"))
-        .map(|(_, body)| body)
+        .take(2)
         .collect();
-    assert!(html_bodies.iter().all(|body| !body.contains("w0 ")));
+    let mut sent = numbered_words(&accepted_rich);
+    sent.extend(numbered_words(&bodies_at(&mock, "/sendMessage")));
+    assert_eq!(sent, (0..20_000).collect::<Vec<u64>>());
+}
+
+#[tokio::test]
+async fn a_restored_position_resumes_at_the_next_unit_in_the_fallback_format() {
+    let html_calls = Arc::new(AtomicUsize::new(0));
+    let html_counter = Arc::clone(&html_calls);
+    let rich_calls = Arc::new(AtomicUsize::new(0));
+    let rich_counter = Arc::clone(&rich_calls);
+    let mock = Mock::start(move |path, _| {
+        if path.ends_with("/sendRichMessage") {
+            match rich_counter.fetch_add(1, Ordering::SeqCst) {
+                call @ 0..=1 => accepted(call as u64 + 1),
+                _ => reply(200, RICH_UNSUPPORTED),
+            }
+        } else if path.ends_with("/sendMessage") {
+            // The first html attempt fails transiently; the rest are accepted.
+            match html_counter.fetch_add(1, Ordering::SeqCst) {
+                0 => reply(500, r#"{"ok":false,"error_code":500,"description":"Internal"}"#),
+                call => accepted(100 + call as u64),
+            }
+        } else {
+            healthy(path)
+        }
+    });
+    let provider = connected(&mock).await;
+    let text: String = (0..20_000).map(|i| format!("w{i} ")).collect();
+    let plan = provider.plan(&markdown(&text)).expect("fits");
+
+    let (position, first) = deliver(
+        &provider,
+        &conversation(),
+        &plan,
+        provider.start(&plan),
+        |_| {},
+    )
+    .await;
+    assert!(matches!(first, Err(DeliveryError::Transient { .. })), "{first:?}");
+    assert_eq!(mock.count("/sendRichMessage"), 3);
+
+    // Stored as text and restored, the position resumes at the unit whose html
+    // attempt failed, in html, and never tries rich again.
+    let restored = Cursor::from_stored(position.as_stored().to_owned());
+    let (_, second) = deliver(&provider, &conversation(), &plan, restored, |_| {}).await;
+    assert!(second.is_ok(), "{second:?}");
+    assert_eq!(mock.count("/sendRichMessage"), 3);
+    assert_eq!(mock.last_body("/sendMessage")["parse_mode"], "HTML");
+
+    // The failed html body was not accepted, so it is left out. Everything else,
+    // rich then html, holds each word exactly once.
+    let accepted_rich: Vec<String> = bodies_at(&mock, "/sendRichMessage")
+        .into_iter()
+        .take(2)
+        .collect();
+    let mut sent = numbered_words(&accepted_rich);
+    sent.extend(numbered_words(
+        &bodies_at(&mock, "/sendMessage").into_iter().skip(1).collect::<Vec<_>>(),
+    ));
+    assert_eq!(sent, (0..20_000).collect::<Vec<u64>>());
 }
 
 #[tokio::test]
@@ -823,6 +913,32 @@ async fn a_failure_after_a_fallback_resumes_in_the_fallback_format() {
     assert_eq!(mock.count("/sendRichMessage"), 1);
     assert_eq!(mock.count("/sendMessage"), 2);
     assert_eq!(mock.last_body("/sendMessage")["parse_mode"], "HTML");
+}
+
+#[tokio::test]
+async fn a_position_with_another_version_or_past_the_end_is_refused_without_sending() {
+    let mock = Mock::start(sending(|| {
+        reply(200, r#"{"ok":true,"result":{"message_id":7}}"#)
+    }));
+    let provider = connected(&mock).await;
+    let plan = provider.plan(&markdown("one")).expect("fits");
+    let conversation = conversation();
+    let valid: Value = serde_json::from_str(provider.start(&plan).as_stored()).unwrap();
+
+    let mut other_version = valid.clone();
+    other_version["version"] = serde_json::json!(1);
+    let mut past_the_end = valid.clone();
+    past_the_end["next"] = serde_json::json!(99);
+    for stored in [other_version, past_the_end] {
+        let cursor = Cursor::from_stored(stored.to_string());
+        let step = provider.send_next(&conversation, &plan, &cursor).await;
+        assert!(
+            matches!(step.outcome, Err(DeliveryError::Paused { .. })),
+            "{:?}",
+            step.outcome
+        );
+    }
+    assert_eq!(mock.count("/sendRichMessage") + mock.count("/sendMessage"), 0);
 }
 
 #[tokio::test]

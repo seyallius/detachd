@@ -334,176 +334,311 @@ fn rich_blocks_match_the_verified_rasagram_shapes() {
         ]}]}]})
     );
 }
-
 mod segmentation {
+    use std::ops::Range;
+
     use super::{html, md, plain, rich_message};
-    use crate::{
-        adapters::telegram::render::{
-            document::Block,
-            segment::{forms, plan},
-        },
-        messaging::DeliveryError,
+    use crate::adapters::telegram::render::{
+        Form, Payload, document::parse, plan, rich, text,
+        units::{assemble, flatten},
     };
 
-    fn parts_of(source: &str) -> Vec<Vec<Block>> {
-        let plan = plan(&md(source)).expect("the fixture fits in the part cap");
-        (0..plan.part_count())
-            .map(|index| plan.part(index).expect("index is in range").to_vec())
-            .collect()
-    }
-
-    fn assert_within_budgets(part: &[Block]) {
-        let forms = forms(part);
-        assert!(forms.html.len() <= 4096, "html part is {} bytes", forms.html.len());
-        assert!(forms.plain.len() <= 4096, "plain part is {} bytes", forms.plain.len());
-        let rich = serde_json::to_vec(&forms.rich).expect("rich encodes");
-        assert!(rich.len() <= 32_768, "rich part is {} bytes", rich.len());
-    }
-
-    #[test]
-    fn a_paragraph_that_fits_stays_one_paragraph_in_every_form() {
-        let source = "one *short* paragraph with [a link](https://example.com)";
-        let plan = plan(&md(source)).expect("fits");
-        assert_eq!(plan.part_count(), 1);
-        let forms = forms(plan.part(0).expect("one part"));
-        assert_eq!(forms.html, html(&md(source)));
-        assert_eq!(forms.plain, plain(&md(source)));
-        assert_eq!(forms.rich, rich_message(&md(source)));
-    }
-
-    #[test]
-    fn a_long_paragraph_splits_into_parts_that_fit_and_lose_no_words() {
-        let source: String = (0..2000).map(|i| format!("word{i} ")).collect();
-        let parts = parts_of(&source);
-        assert!(parts.len() > 3, "expected several parts, got {}", parts.len());
-        let mut words = Vec::new();
-        for part in &parts {
-            assert_within_budgets(part);
-            words.extend(forms(part).plain.split_whitespace().map(str::to_owned));
+    /// Packs a whole notification in one form, as delivery does when nothing is refused.
+    /// Every message is checked against its budget as it is produced.
+    fn drain(source: &str, form: Form) -> Vec<(Range<usize>, Payload)> {
+        let plan = plan(&md(source));
+        let mut next = 0;
+        let mut messages = Vec::new();
+        while next < plan.unit_count() {
+            let chunk = plan
+                .chunk(next, form)
+                .expect("every unit fits every form alone");
+            assert_eq!(chunk.units.start, next, "messages must follow each other");
+            assert!(chunk.units.end > next, "a message must make progress");
+            next = chunk.units.end;
+            messages.push((chunk.units, chunk.payload));
         }
-        let expected: Vec<String> = source.split_whitespace().map(str::to_owned).collect();
-        assert_eq!(words, expected);
+        for (_, payload) in &messages {
+            assert_within_budget(payload);
+        }
+        messages
     }
 
-    #[test]
-    fn formatting_inside_a_split_paragraph_is_kept_in_every_part() {
-        let source = "**bold** ".repeat(800);
-        let parts = parts_of(&source);
-        assert!(parts.len() > 1);
-        let kept: usize = parts
-            .iter()
-            .map(|part| forms(part).html.matches("bold").count())
-            .sum();
-        assert_eq!(kept, 800);
-        assert_eq!(kept, html(&md(&source)).matches("bold").count());
-    }
-
-    #[test]
-    fn long_code_keeps_its_language_on_every_part_and_its_text_whole() {
-        let body = "let x = 1;\n".repeat(600);
-        let parts = parts_of(&format!("```rust\n{body}```\n"));
-        assert!(parts.len() > 1);
-        let mut text = String::new();
-        for part in &parts {
-            assert_within_budgets(part);
-            match part.as_slice() {
-                [Block::Code { language: Some(language), text: piece }] => {
-                    assert_eq!(language, "rust");
-                    text.push_str(piece);
-                }
-                other => panic!("expected one code block, got {other:?}"),
+    fn assert_within_budget(payload: &Payload) {
+        match payload {
+            Payload::Rich(value) => {
+                let bytes = serde_json::to_vec(value).expect("rich encodes");
+                assert!(bytes.len() <= 32_768, "rich message is {} bytes", bytes.len());
+                assert!(objects(value) <= 500, "rich message has {} objects", objects(value));
+            }
+            Payload::Html(body) | Payload::Plain(body) => {
+                assert!(body.len() <= 4096, "text message is {} bytes", body.len());
             }
         }
-        assert_eq!(text, body);
+    }
+
+    fn objects(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Object(map) => 1 + map.values().map(objects).sum::<usize>(),
+            serde_json::Value::Array(items) => items.iter().map(objects).sum(),
+            _ => 0,
+        }
+    }
+
+    fn text_of(payload: &Payload) -> &str {
+        match payload {
+            Payload::Html(body) | Payload::Plain(body) => body.as_str(),
+            Payload::Rich(_) => panic!("a rich message has no text to compare here"),
+        }
+    }
+
+    fn count_char(messages: &[(Range<usize>, Payload)], letter: char) -> usize {
+        messages
+            .iter()
+            .map(|(_, payload)| text_of(payload).chars().filter(|c| *c == letter).count())
+            .sum()
     }
 
     #[test]
-    fn a_long_language_is_shown_as_text_and_not_placed_in_the_code() {
-        let language = "x".repeat(100);
-        let parts = parts_of(&format!("```{language}\nprint(1)\n```\n"));
-        assert_eq!(parts.len(), 1);
-        assert!(matches!(
-            parts[0].as_slice(),
-            [Block::Paragraph(_), Block::Code { language: None, .. }]
-        ));
+    fn a_ten_kib_paragraph_is_one_rich_message() {
+        let source = "lorem ipsum dolor sit amet ".repeat(400);
+        let messages = drain(&source, Form::Rich);
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(messages[0].1, Payload::Rich(_)));
     }
 
     #[test]
-    fn a_long_table_repeats_its_head_on_every_part() {
+    fn the_same_paragraph_splits_across_html_and_plain_messages_without_loss() {
+        let source = "lorem ipsum dolor sit amet ".repeat(400);
+        for form in [Form::Html, Form::Plain] {
+            let messages = drain(&source, form);
+            assert!(messages.len() >= 3, "{form:?}: got {} messages", messages.len());
+            let words: Vec<&str> = messages
+                .iter()
+                .flat_map(|(_, payload)| text_of(payload).split_whitespace())
+                .collect();
+            assert_eq!(words, source.split_whitespace().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_word_over_32_kib_is_delivered_without_loss() {
+        // Three bytes per character: 36,000 bytes in one word, cut only between characters.
+        let source = format!("{} end", "ab€".repeat(12_000));
+        let rich = drain(&source, Form::Rich);
+        assert!(rich.len() >= 2, "a word over 32 KiB needs several rich messages");
+        for form in [Form::Html, Form::Plain] {
+            let joined: String = drain(&source, form)
+                .iter()
+                .map(|(_, payload)| text_of(payload))
+                .collect();
+            assert_eq!(joined, source, "{form:?} lost or changed text");
+        }
+    }
+
+    #[test]
+    fn an_oversized_code_line_is_delivered_unmodified() {
+        let source = format!("```\n{}\n```", "y".repeat(9_000));
+        let messages = drain(&source, Form::Plain);
+        assert!(messages.len() > 1);
+        assert_eq!(count_char(&messages, 'y'), 9_000);
+        for (_, payload) in &messages {
+            assert!(
+                text_of(payload).chars().all(|c| "`\ny".contains(c)),
+                "only the fence, line breaks and the code may appear"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_list_items_and_table_cells_are_not_refused() {
+        let list = format!("- {}\n- short\n", "w ".repeat(3_000));
+        assert_eq!(count_char(&drain(&list, Form::Plain), 'w'), 3_000);
+
+        let table = format!(
+            "| head | other |\n| - | - |\n| {} | 1 |\n",
+            "c ".repeat(3_000)
+        );
+        assert_eq!(count_char(&drain(&table, Form::Html), 'c'), 3_000);
+    }
+
+    #[test]
+    fn a_notification_needing_more_than_64_plain_messages_is_planned() {
+        let source: String = (0..12_000)
+            .map(|i| format!("paragraph {i} with some words\n\n"))
+            .collect();
+        let messages = drain(&source, Form::Plain);
+        assert!(messages.len() > 64, "got {} messages", messages.len());
+        let paragraphs = messages
+            .iter()
+            .flat_map(|(_, payload)| text_of(payload).split_whitespace())
+            .filter(|word| *word == "paragraph")
+            .count();
+        assert_eq!(paragraphs, 12_000);
+    }
+
+    #[test]
+    fn adjacent_fragments_of_a_paragraph_rejoin_without_a_break() {
+        let source = format!("{}\n\nnext paragraph", "alpha ".repeat(2_000));
+        let messages = drain(&source, Form::Html);
+        assert!(messages.len() >= 2);
+        for (_, payload) in &messages {
+            let body = text_of(payload);
+            if !body.contains("next") {
+                assert!(!body.contains("\n\n"), "a message split a paragraph: {body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rich_structure_limits_count_nested_blocks_and_list_items() {
+        let source: String = (0..300)
+            .map(|i| format!("- outer {i}\n  - inner {i}\n    - deep {i}\n"))
+            .collect();
+        // Every message is checked against the object limit inside `drain`.
+        let messages = drain(&source, Form::Rich);
+        assert!(messages.len() > 1, "nested items must not fit one message");
+    }
+
+    #[test]
+    fn every_payload_is_within_its_budget_for_hard_content() {
+        let deep = format!("{}deep", "> ".repeat(40));
+        let escapes = "\"&<>".repeat(3_000);
+        let scripts = "é漢字😀 ".repeat(2_000);
+        let nested_lists: String = (0..20)
+            .map(|depth| format!("{}- level {depth}\n", "  ".repeat(depth)))
+            .collect();
+        let header: Vec<String> = (0..60).map(|i| format!("c{i}")).collect();
+        let row: Vec<String> = (0..60).map(|i| format!("v{i}")).collect();
+        let wide = format!(
+            "| {} |\n| {} |\n| {} |\n",
+            header.join(" | "),
+            ["-"; 60].join(" | "),
+            row.join(" | ")
+        );
+        let corpus = [
+            deep,
+            escapes,
+            scripts,
+            nested_lists,
+            wide,
+            "a".repeat(40_000),
+        ];
+        for source in &corpus {
+            for form in [Form::Rich, Form::Html, Form::Plain] {
+                drain(source, form);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fitting_document_is_one_message_equal_to_the_whole_render() {
+        let source = "one *short* paragraph with [a link](https://example.com)\n\n- a\n- b";
+        for (form, whole) in [
+            (Form::Html, html(&md(source))),
+            (Form::Plain, plain(&md(source))),
+        ] {
+            let messages = drain(source, form);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(text_of(&messages[0].1), whole);
+        }
+        let messages = drain(source, Form::Rich);
+        assert_eq!(messages.len(), 1);
+        match &messages[0].1 {
+            Payload::Rich(value) => assert_eq!(value, &rich_message(&md(source))),
+            other => panic!("expected a rich message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ordered_numbers_are_each_shown_once_and_in_order_across_messages() {
+        let source: String = (1..=400).map(|i| format!("{i}. item {i}\n")).collect();
+        let messages = drain(&source, Form::Plain);
+        assert!(messages.len() > 1);
+        let numbers: Vec<u64> = messages
+            .iter()
+            .flat_map(|(_, payload)| text_of(payload).lines())
+            .filter_map(|line| line.split_once(". ")?.0.parse::<u64>().ok())
+            .collect();
+        assert_eq!(numbers, (1..=400).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn a_list_item_longer_than_a_message_keeps_its_number_and_the_next_item_follows() {
+        let source = format!("1. {}\n2. second\n", "w ".repeat(5_000));
+        let messages = drain(&source, Form::Plain);
+        assert!(messages.len() > 1);
+        for (_, payload) in &messages {
+            assert!(
+                text_of(payload).lines().all(|line| line.starts_with("1. ")
+                    || line.starts_with("2. ")
+                    || line.starts_with("  ")
+                    || line.is_empty()),
+                "every line keeps a number or continues an item"
+            );
+        }
+        let last = text_of(&messages.last().expect("at least one message").1);
+        assert!(last.lines().any(|line| line == "2. second"), "{last:?}");
+    }
+
+    #[test]
+    fn a_long_table_shows_its_head_once_per_message_and_every_row_once() {
         let mut source = String::from("| a | b |\n| - | - |\n");
-        for i in 0..300 {
+        for i in 0..400 {
             source.push_str(&format!("| row {i} | value {i} |\n"));
         }
-        let parts = parts_of(&source);
-        assert!(parts.len() > 1);
-        let Block::Table(first) = &parts[0][0] else {
-            panic!("expected a table, got {:?}", parts[0]);
-        };
-        let mut rows = 0;
-        for part in &parts {
-            assert_within_budgets(part);
-            let [Block::Table(table)] = part.as_slice() else {
-                panic!("expected one table per part");
-            };
-            assert_eq!(table.head, first.head);
-            rows += table.body.len();
+        let messages = drain(&source, Form::Html);
+        assert!(messages.len() > 1);
+        for (_, payload) in &messages {
+            // The rule under the head is the only line with a joint in it.
+            assert_eq!(text_of(payload).matches("-+-").count(), 1);
         }
-        assert_eq!(rows, 300);
+        let rows: usize = messages
+            .iter()
+            .map(|(_, payload)| text_of(payload).matches("row ").count())
+            .sum();
+        assert_eq!(rows, 400);
     }
 
     #[test]
-    fn a_long_ordered_list_keeps_its_numbers_across_parts() {
-        let source: String = (1..=400).map(|i| format!("{i}. item {i}\n")).collect();
-        let parts = parts_of(&source);
-        assert!(parts.len() > 1);
-        let mut seen = 0_u64;
-        for part in &parts {
-            assert_within_budgets(part);
-            let [Block::List { start, items }] = part.as_slice() else {
-                panic!("expected one list per part");
-            };
-            assert_eq!(*start, Some(seen + 1));
-            seen += items.len() as u64;
-        }
-        assert_eq!(seen, 400);
-    }
-
-    #[test]
-    fn a_long_quote_splits_into_quotes_that_keep_their_words() {
-        let source = format!("> {}", "word ".repeat(1500));
-        let parts = parts_of(&source);
-        assert!(parts.len() > 1);
-        let mut words = Vec::new();
-        for part in &parts {
-            assert_within_budgets(part);
-            assert!(matches!(part.as_slice(), [Block::Quote(_)]));
-            words.extend(
-                forms(part)
-                    .plain
-                    .split_whitespace()
-                    .filter(|word| *word != ">")
+    fn a_long_code_block_names_its_language_once_per_message_and_keeps_every_line() {
+        let lines: Vec<String> = (0..600).map(|i| format!("let x{i} = {i};")).collect();
+        let source = format!("```rust\n{}\n```", lines.join("\n"));
+        let messages = drain(&source, Form::Html);
+        assert!(messages.len() > 1);
+        let mut kept = Vec::new();
+        for (_, payload) in &messages {
+            let body = text_of(payload);
+            assert_eq!(body.matches("language-rust").count(), 1);
+            kept.extend(
+                body.lines()
+                    .filter(|line| line.starts_with("let x"))
                     .map(str::to_owned),
             );
         }
-        assert_eq!(words.len(), 1500);
+        assert_eq!(kept, lines);
     }
 
     #[test]
-    fn a_word_longer_than_a_part_is_refused_not_cut() {
-        let result = plan(&md(&"x".repeat(5000)));
-        assert!(matches!(result, Err(DeliveryError::Rejected { .. })));
+    fn units_rebuild_the_document_the_parser_produces() {
+        let source = "# Title\n\nIntro with *emphasis*, `code` and [a link](https://example.com).\n\n- first\n- second\n  continued\n  - nested\n\n> quoted\n>\n> ```rust\n> let x = 1;\n> ```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n3. three\n4. four\n\n---\n\nend";
+        let rebuilt = assemble(&flatten(parse(source), source));
+        assert_eq!(text::html(&rebuilt), text::html(&parse(source)));
+        assert_eq!(text::plain(&rebuilt), text::plain(&parse(source)));
+        assert_eq!(rich::message(&rebuilt), rich::message(&parse(source)));
     }
 
     #[test]
-    fn a_message_needing_more_parts_than_the_cap_is_refused() {
-        let source: String = (0..100).map(|_| format!("{}\n\n", "y".repeat(3000))).collect();
-        assert!(matches!(plan(&md(&source)), Err(DeliveryError::Rejected { .. })));
+    fn a_message_of_only_empty_quotes_still_has_units() {
+        // Past the depth limit the innermost empty quote used to vanish, leaving nothing to send.
+        let plan = plan(&md(&">".repeat(20)));
+        assert!(plan.unit_count() > 0);
     }
 
     #[test]
-    fn the_fingerprint_follows_the_content_and_the_cut() {
-        let same = plan(&md("abc def")).expect("fits").fingerprint();
-        assert_eq!(same, plan(&md("abc def")).expect("fits").fingerprint());
-        assert_ne!(same, plan(&md("abc deg")).expect("fits").fingerprint());
+    fn the_fingerprint_follows_the_content() {
+        let same = plan(&md("abc def")).fingerprint();
+        assert_eq!(same, plan(&md("abc def")).fingerprint());
+        assert_ne!(same, plan(&md("abc deg")).fingerprint());
     }
 }

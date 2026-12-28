@@ -1,16 +1,17 @@
-//! Sends one part of a notification as one Telegram message, in the richest
-//! format the settings allow.
+//! Sends the next message of a notification as one Telegram message, in the
+//! richest format the settings allow.
 //!
 //! A position is a small JSON record stored as the cursor. It names the next
-//! part and the format rung to try, and it is checked against the plan and the
-//! settings before anything is sent. Format fallback is sticky: once a part is
-//! refused in one format, the parts after it start in the plainer one.
+//! undelivered canonical unit and the format rung to try, and it is checked
+//! against the plan and the settings before anything is sent. Format fallback is
+//! sticky: once a message is refused in one format, the messages after it start
+//! in the plainer one, including after a restart.
 
 use serde::{Deserialize, Serialize};
 
 use super::{
     TelegramProvider,
-    render::{Forms, Plan},
+    render::{Form, Payload, Plan},
     settings::Format,
 };
 use crate::{
@@ -19,13 +20,13 @@ use crate::{
 };
 
 /// The record version. A different version is not resumed.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// Shown when a stored position cannot be used. It never includes the stored text.
 const REFUSED: &str = "the saved delivery position does not match this message and its settings; \
                        it was not used";
 
-/// One rendering of a part, from richest to plainest.
+/// One rendering of a message, from richest to plainest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Rung {
@@ -52,6 +53,14 @@ impl Rung {
         }
     }
 
+    fn form(self) -> Form {
+        match self {
+            Self::Rich => Form::Rich,
+            Self::Html => Form::Html,
+            Self::Plain => Form::Plain,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Rich => "rich",
@@ -68,7 +77,7 @@ impl Rung {
 struct Stored {
     version: u8,
     fingerprint: u64,
-    parts: usize,
+    units: usize,
     next: usize,
     mode: Format,
     rung: Rung,
@@ -79,14 +88,14 @@ struct Stored {
 fn read(cursor: &Cursor, plan: &Plan, format: Format) -> Option<Stored> {
     let stored: Stored = serde_json::from_str(cursor.as_stored()).ok()?;
     let rung_allowed = match format {
-        // Auto may be anywhere in the ladder, because a fallback is recorded there.
+        // Auto may be on any rung, because a fallback is recorded there.
         Format::Auto => true,
         explicit => stored.rung == Rung::first(explicit),
     };
     let matches = stored.version == VERSION
         && stored.fingerprint == plan.fingerprint()
-        && stored.parts == plan.part_count()
-        && stored.next <= stored.parts
+        && stored.units == plan.unit_count()
+        && stored.next <= stored.units
         && stored.mode == format
         && rung_allowed;
     matches.then_some(stored)
@@ -101,7 +110,7 @@ pub(super) fn start(format: Format, plan: &Plan) -> Cursor {
     write(&Stored {
         version: VERSION,
         fingerprint: plan.fingerprint(),
-        parts: plan.part_count(),
+        units: plan.unit_count(),
         next: 0,
         mode: format,
         rung: Rung::first(format),
@@ -109,14 +118,15 @@ pub(super) fn start(format: Format, plan: &Plan) -> Cursor {
 }
 
 pub(super) fn is_complete(format: Format, plan: &Plan, cursor: &Cursor) -> bool {
-    read(cursor, plan, format).is_some_and(|stored| stored.next == stored.parts)
+    read(cursor, plan, format).is_some_and(|stored| stored.next == stored.units)
 }
 
 impl TelegramProvider {
-    /// Sends the part at the stored position. Only a formatting refusal changes
-    /// the format, and only in `auto` mode, and only to a plainer one. Every
-    /// other failure leaves the position where it was, plus any fallback already
-    /// taken, so a retry does not start the format over.
+    /// Sends the next message at the stored position. Only a formatting refusal
+    /// changes the format, and only in `auto` mode, and only to a plainer one. The
+    /// message is then packed again from the same unit, so nothing accepted is
+    /// sent again. Every other failure leaves the position where it was, plus any
+    /// fallback already taken.
     pub(super) async fn send_part(
         &self,
         conversation: &ConversationId,
@@ -140,36 +150,43 @@ impl TelegramProvider {
         let Some(mut stored) = read(cursor, plan, self.format) else {
             return refuse(REFUSED);
         };
-        let Some(part_forms) = plan.forms_at(stored.next) else {
-            return refuse("there is no part left to send; the delivery is already complete");
-        };
-        let index = stored.next;
+        if stored.next == stored.units {
+            return refuse("there is no unit left to send; the delivery is already complete");
+        }
 
         loop {
-            match self.post(stored.rung, &part_forms).await {
-                Ok(message_id) => {
-                    stored.next += 1;
+            let attempt = match plan.chunk(stored.next, stored.rung.form()) {
+                Some(chunk) => self
+                    .post(&chunk.payload)
+                    .await
+                    .map(|message_id| (chunk.units, message_id)),
+                // Not even one unit fits this rung, so the rung is refused as a formatting failure.
+                None => Err(DeliveryError::Formatting {
+                    reason: "a unit of this message does not fit the format".to_owned(),
+                }),
+            };
+            match attempt {
+                Ok((units, message_id)) => {
+                    stored.next = units.end;
                     return Step {
                         cursor: write(&stored),
-                        outcome: Ok(Sent {
-                            units: index..index + 1,
-                            message_id,
-                        }),
+                        outcome: Ok(Sent { units, message_id }),
                     };
                 }
                 Err(DeliveryError::Formatting { .. }) => match (self.format, stored.rung.lower()) {
                     (Format::Auto, Some(lower)) => stored.rung = lower,
                     (format, _) => {
-                        // The part is refused, not retried. The position keeps any
-                        // fallback already taken, so a later resume starts there.
+                        // Refused, not retried. The position keeps any fallback already
+                        // taken, so a later resume starts in that format.
                         let reason = match format {
                             Format::Auto => {
-                                "Telegram refused this part in every format it can be sent in"
+                                "Telegram refused the next part of this message in every \
+                                 format it can be sent in"
                                     .to_owned()
                             }
                             _ => format!(
-                                "Telegram refused this part in the {} format; the format \
-                                 setting does not fall back to another",
+                                "Telegram refused the next part of this message in the {} \
+                                 format; the format setting does not fall back to another",
                                 stored.rung.name()
                             ),
                         };
@@ -189,12 +206,12 @@ impl TelegramProvider {
         }
     }
 
-    async fn post(&self, rung: Rung, part: &Forms) -> Result<MessageId, DeliveryError> {
+    async fn post(&self, payload: &Payload) -> Result<MessageId, DeliveryError> {
         let chat = self.chat.get();
-        let sent = match rung {
-            Rung::Rich => self.api.send_rich(chat, &part.rich).await?,
-            Rung::Html => self.api.send_html(chat, &part.html).await?,
-            Rung::Plain => self.api.send_text(chat, &part.plain).await?,
+        let sent = match payload {
+            Payload::Rich(value) => self.api.send_rich(chat, value).await?,
+            Payload::Html(body) => self.api.send_html(chat, body).await?,
+            Payload::Plain(body) => self.api.send_text(chat, body).await?,
         };
         MessageId::new(sent.message_id.to_string()).map_err(|_| DeliveryError::Ambiguous {
             reason: "the reply had no usable message id".to_owned(),
