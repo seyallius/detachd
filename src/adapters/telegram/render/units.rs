@@ -542,7 +542,10 @@ fn tokens(inlines: Vec<Inline>, cap: usize, depth: usize) -> Vec<Inline> {
             Inline::Break => out.push(Inline::Break),
             Inline::Emphasis(children) => wrap(&mut out, children, cap, depth, Inline::Emphasis),
             Inline::Strong(children) => wrap(&mut out, children, cap, depth, Inline::Strong),
-            Inline::Link { destination, text: label } => {
+            Inline::Link {
+                destination,
+                text: label,
+            } => {
                 if destination.len() + inlines_weight(&label) <= cap {
                     out.push(Inline::Link {
                         destination,

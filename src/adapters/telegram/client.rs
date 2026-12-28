@@ -26,7 +26,9 @@ pub(super) enum Method {
     GetMe,
     GetChat,
     /// `html` says whether the request asked Telegram to parse HTML.
-    SendText { html: bool },
+    SendText {
+        html: bool,
+    },
     SendRich,
 }
 
@@ -281,9 +283,7 @@ fn classify<T: DeserializeOwned>(
 
     Err(match code {
         300..=399 => DeliveryError::Paused {
-            reason: format!(
-                "{name}: the API address redirects; set api_url to its final address"
-            ),
+            reason: format!("{name}: the API address redirects; set api_url to its final address"),
         },
         401 | 403 | 404 => DeliveryError::Paused {
             reason: format!(
@@ -415,7 +415,8 @@ mod tests {
     #[test]
     fn standard_message_too_long_is_a_formatting_failure() {
         // Assumed wording for official Telegram; not found in tdlib source.
-        let body = r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}"#;
+        let body =
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}"#;
         assert_eq!(kind(&failure(SEND_TEXT, 400, body)), "formatting");
     }
 

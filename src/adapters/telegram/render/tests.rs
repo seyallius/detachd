@@ -339,7 +339,9 @@ mod segmentation {
 
     use super::{html, md, plain, rich_message};
     use crate::adapters::telegram::render::{
-        Form, Payload, document::parse, plan, rich, text,
+        Form, Payload,
+        document::parse,
+        plan, rich, text,
         units::{assemble, flatten},
     };
 
@@ -368,8 +370,16 @@ mod segmentation {
         match payload {
             Payload::Rich(value) => {
                 let bytes = serde_json::to_vec(value).expect("rich encodes");
-                assert!(bytes.len() <= 32_768, "rich message is {} bytes", bytes.len());
-                assert!(objects(value) <= 500, "rich message has {} objects", objects(value));
+                assert!(
+                    bytes.len() <= 32_768,
+                    "rich message is {} bytes",
+                    bytes.len()
+                );
+                assert!(
+                    objects(value) <= 500,
+                    "rich message has {} objects",
+                    objects(value)
+                );
             }
             Payload::Html(body) | Payload::Plain(body) => {
                 assert!(body.len() <= 4096, "text message is {} bytes", body.len());
@@ -412,7 +422,11 @@ mod segmentation {
         let source = "lorem ipsum dolor sit amet ".repeat(400);
         for form in [Form::Html, Form::Plain] {
             let messages = drain(&source, form);
-            assert!(messages.len() >= 3, "{form:?}: got {} messages", messages.len());
+            assert!(
+                messages.len() >= 3,
+                "{form:?}: got {} messages",
+                messages.len()
+            );
             let words: Vec<&str> = messages
                 .iter()
                 .flat_map(|(_, payload)| text_of(payload).split_whitespace())
@@ -426,7 +440,10 @@ mod segmentation {
         // Three bytes per character: 36,000 bytes in one word, cut only between characters.
         let source = format!("{} end", "ab€".repeat(12_000));
         let rich = drain(&source, Form::Rich);
-        assert!(rich.len() >= 2, "a word over 32 KiB needs several rich messages");
+        assert!(
+            rich.len() >= 2,
+            "a word over 32 KiB needs several rich messages"
+        );
         for form in [Form::Html, Form::Plain] {
             let joined: String = drain(&source, form)
                 .iter()
@@ -485,7 +502,10 @@ mod segmentation {
         for (_, payload) in &messages {
             let body = text_of(payload);
             if !body.contains("next") {
-                assert!(!body.contains("\n\n"), "a message split a paragraph: {body:?}");
+                assert!(
+                    !body.contains("\n\n"),
+                    "a message split a paragraph: {body:?}"
+                );
             }
         }
     }

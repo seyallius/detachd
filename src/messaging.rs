@@ -266,7 +266,9 @@ mod tests {
     #[tokio::test]
     async fn a_generic_caller_delivers_every_unit_on_another_task() {
         let fake = Fake::new(None, false);
-        let plan = fake.plan(&Markdown::new("twenty five bytes of text").unwrap()).unwrap();
+        let plan = fake
+            .plan(&Markdown::new("twenty five bytes of text").unwrap())
+            .unwrap();
         let start = fake.start(&plan);
 
         // Spawning requires the delivery future to be Send.
@@ -289,7 +291,9 @@ mod tests {
     #[tokio::test]
     async fn a_failed_unit_stops_the_delivery_and_keeps_the_accepted_ones() {
         let fake = Fake::new(Some(1), false);
-        let plan = fake.plan(&Markdown::new("twenty five bytes of text").unwrap()).unwrap();
+        let plan = fake
+            .plan(&Markdown::new("twenty five bytes of text").unwrap())
+            .unwrap();
         let mut recorded = Vec::new();
         let (last, done) = deliver(&fake, &conversation(), &plan, fake.start(&plan), |step| {
             recorded.push(step.clone());

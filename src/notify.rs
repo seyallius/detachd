@@ -98,7 +98,11 @@ async fn send_test(
     )
     .await;
     outcome.map_err(|error| NotifyError::Send(send_failure(&error)))?;
-    writeln!(out, "Sent the test message (message id {}).", sent.join(", "))?;
+    writeln!(
+        out,
+        "Sent the test message (message id {}).",
+        sent.join(", ")
+    )?;
     Ok(())
 }
 
@@ -294,7 +298,10 @@ mod api_tests {
         .unwrap();
 
         let shown = String::from_utf8(out).unwrap();
-        assert!(shown.contains("Sent the test message (message id 7)."), "{shown}");
+        assert!(
+            shown.contains("Sent the test message (message id 7)."),
+            "{shown}"
+        );
         assert!(!shown.contains("FAKE-test-secret"), "{shown}");
         let paths = paths.lock().unwrap();
         assert!(paths.iter().any(|path| path.ends_with("/sendRichMessage")));
@@ -316,10 +323,22 @@ mod api_tests {
         .unwrap();
 
         let shown = String::from_utf8(out).unwrap();
-        assert!(shown.contains("Sent the test message (message id 8)."), "{shown}");
+        assert!(
+            shown.contains("Sent the test message (message id 8)."),
+            "{shown}"
+        );
         let paths = paths.lock().unwrap();
-        assert_eq!(paths.iter().filter(|p| p.ends_with("/sendRichMessage")).count(), 1);
-        assert_eq!(paths.iter().filter(|p| p.ends_with("/sendMessage")).count(), 1);
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.ends_with("/sendRichMessage"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            paths.iter().filter(|p| p.ends_with("/sendMessage")).count(),
+            1
+        );
     }
 
     #[test]
@@ -338,6 +357,9 @@ mod api_tests {
 
         let paths = paths.lock().unwrap();
         assert!(!paths.iter().any(|p| p.ends_with("/sendRichMessage")));
-        assert_eq!(paths.iter().filter(|p| p.ends_with("/sendMessage")).count(), 1);
+        assert_eq!(
+            paths.iter().filter(|p| p.ends_with("/sendMessage")).count(),
+            1
+        );
     }
 }

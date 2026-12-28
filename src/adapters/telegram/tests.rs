@@ -591,7 +591,10 @@ async fn refuses_another_conversation_and_sends_nothing() {
     let other = ConversationId::new("43").unwrap();
     let error = send(&provider, &other, &markdown("hi")).await.unwrap_err();
     assert_eq!(kind(&error), "rejected", "{error}");
-    assert_eq!(mock.count("/sendRichMessage") + mock.count("/sendMessage"), 0);
+    assert_eq!(
+        mock.count("/sendRichMessage") + mock.count("/sendMessage"),
+        0
+    );
 }
 
 #[tokio::test]
@@ -606,7 +609,11 @@ async fn a_long_message_is_sent_in_parts_that_each_arrive_once() {
         .await
         .unwrap();
 
-    assert!(ids.len() > 1, "expected several messages, got {}", ids.len());
+    assert!(
+        ids.len() > 1,
+        "expected several messages, got {}",
+        ids.len()
+    );
     assert_eq!(mock.count("/sendRichMessage"), ids.len());
 }
 
@@ -656,8 +663,7 @@ fn bodies_at(mock: &Mock, suffix: &str) -> Vec<String> {
 
 /// Rasagram's reply to a rich block type it does not support (verified on a test bot).
 const RICH_UNSUPPORTED: &str = r#"{"ok":false,"error_code":500,"description":"Bad Request: rich block type \"detachd_unknown_probe\" is not supported"}"#;
-const TOKEN_INVALID: &str =
-    r#"{"ok":false,"error_code":500,"description":"rpc error: code = Code(400) desc = TOKEN_INVALID"}"#;
+const TOKEN_INVALID: &str = r#"{"ok":false,"error_code":500,"description":"rpc error: code = Code(400) desc = TOKEN_INVALID"}"#;
 /// Standard Telegram's wording for an HTML parse failure.
 const CANT_PARSE: &str = r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Can't find end tag corresponding to start tag \"b\""}"#;
 
@@ -731,7 +737,10 @@ async fn an_accepted_part_is_never_sent_again_after_a_later_failure() {
         if path.ends_with("/sendRichMessage") {
             // The second call fails transiently; every other call is accepted.
             match calls.fetch_add(1, Ordering::SeqCst) {
-                1 => reply(500, r#"{"ok":false,"error_code":500,"description":"Internal"}"#),
+                1 => reply(
+                    500,
+                    r#"{"ok":false,"error_code":500,"description":"Internal"}"#,
+                ),
                 call => accepted(call as u64 + 1),
             }
         } else {
@@ -756,7 +765,10 @@ async fn an_accepted_part_is_never_sent_again_after_a_later_failure() {
         },
     )
     .await;
-    assert!(matches!(first, Err(DeliveryError::Transient { .. })), "{first:?}");
+    assert!(
+        matches!(first, Err(DeliveryError::Transient { .. })),
+        "{first:?}"
+    );
 
     // The position is kept as text, as a restart would keep it.
     let restored = Cursor::from_stored(position.as_stored().to_owned());
@@ -801,7 +813,11 @@ async fn a_refusal_after_accepted_parts_continues_in_html_without_resending_them
         .await
         .unwrap();
 
-    assert!(ids.len() >= 4, "expected several messages, got {}", ids.len());
+    assert!(
+        ids.len() >= 4,
+        "expected several messages, got {}",
+        ids.len()
+    );
     // Rich was tried for the two accepted messages and the refused third; the rest are html.
     assert_eq!(mock.count("/sendRichMessage"), 3);
     assert_eq!(mock.count("/sendMessage"), ids.len() - 2);
@@ -831,7 +847,10 @@ async fn a_restored_position_resumes_at_the_next_unit_in_the_fallback_format() {
         } else if path.ends_with("/sendMessage") {
             // The first html attempt fails transiently; the rest are accepted.
             match html_counter.fetch_add(1, Ordering::SeqCst) {
-                0 => reply(500, r#"{"ok":false,"error_code":500,"description":"Internal"}"#),
+                0 => reply(
+                    500,
+                    r#"{"ok":false,"error_code":500,"description":"Internal"}"#,
+                ),
                 call => accepted(100 + call as u64),
             }
         } else {
@@ -850,7 +869,10 @@ async fn a_restored_position_resumes_at_the_next_unit_in_the_fallback_format() {
         |_| {},
     )
     .await;
-    assert!(matches!(first, Err(DeliveryError::Transient { .. })), "{first:?}");
+    assert!(
+        matches!(first, Err(DeliveryError::Transient { .. })),
+        "{first:?}"
+    );
     assert_eq!(mock.count("/sendRichMessage"), 3);
 
     // Stored as text and restored, the position resumes at the unit whose html
@@ -869,7 +891,10 @@ async fn a_restored_position_resumes_at_the_next_unit_in_the_fallback_format() {
         .collect();
     let mut sent = numbered_words(&accepted_rich);
     sent.extend(numbered_words(
-        &bodies_at(&mock, "/sendMessage").into_iter().skip(1).collect::<Vec<_>>(),
+        &bodies_at(&mock, "/sendMessage")
+            .into_iter()
+            .skip(1)
+            .collect::<Vec<_>>(),
     ));
     assert_eq!(sent, (0..20_000).collect::<Vec<u64>>());
 }
@@ -883,7 +908,10 @@ async fn a_failure_after_a_fallback_resumes_in_the_fallback_format() {
             reply(200, RICH_UNSUPPORTED)
         } else if path.ends_with("/sendMessage") {
             match counter.fetch_add(1, Ordering::SeqCst) {
-                0 => reply(500, r#"{"ok":false,"error_code":500,"description":"Internal"}"#),
+                0 => reply(
+                    500,
+                    r#"{"ok":false,"error_code":500,"description":"Internal"}"#,
+                ),
                 call => accepted(call as u64 + 1),
             }
         } else {
@@ -901,7 +929,10 @@ async fn a_failure_after_a_fallback_resumes_in_the_fallback_format() {
         |_| {},
     )
     .await;
-    assert!(matches!(first, Err(DeliveryError::Transient { .. })), "{first:?}");
+    assert!(
+        matches!(first, Err(DeliveryError::Transient { .. })),
+        "{first:?}"
+    );
     assert_eq!(mock.count("/sendRichMessage"), 1);
 
     // Restored from its stored text, the position resumes in html: the fallback
@@ -938,7 +969,10 @@ async fn a_position_with_another_version_or_past_the_end_is_refused_without_send
             step.outcome
         );
     }
-    assert_eq!(mock.count("/sendRichMessage") + mock.count("/sendMessage"), 0);
+    assert_eq!(
+        mock.count("/sendRichMessage") + mock.count("/sendMessage"),
+        0
+    );
 }
 
 #[tokio::test]
@@ -956,21 +990,36 @@ async fn a_position_for_other_content_settings_or_text_is_refused_without_sendin
 
     // A position from different content.
     let step = provider.send_next(&conversation, &long, &cursor).await;
-    assert!(matches!(step.outcome, Err(DeliveryError::Paused { .. })), "{:?}", step.outcome);
+    assert!(
+        matches!(step.outcome, Err(DeliveryError::Paused { .. })),
+        "{:?}",
+        step.outcome
+    );
 
     // Text that is not a position.
     let garbage = Cursor::from_stored("not a position".to_owned());
     assert!(!provider.is_complete(&short, &garbage));
     let step = provider.send_next(&conversation, &short, &garbage).await;
-    assert!(matches!(step.outcome, Err(DeliveryError::Paused { .. })), "{:?}", step.outcome);
+    assert!(
+        matches!(step.outcome, Err(DeliveryError::Paused { .. })),
+        "{:?}",
+        step.outcome
+    );
 
     // A position from another format setting.
     let plain = connected_with(&mock, Format::Plain).await;
     let plain_plan = plain.plan(&markdown("one")).expect("fits");
     let step = plain.send_next(&conversation, &plain_plan, &cursor).await;
-    assert!(matches!(step.outcome, Err(DeliveryError::Paused { .. })), "{:?}", step.outcome);
+    assert!(
+        matches!(step.outcome, Err(DeliveryError::Paused { .. })),
+        "{:?}",
+        step.outcome
+    );
 
-    assert_eq!(mock.count("/sendRichMessage") + mock.count("/sendMessage"), 0);
+    assert_eq!(
+        mock.count("/sendRichMessage") + mock.count("/sendMessage"),
+        0
+    );
 }
 
 /// An instance is identified by its endpoint and bot, and by nothing else.
