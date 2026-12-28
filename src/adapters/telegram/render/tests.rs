@@ -714,8 +714,13 @@ fn without_spaces(text: &str) -> String {
 
 #[test]
 fn constructs_with_no_text_still_show_something_in_plain_text() {
-    for source in [">", "> >", "#", "## ", "> # ", "- \n- ", "```\n```", "|a|\n|-|"] {
-        assert!(!all_text(source, Form::Plain).trim().is_empty(), "{source:?}");
+    for source in [
+        ">", "> >", "#", "## ", "> # ", "- \n- ", "```\n```", "|a|\n|-|",
+    ] {
+        assert!(
+            !all_text(source, Form::Plain).trim().is_empty(),
+            "{source:?}"
+        );
     }
 }
 

@@ -348,9 +348,7 @@ mod api_tests {
             let paths = paths.lock().unwrap();
             let sends = paths
                 .iter()
-                .filter(|path| {
-                    path.ends_with("/sendRichMessage") || path.ends_with("/sendMessage")
-                })
+                .filter(|path| path.ends_with("/sendRichMessage") || path.ends_with("/sendMessage"))
                 .count();
             assert_eq!(sends, 1, "{format:?}: {paths:?}");
         }
