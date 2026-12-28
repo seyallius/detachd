@@ -74,6 +74,11 @@ impl Paths {
         self.config_dir.join("config.toml")
     }
 
+    /// The Telegram bot token, a secret kept apart from the configuration.
+    pub fn telegram_token_file(&self) -> PathBuf {
+        self.config_dir.join("telegram.token")
+    }
+
     /// The XDG configuration base directory (the parent of Detachd's own).
     pub fn config_home(&self) -> &Path {
         self.config_dir.parent().unwrap_or(&self.config_dir)

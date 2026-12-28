@@ -1,6 +1,7 @@
 //! The Telegram Bot API adapter. Telegram-compatible services that speak the same
 //! API, such as Rasagram, use it with a different endpoint.
 
+pub mod credentials;
 pub mod settings;
 
 use crate::domain::{DomainError, ProviderInstanceId};
