@@ -179,7 +179,7 @@ Use XDG paths, restrictive file/socket permissions, authenticated messaging owne
 |---|---|
 | Native session concurrency | Real Claude lifecycle events and behavior during local/headless overlap. |
 | Headless permissions | Safe unattended behavior without bypassing native permissions. |
-| Hook delivery | Offline durability; failure behavior and deduplication were settled in Milestone 3. |
+| Hook delivery | Offline durability and duplicate notifications. Settled in Milestone 3: a failing hook never blocks Claude, and repeated events keep one session record. |
 | Telegram compatibility | Supported update types, message limits, chat identity and formatting. |
 | IPC | Framing, limits, authentication, versioning and shutdown tests. |
 | Persistence | Transaction boundaries, crash recovery, migrations and uncertain outcomes. |
