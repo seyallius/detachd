@@ -398,8 +398,9 @@ fn decide<P: MessagingProvider>(
                 // A provider that states a wait is throttling, not failing. Without
                 // a stated wait, throttles back off on their own counter.
                 DeliveryError::RateLimited { retry_after } => {
+                    // Never faster than the pace, so a zero wait cannot spin.
                     let wait = match retry_after {
-                        Some(wait) => wait,
+                        Some(wait) => wait.max(timing.pace),
                         None => {
                             counters.throttles = counters.throttles.saturating_add(1);
                             backoff(counters.throttles, timing)
@@ -437,9 +438,15 @@ fn decide<P: MessagingProvider>(
                         },
                     )
                 }
-                DeliveryError::Rejected { .. } | DeliveryError::Formatting { .. } => {
-                    (Settlement::Failed { cursor, reason }, Flow::default())
-                }
+                // Permanent for this message. The next one still waits the pace, so
+                // a run of rejections is not sent as a burst.
+                DeliveryError::Rejected { .. } | DeliveryError::Formatting { .. } => (
+                    Settlement::Failed { cursor, reason },
+                    Flow {
+                        not_before: Some(paced),
+                        reconnect: false,
+                    },
+                ),
                 DeliveryError::Transient { .. }
                 | DeliveryError::Ambiguous { .. }
                 | DeliveryError::Paused { .. } => {
@@ -1135,32 +1142,35 @@ mod tests {
     async fn a_successful_connection_does_not_reset_failing_sends() {
         let (_dir, worker, session) = worker();
         let id = queue(&worker, session, "short").await;
-        let fake = Fake::new(vec![
-            Act::Fail {
-                cursor: "0",
-                error: DeliveryError::Transient {
-                    reason: "down".to_owned(),
-                },
+        // Each pause reconnects, and each reconnection succeeds. If a successful
+        // connection cleared the failure count, every wait would be 20 ms and the
+        // total would be about 60 ms. The counted waits are 20, 40 and 80 ms.
+        let paused = || Act::Fail {
+            cursor: "0",
+            error: DeliveryError::Paused {
+                reason: "down".to_owned(),
             },
-            Act::Fail {
-                cursor: "0",
-                error: DeliveryError::Transient {
-                    reason: "down".to_owned(),
-                },
-            },
-        ]);
+        };
+        let fake = Fake::new(vec![paused(), paused(), paused()]);
         let connects = Arc::new(AtomicUsize::new(0));
+        let timing = Timing {
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_secs(1),
+            ..quick()
+        };
 
+        let started = Instant::now();
         let delivery = Delivery::spawn(
             connector(fake.clone(), 0, Arc::clone(&connects)),
             Arc::clone(&worker),
-            quick(),
+            timing,
         );
         wait_for(&worker, id, "delivered").await;
         delivery.finish(Duration::from_secs(5)).await;
 
-        assert_eq!(connects.load(Ordering::SeqCst), 1, "no reconnect for a send failure");
-        assert_eq!(fake.sends(), 3);
+        assert_eq!(connects.load(Ordering::SeqCst), 4);
+        assert_eq!(fake.sends(), 4);
+        assert!(started.elapsed() >= Duration::from_millis(140));
     }
 
     #[tokio::test]
