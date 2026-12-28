@@ -384,6 +384,7 @@ mod tests {
             DeliveryError::Ambiguous { .. } => "ambiguous",
             DeliveryError::Rejected { .. } => "rejected",
             DeliveryError::Paused { .. } => "paused",
+            DeliveryError::Stale { .. } => "stale",
         }
     }
 

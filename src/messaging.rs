@@ -95,6 +95,13 @@ pub enum DeliveryError {
     /// notification is recorded as failed.
     #[error("the provider permanently rejected the message: {reason}")]
     Rejected { reason: String },
+    /// The saved delivery position does not match this message or its settings,
+    /// so it cannot be resumed. Nothing was sent for it. The queue restarts the
+    /// message only when no part was acknowledged; otherwise it fails it, so that
+    /// accepted content is never repeated. An earlier ambiguous attempt may already
+    /// have delivered content, and a restart can repeat it.
+    #[error("the saved delivery position cannot be used: {reason}")]
+    Stale { reason: String },
     /// The provider or the configuration needs attention, such as an invalid
     /// token, a blocked bot or an unknown chat. Delivery pauses for every
     /// notification, and they stay queued until the owner fixes it.

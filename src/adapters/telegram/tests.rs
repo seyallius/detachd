@@ -248,6 +248,7 @@ fn kind(error: &DeliveryError) -> &'static str {
         DeliveryError::Ambiguous { .. } => "ambiguous",
         DeliveryError::Rejected { .. } => "rejected",
         DeliveryError::Paused { .. } => "paused",
+        DeliveryError::Stale { .. } => "stale",
     }
 }
 
@@ -1003,7 +1004,7 @@ async fn a_position_with_another_version_or_past_the_end_is_refused_without_send
         let cursor = Cursor::from_stored(stored.to_string());
         let step = provider.send_next(&conversation, &plan, &cursor).await;
         assert!(
-            matches!(step.outcome, Err(DeliveryError::Paused { .. })),
+            matches!(step.outcome, Err(DeliveryError::Stale { .. })),
             "{:?}",
             step.outcome
         );

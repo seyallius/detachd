@@ -133,9 +133,11 @@ impl TelegramProvider {
         plan: &Plan,
         cursor: &Cursor,
     ) -> Step {
+        // A position that does not match this message or its settings. Not
+        // a pause: the same stored position would be refused again.
         let refuse = |reason: &str| Step {
             cursor: cursor.clone(),
-            outcome: Err(DeliveryError::Paused {
+            outcome: Err(DeliveryError::Stale {
                 reason: reason.to_owned(),
             }),
         };
