@@ -3,6 +3,9 @@
 
 mod client;
 pub mod credentials;
+// Delivery uses the renderers from checkpoint 4; until then only the tests call them.
+#[cfg_attr(not(test), allow(dead_code))]
+mod render;
 pub mod settings;
 #[cfg(test)]
 mod tests;
