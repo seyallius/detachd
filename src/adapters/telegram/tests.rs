@@ -423,7 +423,7 @@ async fn each_failed_send_is_classified_by_what_happens_next() {
                     r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}"#,
                 )
             },
-            "rejected",
+            "formatting",
         ),
         (
             || {

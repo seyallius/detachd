@@ -1,6 +1,8 @@
 //! The Telegram Bot API adapter. Telegram-compatible services that speak the same
 //! API, such as Rasagram, use it with a different endpoint.
 
+// The delivery path calls the HTML and rich sends from the next commit; until then only tests do.
+#[cfg_attr(not(test), allow(dead_code))]
 mod client;
 pub mod credentials;
 // Delivery uses the renderers from checkpoint 4; until then only the tests call them.
