@@ -4,7 +4,8 @@ What Detachd relies on, and how far each statement is established. **Tested**
 means observed with Claude Code 2.1.358 on Linux in disposable sessions against
 a local mock of the model API; **documented** means stated at
 <https://code.claude.com/docs/en/> and not tried. Anything that depends on a
-real model, or on another version, is not covered.
+real model is not covered. Other versions are covered only as far as
+[the check below](#checking-a-claude-code-version) goes.
 
 ## How it works
 
@@ -45,6 +46,22 @@ which would pin their projects (a project with sessions cannot be removed), and
 | An interrupted turn fires no `Stop` | tested once, documented |
 | `claude --version` prints `X.Y.Z (Claude Code)` | tested |
 
+## Checking a Claude Code version
+
+```sh
+cargo build --release
+python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd
+python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd --interactive
+```
+
+It runs the installed `claude` against a mock API with a dummy key, in a scratch
+`/tmp` directory holding its own Claude config and Detachd state, and compares
+your Claude settings before and after. Run it as a normal user. It passed with
+2.1.207 and 2.1.358; the interactive form was tried with 2.1.207 only.
+
+Interactive first-run onboarding quits unless `api.anthropic.com` is reachable,
+even with another base URL, so the check marks its scratch config as onboarded.
+
 ## For later milestones
 
 None of this is used yet.
@@ -55,7 +72,7 @@ None of this is used yet.
 | An API error under `-p` exits 1 with `is_error: true` while `subtype` stays `success` | tested |
 | `--session-id <uuid>` picks the id; reusing it without `--resume` fails | tested |
 | `--resume` keeps the id; `--fork-session` and `/clear` make a new one | tested, documented |
-| `--resume` finds a session from another directory and runs where it was launched | tested, documented. **Detachd must launch in the recorded directory** |
+| `--resume` from another directory | **depends on the version**: 2.1.358 finds the session and runs where it was launched; 2.1.207 fails with `No conversation found`. **Detachd must launch in the recorded directory** |
 | Two processes may resume one session at once; nothing locks it | tested; the docs warn that messages can be lost |
 | `claude agents --json` lists live sessions with `busy`, `idle` or `waiting` | tested; that it includes `-p` sessions is undocumented |
 | Under `-p`, a tool call needing approval is denied, and the run still exits 0 | tested, documented |
