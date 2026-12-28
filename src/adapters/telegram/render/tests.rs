@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::{Form, document::parse, plan, rich, text};
+use super::{Form, Payload, document::parse, plan, rich, text};
 use crate::messaging::Markdown;
 
 /// The renderers applied to a whole message, as the tests compare them.
@@ -685,4 +685,74 @@ fn the_test_message_is_one_message_in_every_format_and_shows_each_construct() {
         assert!(shown.contains(construct), "missing {construct}: {shown}");
     }
     assert!(plain(&source).contains("API  | ok"));
+}
+
+/// Every message of a notification in one form, joined as text. Each message is
+/// planned as delivery plans it, so a unit that does not fit fails here.
+fn all_text(source: &str, form: Form) -> String {
+    let planned = plan(&md(source));
+    let mut next = 0;
+    let mut joined = String::new();
+    while next < planned.unit_count() {
+        let chunk = planned
+            .chunk(next, form)
+            .expect("every unit fits every form alone");
+        assert!(chunk.units.end > next, "a message must make progress");
+        next = chunk.units.end;
+        match chunk.payload {
+            Payload::Html(body) | Payload::Plain(body) => joined.push_str(&body),
+            Payload::Rich(value) => joined.push_str(&value.to_string()),
+        }
+    }
+    joined
+}
+
+fn without_spaces(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[test]
+fn a_ten_thousand_level_blockquote_is_shown_as_its_text_without_loss() {
+    let source = format!("{} x", ">".repeat(10_000));
+    // Too deep to read as quotes, so the source is shown as written.
+    assert_eq!(
+        without_spaces(&all_text(&source, Form::Plain)),
+        without_spaces(&source)
+    );
+    assert!(!all_text(&source, Form::Rich).is_empty());
+    assert!(!all_text(&source, Form::Html).is_empty());
+}
+
+#[test]
+fn deep_lists_and_mixed_nesting_are_delivered_in_every_form() {
+    let sources = [
+        format!("{}x", "- ".repeat(10_000)),
+        format!("{}x", "> - ".repeat(3_000)),
+        format!("{}x", "1. ".repeat(10_000)),
+    ];
+    for source in &sources {
+        for form in [Form::Rich, Form::Html, Form::Plain] {
+            assert!(all_text(source, form).contains('x'), "{form:?}");
+        }
+    }
+}
+
+#[test]
+fn long_runs_of_emphasis_and_image_markers_keep_their_content() {
+    let emphasis = format!("{}x{}", "*".repeat(10_000), "*".repeat(10_000));
+    let images = format!("{}a{}", "![".repeat(3_000), "](a)".repeat(3_000));
+    for source in [&emphasis, &images] {
+        for form in [Form::Rich, Form::Html, Form::Plain] {
+            assert!(all_text(source, form).contains(['x', 'a']), "{form:?}");
+        }
+    }
+}
+
+#[test]
+fn quotes_nested_past_the_structure_limit_keep_their_text() {
+    // Deeper than the 16 levels kept as structure, but within the parser's limit.
+    let source = format!("{}deep text", "> ".repeat(40));
+    for form in [Form::Rich, Form::Html, Form::Plain] {
+        assert!(all_text(&source, form).contains("deep text"), "{form:?}");
+    }
 }

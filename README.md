@@ -59,8 +59,9 @@ at character boundaries, or shown as text, rather than refused. A message is
 refused only when the service cannot show it in any format.
 
 A message whose structure is nested deeper than 16 levels of quotes and lists
-is shown flat from that depth, with list numbers kept as text. The message
-itself is not refused.
+is shown flat from that depth, with list numbers kept as text. Input nested
+deeper than 64 levels is not read as structure at all: its lines are shown as
+written. Neither case refuses the message, and no text is dropped.
 
 Then check the setup and send one test message:
 

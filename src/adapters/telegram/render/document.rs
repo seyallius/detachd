@@ -62,9 +62,51 @@ pub(super) enum Inline {
     },
 }
 
+/// Deepest nesting of containers and spans that is read as structure. Deeper
+/// input is shown as its own text, so the recursive readers and the drop of the
+/// tree never see a deep structure.
+/// shortcut: a fixed depth, well above the 16 levels kept as structure; raise it
+/// only after a stack test at the new depth.
+const MAX_NESTING: usize = 64;
+
 pub(super) fn parse(markdown: &str) -> Vec<Block> {
+    if too_deep(markdown) {
+        return raw_lines(markdown);
+    }
     let mut events = Parser::new_ext(markdown, Options::ENABLE_TABLES).peekable();
     blocks(&mut events)
+}
+
+/// Whether the source nests deeper than `MAX_NESTING`. Counted from the event
+/// stream before any tree is built, so the check itself does not recurse.
+fn too_deep(markdown: &str) -> bool {
+    let mut depth = 0_usize;
+    for event in Parser::new_ext(markdown, Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(_) => {
+                depth += 1;
+                if depth > MAX_NESTING {
+                    return true;
+                }
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The source as text, one line per line. Used for input too deep to read as
+/// structure, so its content is shown as written rather than dropped.
+fn raw_lines(markdown: &str) -> Vec<Block> {
+    let mut inlines = Vec::new();
+    for (index, line) in markdown.lines().enumerate() {
+        if index > 0 {
+            inlines.push(Inline::Break);
+        }
+        inlines.push(Inline::Text(line.to_owned()));
+    }
+    vec![Block::Paragraph(inlines)]
 }
 
 /// Reads block events up to the end of the enclosing container, or to the end of
