@@ -5,9 +5,6 @@
 
 use serde::Deserialize;
 
-/// Telegram's public Bot API.
-const OFFICIAL: &str = "https://api.telegram.org";
-
 /// Why an API address was refused. Messages never repeat the address, since it
 /// may contain credentials.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -37,12 +34,6 @@ pub enum EndpointError {
 pub struct ApiEndpoint(String);
 
 impl ApiEndpoint {
-    /// Telegram's own endpoint.
-    pub fn official() -> Self {
-        // Built directly: this constant satisfies every rule that `try_from` checks.
-        Self(OFFICIAL.to_owned())
-    }
-
     /// The normalized address, without a trailing slash.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -165,9 +156,8 @@ pub enum Format {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramSettings {
-    /// Defaults to Telegram's own endpoint. A Telegram-compatible service is
-    /// set explicitly, never guessed.
-    #[serde(default = "ApiEndpoint::official")]
+    /// Required, with no default. A default would send a Telegram-compatible
+    /// service's token to Telegram's own servers if the line were left out.
     pub api_url: ApiEndpoint,
     /// Required: the owner's private chat.
     pub chat_id: ChatId,
@@ -184,14 +174,9 @@ mod tests {
     }
 
     #[test]
-    fn the_official_endpoint_is_valid() {
-        assert_eq!(ApiEndpoint::official().as_str(), "https://api.telegram.org");
-        assert!(endpoint(OFFICIAL).is_ok());
-    }
-
-    #[test]
     fn accepts_https_prefixes_and_loopback_for_testing() {
         for (given, kept) in [
+            ("https://api.telegram.org", "https://api.telegram.org"),
             ("https://rasagram.example", "https://rasagram.example"),
             ("https://rasagram.example/", "https://rasagram.example"),
             ("https://rasagram.example:8443/api/", "https://rasagram.example:8443/api"),

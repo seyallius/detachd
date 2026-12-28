@@ -100,9 +100,12 @@ mod tests {
     }
 
     #[test]
-    fn telegram_needs_only_a_private_chat_and_takes_safe_defaults() {
-        let config = load_text("[telegram]\nchat_id = 42\n").1.unwrap();
-        let telegram = config.telegram.unwrap();
+    fn telegram_defaults_only_the_format() {
+        let text = r#"[telegram]
+api_url = "https://api.telegram.org"
+chat_id = 42
+"#;
+        let telegram = load_text(text).1.unwrap().telegram.unwrap();
         assert_eq!(telegram.api_url.as_str(), "https://api.telegram.org");
         assert_eq!(telegram.chat_id.get(), 42);
         assert_eq!(telegram.format, Format::Auto);
@@ -123,21 +126,26 @@ format = "html"
     #[test]
     fn telegram_formats_are_closed() {
         for format in ["auto", "rich", "html", "plain"] {
-            let text = format!("[telegram]\nchat_id = 42\nformat = \"{format}\"\n");
+            let text = format!(
+                "[telegram]\napi_url = \"https://api.telegram.org\"\nchat_id = 42\nformat = \"{format}\"\n"
+            );
             assert!(load_text(&text).1.is_ok(), "{format}");
         }
-        assert!(load_text("[telegram]\nchat_id = 42\nformat = \"markdown\"\n").1.is_err());
+        let bad = "[telegram]\napi_url = \"https://api.telegram.org\"\nchat_id = 42\nformat = \"markdown\"\n";
+        assert!(load_text(bad).1.is_err());
     }
 
     #[test]
     fn telegram_rejects_missing_group_and_unsafe_values() {
         for text in [
             "[telegram]\n",
-            "[telegram]\nchat_id = 0\n",
-            "[telegram]\nchat_id = -1001234\n",
-            "[telegram]\nchat_id = 42\napi_url = \"https://user:pw@host\"\n",
-            "[telegram]\nchat_id = 42\napi_url = \"http://host\"\n",
-            "[telegram]\nchat_id = 42\ntoken = \"123:abc\"\n",
+            "[telegram]\nchat_id = 42\n",
+            "[telegram]\napi_url = \"https://api.telegram.org\"\n",
+            "[telegram]\napi_url = \"https://api.telegram.org\"\nchat_id = 0\n",
+            "[telegram]\napi_url = \"https://api.telegram.org\"\nchat_id = -1001234\n",
+            "[telegram]\napi_url = \"https://user:pw@host\"\nchat_id = 42\n",
+            "[telegram]\napi_url = \"http://host\"\nchat_id = 42\n",
+            "[telegram]\napi_url = \"https://api.telegram.org\"\nchat_id = 42\ntoken = \"123:abc\"\n",
         ] {
             assert!(load_text(text).1.is_err(), "{text}");
         }
