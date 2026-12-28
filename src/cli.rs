@@ -1,13 +1,26 @@
 //! Command-line interface: argument definitions and command implementations.
 
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use crate::adapters::claude::discovery;
+use crate::adapters::claude::hook::{PayloadError, completed_turn};
+use crate::adapters::claude::settings::{self, HookState, SettingsError};
 use crate::adapters::persistence::{Database, DatabaseError};
+use crate::domain::{AgentKind, ProjectName};
+use crate::ipc::{self, CallError, ProjectInfo, ProjectRequest, Reply, SessionInfo};
 use crate::logging::LogLevel;
-use crate::paths::Paths;
+use crate::paths::{Paths, PathsError, own_uid};
+use crate::service::with_causes;
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest an agent is kept waiting for the daemon.
+const HOOK_TIMEOUT: Duration = Duration::from_secs(3);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Local-first remote companion for terminal AI coding agents.
 #[derive(Debug, Parser)]
@@ -38,6 +51,64 @@ pub enum Command {
     /// Manage the systemd user service.
     #[command(subcommand)]
     Service(ServiceCommand),
+    /// Manage the directories authorized for remote work (needs the daemon).
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Show the agent sessions Detachd has discovered (needs the daemon).
+    #[command(subcommand)]
+    Session(SessionCommand),
+    /// Manage the Claude Code hook that reports sessions.
+    #[command(subcommand)]
+    Hooks(HooksCommand),
+    /// Run by an agent's hook; reads the event from standard input.
+    #[command(hide = true)]
+    Hook { agent: AgentKind },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCommand {
+    /// List the most recently discovered sessions.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HooksCommand {
+    /// Add the hook to the Claude Code user settings (safe to repeat).
+    Install,
+    /// Take it out again, leaving everything else.
+    Remove,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    /// Register a directory.
+    Add {
+        /// Defaults to the current directory.
+        path: Option<PathBuf>,
+        /// Defaults to the directory's name.
+        #[arg(long)]
+        name: Option<ProjectName>,
+    },
+    /// List registered projects.
+    List,
+    /// Show one project.
+    Info { name: ProjectName },
+    /// Show which project, if any, owns a directory.
+    Which {
+        /// Defaults to the current directory.
+        path: Option<PathBuf>,
+    },
+    /// Change a project's name.
+    Rename {
+        name: ProjectName,
+        new_name: ProjectName,
+    },
+    /// Allow remote work in a project again.
+    Enable { name: ProjectName },
+    /// Forbid remote work in a project without unregistering it.
+    Disable { name: ProjectName },
+    /// Unregister a project; its files are not touched.
+    Remove { name: ProjectName },
 }
 
 #[derive(Debug, Subcommand)]
@@ -63,6 +134,317 @@ impl Command {
             Self::Start | Self::Restart | Self::Service(ServiceCommand::Install)
         )
     }
+}
+
+/// Failure of a command that asks the daemon for something.
+#[derive(Debug, thiserror::Error)]
+pub enum RequestError {
+    #[error(transparent)]
+    Paths(#[from] PathsError),
+    #[error("cannot resolve the path {}", .path.display())]
+    Path { path: PathBuf, source: io::Error },
+    #[error("the daemon is not running; run `detachd start` (or `detachd run`) first")]
+    NotRunning,
+    #[error(transparent)]
+    Daemon(CallError),
+    #[error("{0}")]
+    Refused(String),
+    #[error("cannot write output")]
+    Output(#[from] io::Error),
+}
+
+/// Sends `request` to the running daemon. An error reply becomes an error.
+fn ask(paths: &Paths, request: ipc::Command, timeout: Duration) -> Result<Reply, RequestError> {
+    let socket = paths.socket_file()?;
+    let reply = ipc::call(&socket, request, timeout).map_err(|error| match error {
+        CallError::NotRunning { .. } => RequestError::NotRunning,
+        other => RequestError::Daemon(other),
+    })?;
+    match reply {
+        // What a daemon from before this request replies.
+        Reply::Error(message) if message == "malformed message" => Err(RequestError::Refused(
+            "the running daemon is older than this command and does not support it; restart it \
+             with `detachd restart`, or `detachd stop` it and start it again"
+                .to_owned(),
+        )),
+        Reply::Error(message) => Err(RequestError::Refused(message)),
+        reply => Ok(reply),
+    }
+}
+
+fn unexpected_reply() -> RequestError {
+    RequestError::Refused("unexpected reply".to_owned())
+}
+
+/// Asks the running daemon to carry out `command` and reports the outcome.
+///
+/// A timeout does not mean nothing happened: check with `project list`.
+pub fn project(
+    paths: &Paths,
+    command: ProjectCommand,
+    out: &mut impl Write,
+) -> Result<(), RequestError> {
+    let dir = |path: Option<PathBuf>| {
+        // Only this process knows what a relative path is relative to.
+        let path = path.unwrap_or_else(|| ".".into());
+        match std::path::absolute(&path) {
+            Ok(absolute) => Ok(absolute.into_os_string()),
+            Err(source) => Err(RequestError::Path { path, source }),
+        }
+    };
+    let text = |name: &ProjectName| name.as_str().to_owned();
+    let (request, action) = match command {
+        ProjectCommand::Add { path, name } => (
+            ProjectRequest::Add {
+                path: dir(path)?,
+                name: name.as_ref().map(text),
+            },
+            Action::Added,
+        ),
+        ProjectCommand::List => (ProjectRequest::List, Action::List),
+        ProjectCommand::Info { name } => (ProjectRequest::Info { name: text(&name) }, Action::Info),
+        ProjectCommand::Which { path } => {
+            let path = dir(path)?;
+            (
+                ProjectRequest::Which { path: path.clone() },
+                Action::Which(path.into()),
+            )
+        }
+        ProjectCommand::Rename { name, new_name } => (
+            ProjectRequest::Rename {
+                name: text(&name),
+                new_name: text(&new_name),
+            },
+            Action::Renamed,
+        ),
+        ProjectCommand::Enable { name } => set_enabled(text(&name), true),
+        ProjectCommand::Disable { name } => set_enabled(text(&name), false),
+        ProjectCommand::Remove { name } => (
+            ProjectRequest::Remove { name: text(&name) },
+            Action::Removed,
+        ),
+    };
+
+    match ask(paths, ipc::Command::Project(request), CALL_TIMEOUT)? {
+        Reply::Projects(projects) => Ok(report(&action, &projects, out)?),
+        _ => Err(unexpected_reply()),
+    }
+}
+
+/// Prints the most recently discovered sessions.
+pub fn sessions(
+    paths: &Paths,
+    command: SessionCommand,
+    out: &mut impl Write,
+) -> Result<(), RequestError> {
+    let SessionCommand::List = command;
+    match ask(paths, ipc::Command::Sessions, CALL_TIMEOUT)? {
+        Reply::Sessions { newest, total } => Ok(report_sessions(&newest, total, out)?),
+        _ => Err(unexpected_reply()),
+    }
+}
+
+fn report_sessions(newest: &[SessionInfo], total: u64, out: &mut impl Write) -> io::Result<()> {
+    if newest.is_empty() {
+        return writeln!(
+            out,
+            "No sessions yet. One appears after a turn in an enabled project, once \
+             `detachd hooks install` has run."
+        );
+    }
+    for session in newest {
+        writeln!(
+            out,
+            "{}  {}  {}:{}  {}",
+            session.id,
+            session.project,
+            session.agent,
+            session.native_id,
+            Path::new(&session.working_dir).display()
+        )?;
+    }
+    if total > newest.len() as u64 {
+        writeln!(out, "Showing the newest {} of {total}.", newest.len())?;
+    }
+    Ok(())
+}
+
+/// Failure of `detachd hook`.
+#[derive(Debug, thiserror::Error)]
+pub enum HookError {
+    #[error(transparent)]
+    Payload(#[from] PayloadError),
+    #[error(transparent)]
+    Request(#[from] RequestError),
+}
+
+/// Passes an agent's hook event, read from `input`, on to the daemon.
+///
+/// Writes nothing on standard output, which the agent would interpret. A daemon
+/// that is not running is not an error: the next turn reports the session again.
+pub fn hook(
+    paths: &Paths,
+    agent: AgentKind,
+    input: impl Read,
+    project_dir: Option<OsString>,
+) -> Result<(), HookError> {
+    let turn = match agent {
+        AgentKind::Claude => completed_turn(input, project_dir)?,
+    };
+    let Some(turn) = turn else {
+        return Ok(());
+    };
+    match ask(paths, ipc::Command::TurnCompleted(turn), HOOK_TIMEOUT) {
+        Ok(_) | Err(RequestError::NotRunning) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Failure of a `detachd hooks` command.
+#[derive(Debug, thiserror::Error)]
+pub enum HooksError {
+    #[error("refusing to install hooks as root; run this as your normal user, without sudo")]
+    Root,
+    #[error("cannot determine the current user")]
+    Identity(#[source] io::Error),
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
+    #[error("cannot write output")]
+    Output(#[from] io::Error),
+}
+
+/// Installs or removes the hook in the settings of the environment `env` reads.
+pub fn hooks(
+    command: HooksCommand,
+    env: impl Fn(&str) -> Option<OsString>,
+    executable: &Path,
+    out: &mut impl Write,
+) -> Result<(), HooksError> {
+    let file = settings::user_settings_file(&env)?;
+    let shown = file.display();
+    match command {
+        HooksCommand::Install => {
+            if own_uid().map_err(HooksError::Identity)? == 0 {
+                return Err(HooksError::Root);
+            }
+            let report = settings::install(&file, executable)?;
+            if report.state == HookState::Installed {
+                writeln!(out, "The Claude Code hook is already installed in {shown}.")?;
+            } else {
+                writeln!(out, "Installed the Claude Code hook in {shown}.")?;
+            }
+            if report.hooks_disabled {
+                writeln!(
+                    out,
+                    "Warning: that file sets `disableAllHooks`, so it will not run."
+                )?;
+            }
+            report_claude(&env, out)?;
+        }
+        HooksCommand::Remove => {
+            if settings::remove(&file)? {
+                writeln!(out, "Removed the Claude Code hook from {shown}.")?;
+            } else {
+                writeln!(out, "There is no Detachd hook in {shown}.")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The part of `detachd status` about Claude Code. Problems are reported in the
+/// output rather than failing the command.
+pub fn claude_status(
+    env: impl Fn(&str) -> Option<OsString>,
+    executable: &Path,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let found = settings::user_settings_file(&env).and_then(|file| {
+        let report = settings::inspect(&file, executable)?;
+        Ok((file, report))
+    });
+    match found {
+        Ok((file, report)) => {
+            let state = match report.state {
+                HookState::Installed if report.hooks_disabled => {
+                    "installed, but `disableAllHooks` is set"
+                }
+                HookState::Installed => "installed",
+                HookState::Outdated => "out of date; run `detachd hooks install`",
+                HookState::NotInstalled => "not installed; run `detachd hooks install`",
+            };
+            writeln!(out, "Hooks:    {state} ({})", file.display())?;
+        }
+        Err(error) => writeln!(out, "Hooks:    unknown: {}", with_causes(&error))?,
+    }
+    report_claude(env, out)
+}
+
+fn report_claude(env: impl Fn(&str) -> Option<OsString>, out: &mut impl Write) -> io::Result<()> {
+    match discovery::discover(env("PATH").as_deref(), VERSION_TIMEOUT) {
+        Ok(found) => writeln!(
+            out,
+            "Claude:   {} ({})",
+            found.version,
+            found.path.display()
+        ),
+        Err(error) => writeln!(out, "Claude:   {}", with_causes(&error)),
+    }
+}
+
+/// How to describe the projects in a reply.
+enum Action {
+    Added,
+    List,
+    Info,
+    Which(PathBuf),
+    Renamed,
+    Enabled,
+    Removed,
+}
+
+fn set_enabled(name: String, enabled: bool) -> (ProjectRequest, Action) {
+    let request = ProjectRequest::SetEnabled { name, enabled };
+    (request, Action::Enabled)
+}
+
+fn report(action: &Action, projects: &[ProjectInfo], out: &mut impl Write) -> io::Result<()> {
+    if projects.is_empty() {
+        return match action {
+            Action::Which(dir) => {
+                writeln!(out, "{} is not in a registered project.", dir.display())
+            }
+            _ => writeln!(out, "No projects. Add one with `detachd project add`."),
+        };
+    }
+    for project in projects {
+        let name = &project.name;
+        let path = Path::new(&project.path).display();
+        let state = if project.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let missing = if project.available {
+            ""
+        } else {
+            ", unavailable"
+        };
+        match action {
+            Action::Added => writeln!(out, "Added project {name}: {path}")?,
+            Action::List => writeln!(out, "{name}  {state}{missing}  {path}")?,
+            Action::Info => writeln!(out, "Name:  {name}\nPath:  {path}\nState: {state}{missing}")?,
+            Action::Which(dir) => writeln!(
+                out,
+                "{} belongs to project {name} ({state}{missing}): {path}",
+                dir.display()
+            )?,
+            Action::Renamed => writeln!(out, "Renamed to {name}.")?,
+            Action::Enabled => writeln!(out, "Project {name} is {state}{missing}.")?,
+            Action::Removed => writeln!(out, "Removed project {name}. Its files were kept.")?,
+        }
+    }
+    Ok(())
 }
 
 /// Failure of `detachd init`.
@@ -108,6 +490,8 @@ pub fn init(paths: &Paths, out: &mut impl Write) -> Result<(), InitError> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
     use std::path::Path;
 
     use super::*;
@@ -151,6 +535,62 @@ mod tests {
     fn rejects_an_invalid_level_and_a_missing_command() {
         assert!(parse(&["detachd", "--log-level", "loud", "init"]).is_err());
         assert!(parse(&["detachd"]).is_err());
+    }
+
+    #[test]
+    fn project_names_are_checked_while_parsing() {
+        assert!(parse(&["detachd", "project", "disable", "my-app"]).is_ok());
+        assert!(parse(&["detachd", "project", "add", "/x", "--name", "a b"]).is_err());
+        assert!(parse(&["detachd", "project", "remove", "../x"]).is_err());
+    }
+
+    #[test]
+    fn which_reports_an_unregistered_directory() {
+        let mut out = Vec::new();
+
+        report(&Action::Which("/x".into()), &[], &mut out).unwrap();
+
+        assert_eq!(out, b"/x is not in a registered project.\n");
+    }
+
+    #[test]
+    fn an_older_daemon_is_answered_with_how_to_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = OsString::from(dir.path());
+        let paths = Paths::resolve(|_| Some(base.clone())).unwrap();
+        std::fs::create_dir(paths.runtime_dir().unwrap()).unwrap();
+        let listener = UnixListener::bind(paths.socket_file().unwrap()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut request = vec![0; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut request).unwrap();
+            // Byte for byte what a Milestone 2 daemon answers to `project`.
+            let reply = br#"{"version":1,"reply":{"error":"malformed message"}}"#;
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(reply).unwrap();
+        });
+
+        let result = project(&paths, ProjectCommand::List, &mut Vec::new());
+
+        server.join().unwrap();
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("`detachd restart`"), "{message}");
+        assert!(message.contains("`detachd stop`"), "{message}");
+    }
+
+    #[test]
+    fn project_commands_need_a_running_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = OsString::from(dir.path());
+        let paths = Paths::resolve(|_| Some(base.clone())).unwrap();
+
+        let result = project(&paths, ProjectCommand::List, &mut Vec::new());
+
+        assert!(matches!(result, Err(RequestError::NotRunning)));
     }
 
     #[test]

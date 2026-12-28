@@ -15,3 +15,37 @@ detachd status
 detachd stop
 detachd service remove    # keeps configuration and data
 ```
+
+## Projects
+
+Remote work is only ever allowed inside directories you register. A subdirectory
+belongs to its most specific registered ancestor. These commands need a running
+daemon. A directory that does not answer within 2 seconds, such as one on a dead
+network mount, is shown as unavailable.
+
+```sh
+detachd project add [path] [--name <name>]   # defaults to the current directory
+detachd project list
+detachd project info <name>
+detachd project which [path]                 # which project owns a directory
+detachd project rename <name> <new-name>
+detachd project disable <name>
+detachd project enable <name>
+detachd project remove <name>                # keeps the files
+```
+
+## Claude Code
+
+Detachd learns about your sessions from a hook it adds to your Claude Code user
+settings, leaving everything else there as it was. A session is recorded after
+a turn, if it was started inside an enabled project.
+
+```sh
+detachd hooks install     # safe to repeat; run again if detachd moves
+detachd status            # hook state and the Claude Code found on PATH
+detachd session list      # the most recently discovered sessions
+detachd hooks remove
+```
+
+Remove the hook before deleting the `detachd` executable. See
+[Claude Code integration](docs/claude-code.md) for what is and is not verified.

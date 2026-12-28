@@ -1,6 +1,6 @@
 # Detachd — Architecture
 
-Status: approved architectural direction; the project is under development. Milestones 1 (foundation) and 2 (daemon and local communication) are implemented and verified. Everything beyond them is intended design, not yet implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
+Status: approved architectural direction; the project is under development. Milestones 1 (foundation), 2 (daemon and local communication) and 3 (project and agent integration) are implemented and verified, the Claude Code integration against a mock model API only. Everything else is intended design, not yet implemented or validated. See [Specification](SPECIFICATION.md) and [Roadmap](ROADMAP.md).
 
 ## 1. Architectural approach
 
@@ -52,15 +52,25 @@ Conceptual relationships only; exact schema is deferred. Use stable identifiers 
 
 ## 3. Process architecture and IPC
 
-The same binary supports daemon, CLI and hook invocations. The daemon owns normal runtime state mutations. CLI and hook invocations communicate via a Unix domain socket under the user's runtime directory. No TCP listener or HTTP server is needed. Use length-prefixed JSON for v1. Protect the socket and validate requests; frame size limits, protocol versioning, peer identity checks and timeout behavior are proposed implementation safeguards. Installation, setup and recovery must work without a running daemon. Define durable hook buffering or explicit failure behavior before relying on hook delivery.
+The same binary supports daemon, CLI and hook invocations. The daemon owns normal runtime state mutations. CLI and hook invocations communicate via a Unix domain socket under the user's runtime directory. No TCP listener or HTTP server is needed. Use length-prefixed JSON for v1. Protect the socket and validate requests; frame size limits, protocol versioning, peer identity checks and timeout behavior are proposed implementation safeguards. Installation, setup and recovery must work without a running daemon. Hook events are not buffered yet; define that or an explicit failure behavior before relying on delivery.
 
 Systemd user service supervises the daemon; foreground operation is independent. Enforce single instance even outside systemd. On shutdown stop accepting new work and coordinate running subprocesses, persistence and delivery. Exact drain/termination policy is open. Privileged executable replacement/removal must be narrowly scoped and authorized; never elevate the daemon.
+
+Implemented in Milestone 3:
+
+- `detachd project ...` commands go to the daemon over IPC and need it running; there is no direct database path. This is narrower than "maintenance works without a daemon", which covers installation, setup and recovery.
+- The client only makes paths absolute. The daemon canonicalizes them, checks for a readable directory and validates names. Stored paths are canonical; one that no longer resolves to itself is shown as unavailable.
+- Project directories are checked on Tokio's blocking pool, never on the database thread, at most 16 at a time and with a 2 s wait per round. A check cannot be cancelled: after the wait the request carries on (the project reads as unavailable, or `add` and `which` fail having changed nothing) while the thread stays busy until the kernel returns. Sixteen stuck checks, from repeated requests or one `list` with that many projects on a dead mount, use up the limit: until it answers, healthy projects can read as unavailable and `add` and `which` fail even for healthy directories. Database work is unaffected.
+- The daemon leaves its runtime without waiting for such checks. This does not make shutdown bounded: the database thread is still joined without a limit, and a thread in uninterruptible kernel I/O can delay process exit.
+- A directory is owned by its deepest registered ancestor, matched by path component. A disabled owner does not fall back to an enabled parent.
+- The IPC additions are the `project`, `turn_completed` and `sessions` requests with their replies; the protocol version is unchanged. A reply that exceeds one frame is reported as an error.
+- `detachd hook claude` turns a `Stop` payload into an agent-neutral completed turn; only `adapters/claude/` knows Claude's shapes. The daemon authorizes the session's starting directory, ignores it while the agent is in a disabled project, and records it in one database job. Details and evidence: [Claude Code integration](claude-code.md).
 
 Implemented in Milestone 2:
 
 - `detachd run` is the foreground daemon on a current-thread Tokio runtime. Exclusive `flock`s on `$XDG_RUNTIME_DIR/detachd/socket.lock` and `<data dir>/database.lock` enforce one instance per socket and database; the files are never deleted. A second instance exits with code 75.
 - The socket is `$XDG_RUNTIME_DIR/detachd/daemon.sock` (directory `0700`, socket `0600`); `XDG_RUNTIME_DIR` is required, with no fallback; it must already be a directory owned by the user, and is never created. A dead socket is replaced; anything else at that path is left alone. Peers must have the daemon's UID.
-- One request and one response per connection, each a big-endian `u32` length plus at most 64 KiB of JSON carrying a protocol version. Requests are `status` and `stop`. At most 32 connections, each bounded to 5 s.
+- One request and one response per connection, each a big-endian `u32` length plus at most 64 KiB of JSON carrying a protocol version. Requests were `status` and `stop` (Milestone 3 adds those listed above). At most 32 connections, each bounded to 5 s.
 - SIGTERM, SIGINT or a `stop` request stops accepting, drains connections for up to 5 s, then removes the socket. The CLI client is synchronous.
 - `detachd service install|remove` manages `$XDG_CONFIG_HOME/systemd/user/detachd.service`, pinning the installing shell's XDG config and data directories. Only a unit carrying Detachd's marker is replaced or removed. `start` and `restart` confirm readiness over IPC; `stop` also stops a foreground daemon. Lingering is explained, never changed.
 - The daemon refuses to run with effective UID 0, before touching anything, and so do `service install`, `start` and `restart`. The root check does not block `status`, `stop` or `service remove`, though `status` and `stop` still need a runtime directory owned by the caller. There is no override.
@@ -80,7 +90,7 @@ stateDiagram-v2
     Running --> Uncertain
 ```
 
-Execution state and notification delivery state are separate. Persist accepted prompts and their mapping atomically where applicable. Claim queued work without allowing two active managed executions for one session. After an uncertain crash do not automatically replay the running prompt. Proposed safety rule: hold subsequent work for that session until it is safe to resume; define reconciliation and owner controls during implementation. Cancellation is not rollback of agent side effects. Native CLI concurrency detection is unresolved; verify available hooks and session behavior before claiming safety against concurrent native use.
+Execution state and notification delivery state are separate. Persist accepted prompts and their mapping atomically where applicable. Claim queued work without allowing two active managed executions for one session. After an uncertain crash do not automatically replay the running prompt. Proposed safety rule: hold subsequent work for that session until it is safe to resume; define reconciliation and owner controls during implementation. Cancellation is not rollback of agent side effects. Native CLI concurrency detection is unresolved: nothing locks a session, and the one activity signal found is not yet proven ([findings](claude-code.md#unresolved)). Settle it, and unattended permissions, before enabling remote execution.
 
 ## 5. Integration ports
 
@@ -90,7 +100,9 @@ Execution state and notification delivery state are separate. Persist accepted p
 | MessagingProvider | Receive updates, send responses, acknowledge requests, expose provider capabilities. |
 | ServiceManager | Register/start/stop/inspect/remove OS service. |
 
-`ServiceManager` is not yet a trait: `adapters/systemd.rs` is the only implementation and callers use it directly, with `systemctl` injected for tests. Introduce the trait with a second service manager. Persistence has a clear boundary without requiring a repository trait for every table. Compile-time adapters are sufficient. Keep provider formatting and native agent event shapes outside core policy. Adding Codex or Discord should mostly involve adapters; streaming, workspace registration and new platform capabilities may legitimately change core contracts.
+Neither `AgentAdapter` nor `ServiceManager` is a trait yet. `adapters/claude/` is the only agent and is called directly; the boundary is the agent-neutral message it produces.
+
+`adapters/systemd.rs` is the only service manager and callers use it directly, with `systemctl` injected for tests. Introduce each trait with a second implementation. Persistence has a clear boundary without requiring a repository trait for every table. Compile-time adapters are sufficient. Keep provider formatting and native agent event shapes outside core policy. Adding Codex or Discord should mostly involve adapters; streaming, workspace registration and new platform capabilities may legitimately change core contracts.
 
 ## 6. Storage and recovery
 
@@ -106,9 +118,9 @@ Implemented so far (Milestone 1):
 
 - Locations follow XDG: configuration `$XDG_CONFIG_HOME/detachd/config.toml` (optional; absent means defaults, unknown keys are rejected), state in `$XDG_DATA_HOME/detachd/` (directory `0700`, `detachd.db` `0600`; WAL sidecar files inherit the file mode).
 - Migrations are `migrations/NNNN_*.sql`, embedded at build time and tracked in `PRAGMA user_version`. Each runs in one immediate transaction together with its version bump, so concurrent processes cannot double-apply. A database from a newer build is refused. Shipped migrations are append-only.
-- Migration `0001` creates the four ER entities and enforces identity invariants in the schema: native session ids unique per agent, one session per `(provider instance, conversation, message)`, at most one `running` execution per session, FIFO `sequence`, case-insensitive unique project names, `RESTRICT` foreign keys, and paths stored as `BLOB` so non-UTF-8 paths are preserved. Removal semantics for projects with sessions are deferred to Milestone 3.
+- Migration `0001` creates the four ER entities and enforces identity invariants in the schema: native session ids unique per agent, one session per `(provider instance, conversation, message)`, at most one `running` execution per session, FIFO `sequence`, case-insensitive unique project names, `RESTRICT` foreign keys, and paths stored as `BLOB` so non-UTF-8 paths are preserved. Removal of projects with sessions was left to Milestone 3 (below).
 - Connections enable WAL (verified after setting it), foreign keys and a busy timeout; `synchronous` keeps SQLite's default (`FULL`) so a committed acceptance survives power loss.
-- The daemon opens and migrates the database before serving and issues no further queries yet, so the dedicated database worker is deferred to Milestone 3, its first async consumer.
+- The daemon opens and migrates the database before serving. Since Milestone 3 it then hands it to one dedicated thread that runs queued database jobs in order, and nothing that touches project directories. Removing a project that has sessions is refused; disabling it remains available.
 
 ## 7. Project layout
 
@@ -136,7 +148,7 @@ detachd/
   migrations/
 ```
 
-Illustrative layout; create modules when needed, not empty scaffolding. Follow existing repository conventions once established. Established so far: `src/{cli,config,daemon,ipc,logging,paths,service}.rs`, `src/domain/`, `src/adapters/persistence/`, `src/adapters/systemd.rs`, `migrations/` and integration tests in `tests/`; `config` and `platform` grow into directories when they have more than one concern.
+Illustrative layout; create modules when needed, not empty scaffolding. Follow existing repository conventions once established. Established so far: `src/{cli,config,daemon,ipc,logging,paths,projects,service,sessions}.rs`, `src/domain/`, `src/adapters/{claude,persistence}/`, `src/adapters/systemd.rs`, `migrations/` and integration tests in `tests/`; `config` and `platform` grow into directories when they have more than one concern.
 
 ## 8. Candidate dependencies
 
@@ -167,7 +179,7 @@ Use XDG paths, restrictive file/socket permissions, authenticated messaging owne
 |---|---|
 | Native session concurrency | Real Claude lifecycle events and behavior during local/headless overlap. |
 | Headless permissions | Safe unattended behavior without bypassing native permissions. |
-| Hook delivery | Failure behavior, deduplication and offline durability. |
+| Hook delivery | Offline durability and duplicate notifications. Settled in Milestone 3: a failing hook never blocks Claude, and repeated events keep one session record. |
 | Telegram compatibility | Supported update types, message limits, chat identity and formatting. |
 | IPC | Framing, limits, authentication, versioning and shutdown tests. |
 | Persistence | Transaction boundaries, crash recovery, migrations and uncertain outcomes. |

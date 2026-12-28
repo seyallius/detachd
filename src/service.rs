@@ -155,7 +155,7 @@ fn report_service(
 }
 
 /// An error with the chain of causes that its `Display` leaves out.
-fn with_causes(error: &dyn Error) -> String {
+pub(crate) fn with_causes(error: &dyn Error) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(next) = cause {
@@ -229,7 +229,9 @@ pub fn stop(paths: &Paths, systemd: &Systemd, out: &mut impl Write) -> Result<()
     match ipc::call(&socket, Command::Stop, CALL_TIMEOUT) {
         Ok(Reply::Stopping) => {}
         Ok(Reply::Error(message)) => return Err(LifecycleError::Refused(message)),
-        Ok(Reply::Status(_)) => return Err(LifecycleError::Refused("unexpected reply".into())),
+        Ok(_) => {
+            return Err(LifecycleError::Refused("unexpected reply".into()));
+        }
         Err(CallError::NotRunning { .. }) => {
             let outcome = if service { "stopped" } else { "is not running" };
             writeln!(out, "The daemon {outcome}.")?;
@@ -266,7 +268,7 @@ fn query(socket: &Path) -> Result<Status, LifecycleError> {
     match ipc::call(socket, Command::Status, CALL_TIMEOUT)? {
         Reply::Status(status) => Ok(status),
         Reply::Error(message) => Err(LifecycleError::Refused(message)),
-        Reply::Stopping => Err(LifecycleError::Refused("unexpected reply".into())),
+        _ => Err(LifecycleError::Refused("unexpected reply".into())),
     }
 }
 

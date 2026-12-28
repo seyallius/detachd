@@ -133,3 +133,59 @@ fn a_killed_daemon_can_be_started_again() {
 
     assert!(restarted.signal("-TERM").success());
 }
+
+#[test]
+fn a_relative_path_is_resolved_where_the_command_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(root.path());
+    let app = root.path().canonicalize().unwrap().join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    let project = |dir: &Path, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_detachd"))
+            .arg("project")
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("HOME", root.path())
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let added = project(&app, &["add"]);
+    assert_eq!(added, format!("Added project app: {}\n", app.display()));
+
+    let owner = project(&app.join("src"), &["which"]);
+    assert!(
+        owner.contains("belongs to project app (enabled)"),
+        "{owner}"
+    );
+
+    project(&app, &["disable", "APP"]);
+    let listed = project(&app, &["list"]);
+    assert_eq!(listed, format!("app  disabled  {}\n", app.display()));
+
+    project(&app, &["remove", "app"]);
+    assert!(project(&app, &["list"]).starts_with("No projects."));
+    assert!(app.is_dir());
+}
+
+#[test]
+fn a_refused_project_command_fails_with_the_reason() {
+    let root = tempfile::tempdir().unwrap();
+    let _daemon = Daemon::start(root.path());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_detachd"))
+        .args(["project", "info", "nothing"])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("XDG_RUNTIME_DIR", root.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no project is named `nothing`"), "{stderr}");
+}
