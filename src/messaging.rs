@@ -75,8 +75,15 @@ pub enum DeliveryError {
 
 /// Sends messages to conversations of one provider instance.
 ///
-/// Compile-time adapters only: each provider is a concrete type, so the trait is
-/// not used as a trait object.
+/// One notification can become several provider messages, for example when a
+/// long reply is split. Each `send` covers exactly one provider message, and the
+/// caller tracks delivery and the message mapping of each one separately:
+/// success for one part says nothing about the others.
+///
+/// The method returns `impl Future`, so the trait is not dyn-compatible and a
+/// `dyn MessagingProvider` cannot be built. Adapters are chosen at compile time,
+/// through a type parameter. A provider chosen at run time would need a boxed
+/// future wrapper, which should be added then, not now.
 pub trait MessagingProvider: Send + Sync {
     /// Identifies the instance: a different endpoint or bot is a different one.
     fn instance(&self) -> &ProviderInstanceId;
@@ -93,6 +100,61 @@ pub trait MessagingProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Accepts messages of up to ten bytes, like a provider with a small limit.
+    struct Fake {
+        instance: ProviderInstanceId,
+    }
+
+    impl MessagingProvider for Fake {
+        fn instance(&self) -> &ProviderInstanceId {
+            &self.instance
+        }
+
+        async fn send(
+            &self,
+            _conversation: &ConversationId,
+            content: &Markdown,
+        ) -> Result<Delivered, DeliveryError> {
+            if content.as_str().len() <= 10 {
+                Ok(Delivered {
+                    message_id: MessageId::new("1").unwrap(),
+                })
+            } else {
+                Err(DeliveryError::Formatting {
+                    reason: "too long".to_owned(),
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generic_caller_sends_through_a_provider_on_another_task() {
+        async fn deliver<P: MessagingProvider>(
+            provider: &P,
+            text: &str,
+        ) -> Result<Delivered, DeliveryError> {
+            let conversation = ConversationId::new("42").unwrap();
+            provider.send(&conversation, &Markdown::new(text).unwrap()).await
+        }
+        let fake = Fake {
+            instance: ProviderInstanceId::new("fake:1").unwrap(),
+        };
+        assert_eq!(fake.instance().as_str(), "fake:1");
+
+        // Spawning requires the returned future to be Send.
+        let (short, long) = tokio::spawn(async move {
+            (
+                deliver(&fake, "short").await,
+                deliver(&fake, "a much longer text").await,
+            )
+        })
+        .await
+        .unwrap();
+
+        assert!(short.is_ok());
+        assert!(matches!(long, Err(DeliveryError::Formatting { .. })));
+    }
 
     #[test]
     fn markdown_must_say_something() {
