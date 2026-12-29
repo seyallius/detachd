@@ -287,6 +287,25 @@ fn encode_within(message: &impl Serialize, max: usize) -> Result<Vec<u8>, Protoc
     Ok(frame)
 }
 
+/// The payload size a request for `command` would have, if it fits the request
+/// limit. Measured without framing, so a client can shrink a request it cannot
+/// send before it connects.
+pub fn request_size(command: &Command) -> Result<usize, ProtocolError> {
+    #[derive(Serialize)]
+    struct Borrowed<'a> {
+        version: u32,
+        command: &'a Command,
+    }
+    let payload = serde_json::to_vec(&Borrowed {
+        version: PROTOCOL_VERSION,
+        command,
+    })?;
+    checked_len(
+        u32::try_from(payload.len()).unwrap_or(u32::MAX),
+        MAX_REQUEST_FRAME,
+    )
+}
+
 /// Validates the length prefix of a response.
 pub fn payload_len(header: u32) -> Result<usize, ProtocolError> {
     checked_len(header, MAX_FRAME)
