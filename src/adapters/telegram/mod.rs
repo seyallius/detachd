@@ -11,16 +11,16 @@ pub mod settings;
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use client::Api;
-use credentials::BotToken;
+use credentials::{BotToken, load_bot_token};
 use render::Plan;
 use settings::{ApiEndpoint, ChatId, Format, TelegramSettings};
 
 use crate::{
     domain::{ConversationId, DomainError, ProviderInstanceId},
-    messaging::{Cursor, DeliveryError, Markdown, MessagingProvider, Step},
+    messaging::{Cursor, DeliveryError, Destination, Markdown, MessagingProvider, Step},
 };
 
 /// Bounds each request to the API, including reading the reply.
@@ -32,6 +32,37 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// own.
 pub fn instance_id(endpoint: &ApiEndpoint, bot_id: u64) -> Result<ProviderInstanceId, DomainError> {
     ProviderInstanceId::new(format!("telegram:{}#{bot_id}", endpoint.as_str()))
+}
+
+/// The destination that `settings` and `token` name, without contacting the API.
+/// The bot's id comes from the token, which the API must confirm when the
+/// provider connects, so a token for another bot is refused there. Both paths
+/// use this function, so what is bound at enqueue is what the sender sends to.
+pub fn destination(settings: &TelegramSettings, token: &BotToken) -> Result<Destination, DomainError> {
+    Ok(Destination {
+        instance: instance_id(&settings.api_url, token.bot_id())?,
+        conversation: ConversationId::new(settings.chat_id.get().to_string())?,
+    })
+}
+
+/// Why a destination could not be bound. The token itself is never included.
+#[derive(Debug, thiserror::Error)]
+pub enum BindError {
+    #[error("the bot token is missing or invalid")]
+    Credentials,
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+}
+
+/// Binds the destination of `settings`, reading the token file on the blocking
+/// pool. Reads the file again on every call, so a rotated token takes effect.
+pub async fn bind(settings: &TelegramSettings, token_file: &Path) -> Result<Destination, BindError> {
+    let path = token_file.to_owned();
+    let token = tokio::task::spawn_blocking(move || load_bot_token(&path))
+        .await
+        .map_err(|_| BindError::Credentials)?
+        .map_err(|_| BindError::Credentials)?;
+    Ok(destination(settings, &token)?)
 }
 
 /// Why the bot or the destination could not be verified. Reasons are fixed
@@ -85,6 +116,7 @@ impl TelegramProvider {
         request_timeout: Duration,
     ) -> Result<Self, ConnectError> {
         let token_bot = token.bot_id();
+        let bound = destination(settings, &token)?;
         let api =
             Api::new(&settings.api_url, token, request_timeout).map_err(ConnectError::Identity)?;
 
@@ -113,9 +145,9 @@ impl TelegramProvider {
 
         Ok(Self {
             api,
-            instance: instance_id(&settings.api_url, me.id)?,
+            instance: bound.instance,
             chat: settings.chat_id,
-            conversation: ConversationId::new(chat_id.to_string())?,
+            conversation: bound.conversation,
             format: settings.format,
         })
     }
@@ -156,5 +188,60 @@ impl MessagingProvider for TelegramProvider {
         cursor: &Cursor,
     ) -> Step {
         self.send_part(conversation, &plan.0, cursor).await
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use std::{fs, future::Future, os::unix::fs::PermissionsExt};
+
+    use super::*;
+
+    fn settings() -> TelegramSettings {
+        TelegramSettings {
+            api_url: ApiEndpoint::try_from("https://api.telegram.org".to_owned()).unwrap(),
+            chat_id: ChatId::try_from(42).unwrap(),
+            format: Format::Plain,
+        }
+    }
+
+    /// Writes a token file readable only by its owner, with `text` as the token.
+    fn token_file(dir: &Path, text: &str) -> std::path::PathBuf {
+        let path = dir.join("telegram.token");
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_valid_token_binds_the_bot_and_chat_without_contacting_the_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = token_file(dir.path(), "123:SECRET-test-token\n");
+
+        let bound = block_on(bind(&settings(), &path)).unwrap();
+
+        assert_eq!(bound.instance, instance_id(&settings().api_url, 123).unwrap());
+        assert_eq!(bound.conversation.as_str(), "42");
+    }
+
+    #[test]
+    fn a_missing_or_malformed_token_cannot_bind_a_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.token");
+        let malformed = token_file(dir.path(), "not-a-token");
+
+        for path in [missing, malformed] {
+            let result = block_on(bind(&settings(), &path));
+            assert!(matches!(result, Err(BindError::Credentials)), "{path:?}");
+        }
+    }
+
+    /// Runs `future` to completion on a small runtime, for tests of async helpers.
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 }

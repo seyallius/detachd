@@ -28,6 +28,14 @@ impl Markdown {
     }
 }
 
+/// Where notifications go: one provider instance and one of its conversations.
+/// Bound when a notification is queued, and never rebound afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    pub instance: ProviderInstanceId,
+    pub conversation: ConversationId,
+}
+
 /// A position in one notification's delivery. Each provider decides what it
 /// holds and checks it again when it is read back; the queue only stores the
 /// text and never interprets it. A position that does not match its content or
