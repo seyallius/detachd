@@ -117,17 +117,28 @@ fn run_as(uid: u32, paths: &Paths, telegram: Option<&TelegramSettings>) -> Resul
                 _ = interrupt.recv() => {}
             }
         };
-        let daemon = Daemon::bind(paths)?;
-        let delivery = telegram.map(|settings| {
-            start_telegram(
-                settings,
-                &paths.telegram_token_file(),
-                Arc::clone(&daemon.context.database),
-            )
-        });
-        daemon.serve(shutdown, delivery).await;
-        Ok::<(), DaemonError>(())
+        run_daemon(paths, telegram, shutdown).await
     })?
+}
+
+/// Binds, starts delivery when it is configured, and serves until `shutdown`.
+/// Split from `run_as` so that tests can drive the same wiring with their own
+/// shutdown signal.
+async fn run_daemon(
+    paths: &Paths,
+    telegram: Option<&TelegramSettings>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), DaemonError> {
+    let daemon = Daemon::bind(paths)?;
+    let delivery = telegram.map(|settings| {
+        start_telegram(
+            settings,
+            &paths.telegram_token_file(),
+            Arc::clone(&daemon.context.database),
+        )
+    });
+    daemon.serve(shutdown, delivery).await;
+    Ok(())
 }
 
 /// Starts sending queued notifications to the configured bot. Nothing is sent until
@@ -451,6 +462,9 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
         }
     }
 }
+
+#[cfg(test)]
+mod telegram_delivery;
 
 #[cfg(test)]
 mod tests {
