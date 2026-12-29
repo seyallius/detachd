@@ -388,3 +388,196 @@ fn a_changed_destination_holds_its_notifications_and_reverting_resumes_them() {
     assert_eq!(sent_texts(&old), ["sent before the change"]);
     assert_eq!(new.count("/sendMessage"), 0);
 }
+
+/// Starts the daemon with `settings` and waits until its socket accepts requests.
+fn serve(paths: &Paths, settings: TelegramSettings) -> Running {
+    let daemon = start(paths, Some(settings), None);
+    // A probe, not the file: the file appears a moment before the daemon accepts.
+    wait_until("the daemon to answer", || {
+        ipc::call(
+            &paths.socket_file().unwrap(),
+            ipc::Command::Status,
+            Duration::from_secs(1),
+        )
+        .is_ok()
+    });
+    daemon
+}
+
+/// Registers `dir` as a project through the running daemon, as the CLI does.
+fn add_project(paths: &Paths, dir: &Path) {
+    let reply = ask(
+        paths,
+        ipc::Command::Project(ipc::ProjectRequest::Add {
+            path: dir.to_path_buf().into(),
+            name: None,
+        }),
+    );
+    assert!(matches!(reply, ipc::Reply::Projects(_)), "{reply:?}");
+}
+
+/// One request to the running daemon, as the CLI and the hook make them.
+fn ask(paths: &Paths, command: ipc::Command) -> ipc::Reply {
+    ipc::call(&paths.socket_file().unwrap(), command, WAIT).unwrap()
+}
+
+/// A completed turn in `dir` whose reply is `text`, as the hook reports it.
+fn completion(dir: &Path, text: &str) -> ipc::Command {
+    ipc::Command::Completion(ipc::Completion {
+        turn: ipc::CompletedTurn {
+            agent: "claude".to_owned(),
+            session_id: "agent-session".to_owned(),
+            start_dir: dir.as_os_str().to_owned(),
+            current_dir: dir.as_os_str().to_owned(),
+        },
+        background_tasks: 0,
+        reply: ipc::ReplyText::Text {
+            text: text.to_owned(),
+        },
+    })
+}
+
+fn outcome_of(reply: ipc::Reply) -> ipc::CompletionReport {
+    match reply {
+        ipc::Reply::Completed(report) => report,
+        other => panic!("expected a completion report, got {other:?}"),
+    }
+}
+
+/// The delivery part of the running daemon's status.
+fn delivery(paths: &Paths) -> Option<ipc::DeliveryStatus> {
+    match ask(paths, ipc::Command::Status) {
+        ipc::Reply::Status(status) => status.delivery,
+        other => panic!("expected a status reply, got {other:?}"),
+    }
+}
+
+/// How many notifications are in `state`.
+fn count_in(paths: &Paths, state: &str) -> i64 {
+    query(
+        paths,
+        &format!("SELECT count(*) FROM outbox WHERE state = '{state}'"),
+    )
+}
+
+impl Env {
+    /// A project directory under this test's own temporary directory.
+    fn project_dir(&self, name: &str) -> PathBuf {
+        let dir = self._dir.path().canonicalize().unwrap().join(name);
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+}
+
+#[test]
+fn a_completion_is_delivered_with_its_header_and_reply_while_the_sender_is_ready() {
+    let env = Env::new();
+    let mock = Mock::start(bot(vec![], None));
+    let work = env.project_dir("app");
+    let daemon = serve(&env.paths, settings(&mock.base));
+    add_project(&env.paths, &work);
+
+    let report = outcome_of(ask(&env.paths, completion(&work, "All tests pass.")));
+    assert!(report.recorded);
+    assert!(
+        matches!(report.notification, ipc::NotificationOutcome::Queued),
+        "{:?}",
+        report.notification
+    );
+    wait_until("the completion to be delivered", || {
+        count_in(&env.paths, "delivered") == 1
+    });
+    let status = delivery(&env.paths).expect("a running sender reports its state");
+    daemon.shutdown().unwrap();
+
+    assert_eq!(status.state, ipc::DeliveryState::Ready);
+    assert_eq!(
+        status.queue.map(|queue| queue.pending),
+        Some(0),
+        "nothing is left waiting"
+    );
+    let texts = sent_texts(&mock);
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let (header, body) = texts[0]
+        .split_once("\n\n")
+        .expect("a header, a blank line, then the reply");
+    assert!(
+        header.starts_with("**Claude Code** · project `app` · session `"),
+        "{header}"
+    );
+    assert_eq!(body, "All tests pass.");
+}
+
+#[test]
+fn muting_discards_what_waits_and_nothing_further_is_sent() {
+    let env = Env::new();
+    let (release, held) = mpsc::channel();
+    // The first send is held at the bot until the test releases it.
+    let mock = Mock::start(bot(vec![], Some(held)));
+    let work = env.project_dir("app");
+    let daemon = serve(&env.paths, settings(&mock.base));
+    add_project(&env.paths, &work);
+
+    let first = outcome_of(ask(&env.paths, completion(&work, "first")));
+    assert!(matches!(first.notification, ipc::NotificationOutcome::Queued));
+    wait_until("the first message to be in flight", || {
+        count_in(&env.paths, "sending") == 1
+    });
+    let second = outcome_of(ask(&env.paths, completion(&work, "second")));
+    assert!(matches!(second.notification, ipc::NotificationOutcome::Queued));
+
+    let muted = ask(
+        &env.paths,
+        ipc::Command::SetNotifications { enabled: false },
+    );
+    assert!(
+        matches!(muted, ipc::Reply::Notifications { enabled: false }),
+        "{muted:?}"
+    );
+    // The message in flight may finish; the one still waiting must not be sent.
+    release.send(()).unwrap();
+    wait_until("the in-flight message to be recorded", || {
+        count_in(&env.paths, "delivered") == 1
+    });
+    daemon.shutdown().unwrap();
+
+    let texts = sent_texts(&mock);
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].ends_with("\n\nfirst"), "{texts:?}");
+    assert_eq!(count_in(&env.paths, "discarded"), 1);
+}
+
+#[test]
+fn missing_credentials_keep_the_session_and_status_names_the_token() {
+    let env = Env::new();
+    fs::remove_file(env.paths.telegram_token_file()).unwrap();
+    let mock = Mock::start(bot(vec![], None));
+    let work = env.project_dir("app");
+    let daemon = serve(&env.paths, settings(&mock.base));
+    add_project(&env.paths, &work);
+
+    let report = outcome_of(ask(&env.paths, completion(&work, "Done.")));
+    assert!(report.recorded, "the session is recorded without a token");
+    assert!(
+        matches!(
+            report.notification,
+            ipc::NotificationOutcome::Skipped(ipc::SkipReason::CredentialsUnavailable)
+        ),
+        "{:?}",
+        report.notification
+    );
+    wait_until("status to report the missing token", || {
+        matches!(
+            delivery(&env.paths),
+            Some(ipc::DeliveryStatus {
+                state: ipc::DeliveryState::CredentialsUnavailable,
+                ..
+            })
+        )
+    });
+    daemon.shutdown().unwrap();
+
+    assert_eq!(mock.count("/getMe"), 0, "nothing is contacted without a token");
+    assert_eq!(query::<i64>(&env.paths, "SELECT count(*) FROM outbox"), 0);
+    assert_eq!(query::<i64>(&env.paths, "SELECT count(*) FROM sessions"), 1);
+}
