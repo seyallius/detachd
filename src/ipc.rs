@@ -286,8 +286,13 @@ pub enum DeliveryState {
     Unconfigured,
     /// The token file cannot be read or holds no valid token. Retried.
     CredentialsUnavailable,
-    /// Verifying the bot and chat; `attempts` have failed so far.
-    Connecting { attempts: u32 },
+    /// Verifying the bot and chat; `attempts` have failed so far. `reason` is the
+    /// fixed status text of the last failed attempt, when there was one.
+    Connecting {
+        attempts: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Connected, and no send has failed since the last accepted message.
     Ready,
     /// Connected, but sends keep failing: `failures` in a row.

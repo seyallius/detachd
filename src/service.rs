@@ -84,10 +84,18 @@ fn describe(state: &ipc::DeliveryState) -> String {
         ipc::DeliveryState::CredentialsUnavailable => {
             "token unavailable; retrying, check the token file".to_owned()
         }
-        ipc::DeliveryState::Connecting { attempts: 0 } => "connecting to the bot".to_owned(),
-        ipc::DeliveryState::Connecting { attempts } => {
-            format!("connecting; {attempts} attempt(s) failed")
-        }
+        ipc::DeliveryState::Connecting {
+            attempts: 0,
+            reason: None,
+        } => "connecting to the bot".to_owned(),
+        ipc::DeliveryState::Connecting {
+            attempts,
+            reason: None,
+        } => format!("connecting; {attempts} attempt(s) failed"),
+        ipc::DeliveryState::Connecting {
+            attempts,
+            reason: Some(reason),
+        } => format!("connecting; {attempts} attempt(s) failed (last: {reason})"),
         ipc::DeliveryState::Ready => "connected".to_owned(),
         ipc::DeliveryState::Paused => "the bot refused a send; reconnecting".to_owned(),
         ipc::DeliveryState::Backoff { failures } => {
@@ -369,6 +377,23 @@ mod tests {
         let mut out = Vec::new();
         let health = status(paths, systemd, Path::new(EXE), &mut out).unwrap();
         (health, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn connecting_says_why_the_last_attempt_failed() {
+        let failed = ipc::DeliveryState::Connecting {
+            attempts: 2,
+            reason: Some("the bot is unreachable".to_owned()),
+        };
+        assert_eq!(
+            describe(&failed),
+            "connecting; 2 attempt(s) failed (last: the bot is unreachable)"
+        );
+        let counted = ipc::DeliveryState::Connecting {
+            attempts: 2,
+            reason: None,
+        };
+        assert_eq!(describe(&counted), "connecting; 2 attempt(s) failed");
     }
 
     #[test]

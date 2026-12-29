@@ -95,6 +95,29 @@ pub enum ConnectError {
     Domain(#[from] DomainError),
 }
 
+impl ConnectError {
+    /// What status shows for this failure, as one fixed text. Provider reasons are
+    /// fixed texts too. Never the token, a URL, a bot id or a chat id: those belong
+    /// in the daemon log only.
+    pub fn status_reason(&self) -> String {
+        match self {
+            Self::Identity(error) => format!("cannot reach the bot: {error}"),
+            Self::NotABot => "the account at api_url is not a bot".to_owned(),
+            Self::BotMismatch { .. } => {
+                "the token is for a different bot than api_url reports; check the token file \
+                 and api_url"
+                    .to_owned()
+            }
+            Self::Destination(error) => format!("cannot verify the chat: {error}"),
+            Self::NotPrivate { .. } => "chat_id is not your private chat with this bot".to_owned(),
+            Self::ChatMismatch { .. } => {
+                "the API reported a different chat than chat_id".to_owned()
+            }
+            Self::Domain(_) => "the configuration is not valid".to_owned(),
+        }
+    }
+}
+
 /// A Telegram provider for one bot and one private chat. It exists only after
 /// the bot's identity and the chat have been checked, so nothing is sent to an
 /// unverified destination.

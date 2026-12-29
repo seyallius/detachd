@@ -66,8 +66,12 @@ pub(crate) enum SenderError {
 /// publishes this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SenderState {
-    /// Verifying the bot and chat; `attempts` have failed so far.
-    Connecting { attempts: u32 },
+    /// Verifying the bot and chat; `attempts` have failed so far. `reason` is the
+    /// status text of the last failed attempt, if there was one.
+    Connecting {
+        attempts: u32,
+        reason: Option<String>,
+    },
     /// The token cannot be read or holds no valid token. Retried, since the file
     /// is read again on every attempt.
     CredentialsUnavailable,
@@ -99,9 +103,10 @@ pub(crate) enum ConnectFailure {
     /// The token file cannot be read or holds no valid token.
     #[error("{0}")]
     Credentials(String),
-    /// The bot or the chat could not be verified.
-    #[error("{0}")]
-    Unverified(String),
+    /// The bot or the chat could not be verified. `detail` goes to the daemon log;
+    /// `status` is the fixed text that status shows.
+    #[error("{detail}")]
+    Unverified { detail: String, status: String },
 }
 
 const UNSAVED: &str = "an outcome could not be saved; see the daemon log";
@@ -150,7 +155,10 @@ impl Delivery {
     {
         let (stop, stopping) = watch::channel(false);
         let (state, observed) = watch::channel(Published {
-            state: SenderState::Connecting { attempts: 0 },
+            state: SenderState::Connecting {
+                attempts: 0,
+                reason: None,
+            },
             destination: None,
         });
         let task = tokio::spawn(async move {
@@ -335,12 +343,12 @@ fn destination_of<P: MessagingProvider>(
 }
 
 /// What status shows while connecting: a refusal keeps `Paused`, anything else is
-/// counted attempts.
-fn connecting(paused: bool, attempts: u32) -> SenderState {
+/// counted attempts, with the last failure's reason.
+fn connecting(paused: bool, attempts: u32, reason: Option<String>) -> SenderState {
     if paused {
         SenderState::Paused
     } else {
-        SenderState::Connecting { attempts }
+        SenderState::Connecting { attempts, reason }
     }
 }
 
@@ -358,12 +366,15 @@ where
     Fut: Future<Output = Result<(P, ConversationId), ConnectFailure>> + Send,
 {
     let mut failures: u32 = 0;
+    // Status text of the last failed attempt, kept while retrying. Cleared when the
+    // failure concerns the token, which status reports with its own text.
+    let mut reason: Option<String> = None;
     loop {
         if is_stopping(stopping) {
             return None;
         }
         let _ = state.send_replace(Published {
-            state: connecting(paused, failures),
+            state: connecting(paused, failures, reason.clone()),
             destination: None,
         });
         let attempt = connect();
@@ -379,9 +390,15 @@ where
             Some(Err(failure)) => {
                 failures = failures.saturating_add(1);
                 // Published now, not after the pause, so the count is current while waiting.
-                let shown = match failure {
-                    ConnectFailure::Credentials(_) => SenderState::CredentialsUnavailable,
-                    ConnectFailure::Unverified(_) => connecting(paused, failures),
+                let shown = match &failure {
+                    ConnectFailure::Credentials(_) => {
+                        reason = None;
+                        SenderState::CredentialsUnavailable
+                    }
+                    ConnectFailure::Unverified { status, .. } => {
+                        reason = Some(status.clone());
+                        connecting(paused, failures, reason.clone())
+                    }
                 };
                 let _ = state.send_replace(Published {
                     state: shown,
@@ -894,9 +911,10 @@ mod tests {
             connects.fetch_add(1, Ordering::SeqCst);
             let result: Result<(Fake, ConversationId), ConnectFailure> = if refusals > 0 {
                 refusals -= 1;
-                Err(ConnectFailure::Unverified(
-                    "the bot is unreachable".to_owned(),
-                ))
+                Err(ConnectFailure::Unverified {
+                    detail: "the bot is unreachable".to_owned(),
+                    status: "the bot is unreachable".to_owned(),
+                })
             } else {
                 Ok((fake.clone(), conversation()))
             };
@@ -1031,6 +1049,55 @@ mod tests {
 
     fn fixed_connect(fake: Fake) -> impl FnMut() -> Connect + Send + 'static {
         connector(fake, 0, Arc::new(AtomicUsize::new(0)))
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_is_shown_with_its_reason_until_it_connects() {
+        let (_dir, worker, _session) = worker();
+        let fake = Fake::new(vec![]);
+        // Slow enough that the failed attempt is seen while it waits to retry.
+        let slow = Timing {
+            initial_backoff: Duration::from_millis(200),
+            max_backoff: Duration::from_millis(200),
+            ..quick()
+        };
+        let delivery = Delivery::spawn(
+            connector(fake.clone(), 1, Arc::new(AtomicUsize::new(0))),
+            Arc::clone(&worker),
+            slow,
+        );
+        let observer = delivery.observer();
+
+        let mut shown = observer.published().state;
+        for _ in 0..1000 {
+            if matches!(shown, SenderState::Connecting { reason: Some(_), .. }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            shown = observer.published().state;
+        }
+        assert_eq!(
+            shown,
+            SenderState::Connecting {
+                attempts: 1,
+                reason: Some("the bot is unreachable".to_owned()),
+            }
+        );
+
+        for _ in 0..1000 {
+            if !matches!(observer.published().state, SenderState::Connecting { .. }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            !matches!(
+                observer.published().state,
+                SenderState::Connecting { reason: Some(_), .. }
+            ),
+            "a connected sender must not show a failed attempt's reason"
+        );
+        delivery.finish(Duration::from_secs(5)).await;
     }
 
     #[tokio::test]
@@ -1278,7 +1345,10 @@ mod tests {
         // Keep the sender half alive: dropping it would look like a stop request.
         let (_stop, stopping) = watch::channel(false);
         let (state, _observed) = watch::channel(Published {
-            state: SenderState::Connecting { attempts: 0 },
+            state: SenderState::Connecting {
+                attempts: 0,
+                reason: None,
+            },
             destination: None,
         });
 

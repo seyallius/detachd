@@ -953,4 +953,27 @@ mod identity {
             id("https://rasagram.example/b", 7)
         );
     }
+
+    #[test]
+    fn a_bot_mismatch_is_shown_without_the_bot_ids_or_the_token() {
+        let reason = ConnectError::BotMismatch {
+            token_bot: 123_456,
+            reported_bot: 123,
+        }
+        .status_reason();
+        assert!(!reason.is_empty());
+        assert!(!reason.chars().any(|c| c.is_ascii_digit()), "{reason}");
+    }
+
+    #[test]
+    fn a_failed_request_is_shown_with_its_fixed_reason() {
+        let reason = ConnectError::Identity(DeliveryError::Transient {
+            reason: "could not connect to the API address".to_owned(),
+        })
+        .status_reason();
+        assert_eq!(
+            reason,
+            "cannot reach the bot: temporary delivery failure: could not connect to the API address"
+        );
+    }
 }

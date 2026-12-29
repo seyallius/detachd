@@ -186,8 +186,9 @@ async fn connect_telegram(
     })?;
     let provider = TelegramProvider::connect(&settings, token)
         .await
-        .map_err(|error| {
-            ConnectFailure::Unverified(format!("the bot or chat could not be verified: {error}"))
+        .map_err(|error| ConnectFailure::Unverified {
+            detail: format!("the bot or chat could not be verified: {error}"),
+            status: error.status_reason(),
         })?;
     let conversation = provider.conversation().clone();
     Ok((provider, conversation))
@@ -209,8 +210,9 @@ fn block_on_then_abandon<T>(future: impl Future<Output = T>) -> Result<T, Daemon
 /// The wire form of the sender's state. Every reason is a fixed text.
 fn wire_state(state: &SenderState) -> ipc::DeliveryState {
     match state {
-        SenderState::Connecting { attempts } => ipc::DeliveryState::Connecting {
+        SenderState::Connecting { attempts, reason } => ipc::DeliveryState::Connecting {
             attempts: *attempts,
+            reason: reason.clone(),
         },
         SenderState::CredentialsUnavailable => ipc::DeliveryState::CredentialsUnavailable,
         SenderState::Ready => ipc::DeliveryState::Ready,
