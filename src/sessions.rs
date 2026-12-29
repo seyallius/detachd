@@ -9,6 +9,8 @@
 
 use std::path::Path;
 
+use tokio::sync::OwnedSemaphorePermit;
+
 use crate::{
     adapters::{
         persistence::{
@@ -81,13 +83,18 @@ async fn try_record(
 
 /// Records a completed turn and its notification, and reports what became of
 /// the notification.
+/// Records a completed turn and queues its notification. `permit` is a large-request
+/// permit, released when the database job ends. A job runs to completion even when
+/// the caller has given up, and it holds the request's body, so the permit must
+/// outlive the caller, not the request.
 pub(crate) async fn complete(
     database: &Worker,
     directories: &Directories,
     messaging: Messaging<'_>,
     completion: Completion,
+    permit: Option<OwnedSemaphorePermit>,
 ) -> Reply {
-    match try_complete(database, directories, messaging, completion).await {
+    match try_complete(database, directories, messaging, completion, permit).await {
         Ok(report) => Reply::Completed(report),
         Err(error) => Reply::Error(with_causes(&error)),
     }
@@ -98,6 +105,7 @@ async fn try_complete(
     directories: &Directories,
     messaging: Messaging<'_>,
     completion: Completion,
+    permit: Option<OwnedSemaphorePermit>,
 ) -> Result<CompletionReport, SessionError> {
     let Completion {
         turn,
@@ -117,7 +125,14 @@ async fn try_complete(
         }),
         now_ms: now_ms(),
     };
-    let outcome = database.run(move |db| db.record_turn(record)).await??;
+    // The permit is released when the job ends, not when the caller gives up: a job
+    // runs to completion, and it holds the request's body until then.
+    let outcome = database
+        .run(move |db| {
+            let _permit = permit;
+            db.record_turn(record)
+        })
+        .await??;
     Ok(CompletionReport {
         recorded: outcome.recorded,
         notification: outcome.queueing.map_or(
@@ -349,6 +364,7 @@ mod tests {
                 &Directories::default(),
                 messaging,
                 completion,
+                None,
             ))
         }
 
@@ -685,5 +701,73 @@ mod tests {
             fixture.column("SELECT count(*) FROM outbox WHERE state = 'discarded'"),
             ["2"]
         );
+    }
+
+    #[test]
+    fn a_large_request_keeps_its_permit_until_its_job_ends_even_if_the_caller_gives_up() {
+        let fixture = Fixture::new();
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        // Occupies the database thread, so the completion's job waits behind it.
+        let blocker = fixture.database.run(move |_db| {
+            let _ = gate.recv();
+        });
+        let completion = Completion {
+            turn: CompletedTurn {
+                agent: "claude".to_owned(),
+                session_id: "large".to_owned(),
+                start_dir: fixture.root.join("work").into(),
+                current_dir: fixture.root.join("work").into(),
+            },
+            background_tasks: 0,
+            reply: ReplyText::Text {
+                text: "x".repeat(1024),
+            },
+        };
+        let messaging = Messaging {
+            settings: None,
+            token_file: Path::new("unused"),
+        };
+
+        fixture.runtime.block_on(async {
+            let permit = std::sync::Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .unwrap();
+            let abandoned = async {
+                // The caller gives up while its job is queued, as a connection timeout does.
+                let outcome = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    complete(
+                        &fixture.database,
+                        &Directories::default(),
+                        messaging,
+                        completion,
+                        Some(permit),
+                    ),
+                )
+                .await;
+                assert!(outcome.is_err(), "the job waits behind the blocker");
+                assert_eq!(
+                    semaphore.available_permits(),
+                    0,
+                    "the queued job still holds the permit"
+                );
+                release.send(()).unwrap();
+            };
+            tokio::join!(blocker, abandoned);
+
+            for _ in 0..5000 {
+                if semaphore.available_permits() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(
+                semaphore.available_permits(),
+                1,
+                "the permit returns when the job ends"
+            );
+        });
     }
 }

@@ -486,16 +486,15 @@ async fn acquire_large(context: &Context) -> Option<OwnedSemaphorePermit> {
         .ok()
 }
 
-/// Runs a request and sends its reply. `permit` is released once the request has
-/// been processed and before the reply is written.
+/// Runs a request and sends its reply. `permit` travels with the request: a
+/// completion hands it to the database job, which releases it when the job ends.
 async fn answer(
     stream: &mut UnixStream,
     request: Result<Request, ProtocolError>,
     context: &Context,
     permit: Option<OwnedSemaphorePermit>,
 ) -> io::Result<bool> {
-    let (reply, stop) = respond(request, context).await;
-    drop(permit);
+    let (reply, stop) = respond(request, context, permit).await;
     let frame = response_frame(reply).map_err(io::Error::other)?;
     let written = stream.write_all(&frame).await;
     // An accepted stop request stands even if the client has already gone.
@@ -529,7 +528,11 @@ fn response_frame(reply: Reply) -> Result<Vec<u8>, ProtocolError> {
     }
 }
 
-async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> (Reply, bool) {
+async fn respond(
+    request: Result<Request, ProtocolError>,
+    context: &Context,
+    permit: Option<OwnedSemaphorePermit>,
+) -> (Reply, bool) {
     match request.map(|request| request.command) {
         Ok(Command::Status) => {
             // Each read is bounded, so a busy database leaves the rest of status intact.
@@ -585,9 +588,14 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
                 settings: context.telegram.as_ref(),
                 token_file: &context.token_file,
             };
-            let reply =
-                sessions::complete(&context.database, &context.directories, messaging, completion)
-                    .await;
+            let reply = sessions::complete(
+                &context.database,
+                &context.directories,
+                messaging,
+                completion,
+                permit,
+            )
+            .await;
             (reply, false)
         }
         Err(error) => {
