@@ -496,11 +496,11 @@ fn a_completion_is_delivered_with_its_header_and_reply_while_the_sender_is_ready
         Some(0),
         "nothing is left waiting"
     );
-    // The plain format renders the header's Markdown as plain text.
+    // The plain format drops emphasis markers but keeps inline-code backticks.
     let texts = sent_texts(&mock);
     assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(
-        texts[0].starts_with("Claude Code · project app · session "),
+        texts[0].starts_with("Claude Code · project `app` · session `"),
         "{}",
         texts[0]
     );
