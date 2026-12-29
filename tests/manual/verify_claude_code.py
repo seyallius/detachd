@@ -1,19 +1,35 @@
 #!/usr/bin/env python3
-"""Check the Claude Code integration with the real `claude` and a mock model API.
+"""Check the Claude Code integration and Detachd's notifications.
+
+Three kinds of verification, each labelled in the output:
+
+  [mock-model]     the real `claude` against a mock Anthropic API (automated).
+  [mock-provider]  the real Detachd against a loopback mock Telegram Bot API (automated).
+  [real-provider]  the real Detachd against the Telegram-compatible service named by a
+                   configuration you supply. Opt-in and confirmed; sends two messages.
 
     python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd
+    python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd \\
+        --old-detachd /tmp/detachd-pre6/target/release/detachd
     python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd --interactive
+    python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd \\
+        --real-provider ~/detachd-test/detachd --label official
 
 Everything (home, Claude config, Detachd runtime, config and data, projects) is
 created under a fresh /tmp directory and deleted afterwards. The API key is a
 dummy and the only reachable API is a mock on 127.0.0.1. Your own Claude
 settings are compared before and after. Exit status 0 means every check passed.
+
+The real-provider mode reads your configuration directory but never opens, copies
+or changes its files, and it never prints a token. Run it only on your own machine.
 """
 
 import argparse
 import hashlib
+import html
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -27,6 +43,10 @@ from pathlib import Path
 REPLY = "Hello from the mock."
 # A prompt containing a key makes the mock ask Claude to run the command.
 COMMANDS = {"mock:cd-sub": "cd sub && pwd", "mock:cd-private": "cd private && pwd"}
+# About 3.1 MB: above the 2 MiB notification limit, below the 4 MiB request limit.
+BIG_REPLY = "\n".join(f"line {i:07d} " + "x" * 40 for i in range(58000))
+# A dummy token. Only the mock accepts it; it is never printed.
+TOKEN = "123456:mock-token-not-real"
 
 
 class MockApi(BaseHTTPRequestHandler):
@@ -116,7 +136,72 @@ class MockApi(BaseHTTPRequestHandler):
                     {"type": "input_json_delta", "partial_json": json.dumps(call)},
                     "tool_use",
                 )
-        return {"type": "text", "text": ""}, {"type": "text_delta", "text": REPLY}, "end_turn"
+        text = BIG_REPLY if "mock:big" in prompt else REPLY
+        return {"type": "text", "text": ""}, {"type": "text_delta", "text": text}, "end_turn"
+
+
+class TelegramHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length") or 0)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            body = {}
+        if self.path.endswith("/sendMessage"):
+            code, payload = self.server.answer_send(body)
+        elif self.path.endswith("/getMe"):
+            code, payload = 200, {"ok": True, "result": {"id": 123, "is_bot": True}}
+        elif self.path.endswith("/getChat"):
+            code, payload = 200, {"ok": True, "result": {"id": 42, "type": "private"}}
+        else:
+            code, payload = 404, {"ok": False, "error_code": 404, "description": "Not Found"}
+        data = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class TelegramMock(ThreadingHTTPServer):
+    """A loopback Telegram Bot API. Each sendMessage is recorded with its status.
+
+    `default` is the status for every send. 200 is accepted; 429 is a known rejection
+    (Telegram throttled the send, so nothing was sent); 401 is a refused token."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), TelegramHandler)
+        self.lock = threading.Lock()
+        self.default = 200
+        self.sends = []
+        self.next_id = 100
+
+    def answer_send(self, body):
+        with self.lock:
+            status = self.default
+            self.sends.append((status, body))
+            if status == 200:
+                self.next_id += 1
+                return 200, {"ok": True, "result": {"message_id": self.next_id}}
+            if status == 429:
+                return 429, {"ok": False, "error_code": 429,
+                             "description": "Too Many Requests: retry after 1",
+                             "parameters": {"retry_after": 1}}
+            return status, {"ok": False, "error_code": status, "description": "Unauthorized"}
+
+    def accepted(self):
+        with self.lock:
+            return [body for status, body in self.sends if status == 200]
+
+    def rejected(self):
+        with self.lock:
+            return sum(1 for status, _ in self.sends if status != 200)
 
 
 failures = []
@@ -130,10 +215,21 @@ def check(label, passed, detail=""):
             print(f"      got: {str(detail)[-800:]}")
 
 
+def wait_until(probe, timeout=30.0):
+    """Polls `probe` until it is true. Returns whether it became true in time."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if probe():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
 class Lab:
     """The scratch directories, environment and daemon."""
 
-    def __init__(self, detachd, claude, port):
+    def __init__(self, detachd, claude, port, hooks_detachd=None):
         # Under /tmp whatever TMPDIR says: a Unix socket path must stay short.
         self.root = Path(tempfile.mkdtemp(prefix="detachd-verify-", dir="/tmp")).resolve()
         for name in ["home", "claude", "data", "config", "bin", "work/app/sub",
@@ -142,6 +238,8 @@ class Lab:
         (self.root / "run").mkdir(mode=0o700)
         (self.root / "bin/claude").symlink_to(claude)
         self.detachd = detachd
+        # The binary that writes the hook into the settings. Usually the same one.
+        self.hooks_bin = hooks_detachd or detachd
         self.claude = str(self.root / "bin/claude")
         self.app = self.root / "work/app"
         self.settings = self.root / "claude/settings.json"
@@ -185,6 +283,31 @@ class Lab:
             raise RuntimeError(f"detachd {' '.join(args)}: {done.stderr.strip()}")
         return done.stdout
 
+    def hooks(self, *args):
+        done = self.run([self.hooks_bin, "hooks", *args])
+        if done.returncode != 0:
+            raise RuntimeError(f"detachd hooks {' '.join(args)}: {done.stderr.strip()}")
+        return done.stdout
+
+    def use_config_dir(self, config_dir):
+        """Real-provider mode: Detachd reads the configuration you supply, in place."""
+        self.env["XDG_CONFIG_HOME"] = str(config_dir.parent)
+
+    def configure_telegram(self, mock, write_token=True):
+        """Points Detachd's Telegram settings at the loopback mock. The token is a dummy
+        that only the mock accepts, written mode 0600 as Detachd requires."""
+        config_dir = self.root / "config/detachd"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "config.toml").write_text(
+            f'[telegram]\napi_url = "http://127.0.0.1:{mock.server_address[1]}"\n'
+            'chat_id = 42\nformat = "html"\n'
+        )
+        if write_token:
+            fd = os.open(config_dir / "telegram.token", os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                         0o600)
+            os.write(fd, (TOKEN + "\n").encode())
+            os.close(fd)
+
     def start_daemon(self):
         with open(self.log, "a") as log:
             self.daemon = subprocess.Popen(
@@ -200,6 +323,12 @@ class Lab:
     def stop_daemon(self):
         if self.daemon and self.daemon.poll() is None:
             self.daemon.terminate()
+            self.daemon.wait(timeout=10)
+
+    def kill_daemon(self):
+        """Stops the daemon with no chance to clean up, as a crash would."""
+        if self.daemon and self.daemon.poll() is None:
+            self.daemon.kill()
             self.daemon.wait(timeout=10)
 
     def sessions(self):
@@ -235,13 +364,12 @@ class Lab:
         self.must("project", "add", str(self.app / "private"), "--name", "private")
         self.must("project", "disable", "private")
 
-        installed = self.must("hooks", "install")
+        installed = self.hooks("install")
         check("hooks install reports success", "Installed the Claude Code hook" in installed,
               installed)
         check("detachd finds and recognises this claude",
               f"Claude:   {version.split()[0]} " in installed, installed)
-        check("hooks install is repeatable",
-              "already installed" in self.must("hooks", "install"))
+        check("hooks install is repeatable", "already installed" in self.hooks("install"))
         text = self.settings.read_text()
         check("the existing hook is preserved and Detachd's added once",
               "observer.py" in text and text.count("# detachd-managed") == 1, text)
@@ -249,7 +377,7 @@ class Lab:
         check("status shows the hook installed", "Hooks:    installed" in status, status)
 
     def teardown_hooks(self):
-        self.must("hooks", "remove")
+        self.hooks("remove")
         check("hooks remove restores the original settings",
               json.loads(self.settings.read_text()) == self.original, self.settings.read_text())
 
@@ -268,9 +396,10 @@ def headless(lab, prompt, cwd, resume=None, allow_bash=False):
     return done, events, result
 
 
-def turn(lab, label, prompt, cwd, resume=None, allow_bash=False):
-    """One headless turn that must work. Returns the native session id and what
-    your hook saw: (CLAUDE_PROJECT_DIR, cwd)."""
+def turn_full(lab, label, prompt, cwd, resume=None, allow_bash=False, detachd_exit=0):
+    """One headless turn that must work. Returns the native session id, what your hook
+    saw as (CLAUDE_PROJECT_DIR, cwd), and both Stop hooks' results. Detachd's hook must
+    exit `detachd_exit`: 0 for a quiet turn, 1 for a diagnostic. Never 2."""
     before = len(lab.observations())
     done, events, result = headless(lab, prompt, cwd, resume, allow_bash)
     hooks = [e for e in events
@@ -279,12 +408,25 @@ def turn(lab, label, prompt, cwd, resume=None, allow_bash=False):
     print(f"\n-- {label}")
     check("claude completed the turn", done.returncode == 0 and result.get("is_error") is False,
           done.stderr or done.stdout)
-    check("both Stop hooks ran (yours and Detachd's): exit 0, no output",
-          len(hooks) == 2 and all(h.get("exit_code") == 0 and not h.get("stdout") for h in hooks),
+    expected = sorted([0, detachd_exit])
+    if detachd_exit == 0:
+        exit_label = "both Stop hooks ran (yours and Detachd's): exit 0, no output"
+    else:
+        exit_label = f"both Stop hooks ran: yours exit 0, Detachd's exit {detachd_exit}"
+    check(exit_label,
+          len(hooks) == 2 and sorted(h.get("exit_code") for h in hooks) == expected
+          and all(not h.get("stdout") for h in hooks),
           [(h.get("exit_code"), h.get("stdout"), h.get("stderr")) for h in hooks])
     new = lab.observations()[before:]
     seen = (new[0].get("project_dir"), new[0].get("cwd")) if len(new) == 1 else None
-    return result.get("session_id"), seen
+    return result.get("session_id"), seen, hooks
+
+
+def turn(lab, label, prompt, cwd, resume=None, allow_bash=False):
+    """One headless turn that must work. Returns the native session id and what
+    your hook saw: (CLAUDE_PROJECT_DIR, cwd)."""
+    native, seen, _ = turn_full(lab, label, prompt, cwd, resume, allow_bash)
+    return native, seen
 
 
 def automated(lab):
@@ -363,6 +505,237 @@ def automated(lab):
     check("after a restart the records are unchanged", lab.sessions() == rows, lab.sessions())
 
 
+def milestone_three(lab):
+    """The milestone 3 checks, with messaging not configured: nothing is sent."""
+    automated(lab)
+    check("status says messaging is not configured",
+          "not configured; nothing is sent" in delivery_line(lab), delivery_line(lab))
+
+
+def delivery_line(lab):
+    for line in lab.detach("status").stdout.splitlines():
+        if line.startswith("Delivery:"):
+            return line
+    return ""
+
+
+def plain(message):
+    """The text of a sent message, without its HTML markup."""
+    return html.unescape(re.sub(r"<[^>]+>", "", message.get("text", "")))
+
+
+def header_session(message):
+    match = re.match(r"Claude Code · project app · session (\S+)\n\n", plain(message))
+    return match.group(1) if match else None
+
+
+def sent_exactly(tg, count):
+    """Waits for `count` accepted messages, then reports whether there are exactly that many."""
+    wait_until(lambda: len(tg.accepted()) >= count)
+    return len(tg.accepted()) == count
+
+
+def control(lab, tg, expected):
+    """Ends a negative check: a completion in an enabled project, waited for.
+
+    Claude runs its turns one after another, and each hook exits only after the daemon
+    has answered it. So once this completion is delivered, every earlier request was
+    processed, and any notification they should have sent would have been sent first.
+    Returns the number of messages expected from now on."""
+    turn_full(lab, "control: a completion that must be delivered", "hello", lab.app)
+    check("only the control completion was sent, so nothing else was",
+          sent_exactly(tg, expected + 1), len(tg.accepted()))
+    return expected + 1
+
+
+def notification_scenarios(lab, tg):
+    app, private, other = lab.app, lab.app / "private", lab.root / "work/other"
+
+    print("\n-- completions reach Telegram")
+    native, _, _ = turn_full(lab, "a completion in an enabled project", "hello", app)
+    check("one message was sent for it", sent_exactly(tg, 1), len(tg.accepted()))
+    first = tg.accepted()[0] if tg.accepted() else {}
+    check("the message names the project and session, then gives the reply",
+          header_session(first) is not None and plain(first).endswith(REPLY), plain(first))
+    check("it went to the configured chat", first.get("chat_id") in (42, "42"), first)
+
+    print("\n-- session identity across repeated completions")
+    turn_full(lab, "the same session completes again", "again", app, resume=native)
+    check("the second message was sent", sent_exactly(tg, 2), len(tg.accepted()))
+    sessions = [header_session(m) for m in tg.accepted()]
+    check("both messages name the same session",
+          None not in sessions and len(set(sessions)) == 1, sessions)
+    check("still one session record", len(lab.sessions()) == 1, lab.sessions())
+    expected = 2
+
+    print("\n-- preferences: a muted completion stays unsent, even after muting ends")
+    check("global off is confirmed",
+          "Notifications are off for every project." in lab.must("notify", "off"))
+    turn_full(lab, "a completion while muted for every project", "hello", app)
+    lab.must("notify", "on")
+    expected = control(lab, tg, expected)
+
+    check("project off is confirmed",
+          "Notifications are off for project app." in lab.must("notify", "off", "app"))
+    turn_full(lab, "a completion while muted by name", "hello", app)
+    lab.must("notify", "on", "app")
+    expected = control(lab, tg, expected)
+
+    print("\n-- preferences: global off overrides a project that is on")
+    lab.must("notify", "off")
+    lab.must("notify", "on", "app")
+    turn_full(lab, "a completion with its project on but global off", "hello", app)
+    lab.must("notify", "on")
+    expected = control(lab, tg, expected)
+
+    print("\n-- disabled, unregistered and wandering sessions")
+    before = len(lab.sessions())
+    turn_full(lab, "a completion in a disabled nested project", "hello", private)
+    turn_full(lab, "a completion outside every project", "hello", other)
+    turn_full(lab, "a completion that cds into the disabled project", "mock:cd-private", app,
+              allow_bash=True)
+    expected = control(lab, tg, expected)
+    check("none of them was recorded", len(lab.sessions()) == before + 1, lab.sessions())
+
+    print("\n-- the daemon is down when a completion ends")
+    lab.stop_daemon()
+    _, _, hooks = turn_full(lab, "a completion while the daemon is down", "hello", app,
+                            detachd_exit=1)
+    lab.start_daemon()
+    lost = [h for h in hooks if h.get("exit_code") == 1]
+    stderr = (lost[0].get("stderr") or "") if len(lost) == 1 else ""
+    check("the lost completion is reported once, with what to do",
+          len(lost) == 1 and "was not sent" in stderr and "`detachd start`" in stderr, stderr)
+    expected = control(lab, tg, expected)  # one more: the lost completion is not replayed
+
+    print("\n-- queued notifications survive a crash")
+    tg.default = 429  # Telegram throttles every send: known rejected, nothing is sent
+    queued, _, _ = turn_full(lab, "a first completion, throttled", "hello", app)
+    turn_full(lab, "a second completion in that session, throttled", "again", app,
+              resume=queued)
+    check("Telegram throttled a send and the completions wait",
+          wait_until(lambda: tg.rejected() >= 1), tg.rejected())
+    lab.kill_daemon()
+    tg.default = 200
+    lab.start_daemon()
+    check("both waiting completions are sent once after the restart",
+          sent_exactly(tg, expected + 2), len(tg.accepted()))
+    expected += 2
+    expected = control(lab, tg, expected)  # exact: no duplicate of either
+
+    print("\n-- an oversized reply is stated, never truncated")
+    before = len(tg.accepted())
+    turn_full(lab, "a reply above the notification size limit", "mock:big", app)
+    check("one message was sent for it", sent_exactly(tg, before + 1), len(tg.accepted()))
+    expected = before + 1
+    notice = plain(tg.accepted()[-1]) if tg.accepted() else ""
+    size = re.search(r"Reply text omitted: (\d+) bytes", notice)
+    check("the notice states the size of the reply",
+          size is not None and int(size.group(1)) == len(BIG_REPLY), notice[-300:])
+    check("no part of the reply was sent",
+          not any("line 0000" in plain(m) for m in tg.accepted()[before:]))
+
+    print("\n-- sender health")
+    check("status shows a connected sender and an empty queue",
+          wait_until(lambda: "connected; 0 pending, 0 held, 0 failed" in delivery_line(lab)),
+          delivery_line(lab))
+    tg.default = 401  # the token is refused
+    turn_full(lab, "a completion the bot refuses", "hello", app)
+    check("status says the bot refused a send",
+          wait_until(lambda: "the bot refused a send" in delivery_line(lab)), delivery_line(lab))
+    check("the token appears in neither status nor the daemon log",
+          TOKEN not in lab.detach("status").stdout and TOKEN not in lab.log.read_text())
+    tg.default = 200
+
+
+def credentials_missing(lab):
+    print("\n-- the token file is missing")
+    check("status says the token is unavailable",
+          wait_until(lambda: "token unavailable" in delivery_line(lab)), delivery_line(lab))
+    check("no token appears in status", TOKEN not in lab.detach("status").stdout)
+
+
+def older_daemon_unconfigured(lab):
+    print("\n-- new hook, older daemon, messaging not configured")
+    turn_full(lab, "a completion the older daemon records without notifying", "hello", lab.app)
+    check("the older daemon records the session (record-only fallback)",
+          len(lab.sessions()) == 1, lab.sessions())
+
+
+def older_daemon_configured(lab, tg):
+    print("\n-- new hook, older daemon, messaging configured")
+    _, _, hooks = turn_full(lab, "a completion the older daemon cannot notify", "hello", lab.app,
+                            detachd_exit=1)
+    diagnostic = [h for h in hooks if h.get("exit_code") == 1]
+    stderr = (diagnostic[0].get("stderr") or "") if len(diagnostic) == 1 else ""
+    check("the owner is told to restart the older daemon",
+          "`detachd restart`" in stderr, stderr)
+    check("the session is still recorded", len(lab.sessions()) == 1, lab.sessions())
+    check("nothing is sent for a record-only turn", len(tg.accepted()) == 0, tg.accepted())
+
+
+def older_hook(lab, tg):
+    print("\n-- older hook, new daemon")
+    turn_full(lab, "an older hook sends a turn without its reply", "hello", lab.app)
+    check("the new daemon records the session",
+          wait_until(lambda: len(lab.sessions()) == 1), lab.sessions())
+    check("no notification is sent, since no reply text came with it",
+          len(tg.accepted()) == 0, tg.accepted())
+
+
+def tree_state(directory):
+    """Names, sizes, modes and modification times of a directory's files. Contents are
+    never read, so credentials stay unread."""
+    state = []
+    for entry in os.scandir(directory):
+        info = entry.stat(follow_symlinks=False)
+        state.append((entry.name, info.st_size, info.st_mtime_ns, info.st_mode))
+    return sorted(state)
+
+
+def real_scenario(lab):
+    print("\n-- one test message, then one completion")
+    # The output is not shown: it may name the chat or carry provider text.
+    check("notify test sent one test message and reported success",
+          lab.detach("notify", "test").returncode == 0)
+    turn_full(lab, "a completion to the real chat", "hello", lab.app)
+    drained = wait_until(lambda: "connected; 0 pending, 0 held, 0 failed" in delivery_line(lab),
+                         timeout=120)
+    check("the completion left the queue with nothing failed", drained, delivery_line(lab))
+
+
+def real_provider(options, detachd, claude, port):
+    config_dir = Path(options.real_provider).resolve()
+    if (config_dir.name != "detachd" or not config_dir.is_dir()
+            or not (config_dir / "config.toml").is_file()
+            or not (config_dir / "telegram.token").is_file()):
+        sys.exit("--real-provider needs a directory named detachd that holds config.toml and "
+                 "telegram.token. Only their names and existence are checked.")
+    if not options.label:
+        sys.exit("--label names the service under test, for example: --label official")
+    if not sys.stdin.isatty():
+        sys.exit("Real-provider mode asks for confirmation on a terminal. Nothing was sent.")
+    print(f"""
+This sends exactly two real messages through the configuration you supplied
+(service: {options.label}): one test message, and one completion from a mock
+session. Nothing else is sent. Your configuration and token files are not read
+by this script, and none of their contents is printed.
+""")
+    if input("Type SEND to continue: ").strip() != "SEND":
+        sys.exit("Not confirmed. Nothing was sent.")
+
+    before = tree_state(config_dir)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockApi)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        phase(f"[real-provider] {options.label}", options, detachd, detachd, claude, port,
+              real_scenario, prepare=lambda lab: lab.use_config_dir(config_dir))
+    finally:
+        server.shutdown()
+    check("the supplied configuration and token files are unchanged",
+          tree_state(config_dir) == before)
+
+
 def skip_first_run(lab):
     """Marks the scratch config as set up. First-run onboarding insists on
     reaching api.anthropic.com, whatever the base URL."""
@@ -413,11 +786,93 @@ def user_settings():
     return found
 
 
+def phase(title, options, daemon, hooks, claude, port, body, prepare=None):
+    """Runs one scratch Detachd, with its own databases, through `body`, then cleans up."""
+    print(f"\n== {title}")
+    lab = Lab(str(daemon), claude, port, hooks_detachd=str(hooks))
+    finished = False
+    try:
+        version = lab.run([lab.claude, "--version"]).stdout.strip()
+        print(f"claude:  {version}\ndetachd: {daemon}\nhooks:   {hooks}\nscratch: {lab.root}\n")
+        if prepare:
+            prepare(lab)
+        lab.setup(version)
+        body(lab)
+        lab.teardown_hooks()
+        finished = True
+    finally:
+        lab.stop_daemon()
+        if options.keep or failures or not finished:
+            print(f"\nScratch directory kept: {lab.root}\nDelete it with: rm -rf {lab.root}")
+        else:
+            shutil.rmtree(lab.root)
+            print(f"\nScratch directory removed: {lab.root}")
+
+
+def mock_phases(options, detachd, claude, port):
+    """Everything automated, with the mock model and mock provider."""
+    phase("[mock-model] milestone 3: sessions, messaging not configured", options,
+          detachd, detachd, claude, port, milestone_three)
+
+    tg = TelegramMock()
+    threading.Thread(target=tg.serve_forever, daemon=True).start()
+    try:
+        phase("[mock-provider] notifications through the daemon", options, detachd, detachd,
+              claude, port, lambda lab: notification_scenarios(lab, tg),
+              prepare=lambda lab: lab.configure_telegram(tg))
+    finally:
+        tg.shutdown()
+        tg.server_close()
+
+    tg = TelegramMock()
+    threading.Thread(target=tg.serve_forever, daemon=True).start()
+    try:
+        phase("[mock-provider] the token file is missing", options, detachd, detachd, claude,
+              port, credentials_missing,
+              prepare=lambda lab: lab.configure_telegram(tg, write_token=False))
+    finally:
+        tg.shutdown()
+        tg.server_close()
+
+    if options.old_detachd:
+        old = Path(options.old_detachd).resolve()
+        if not os.access(old, os.X_OK):
+            sys.exit(f"Not an executable: {old}")
+        print("\nOlder daemon: the baseline build. Its databases are never shared with the new one.")
+        phase("[mock-model] new hook, older daemon, messaging not configured", options,
+              old, detachd, claude, port, older_daemon_unconfigured)
+
+        tg = TelegramMock()
+        threading.Thread(target=tg.serve_forever, daemon=True).start()
+        try:
+            phase("[mock-provider] new hook, older daemon, messaging configured", options,
+                  old, detachd, claude, port, lambda lab: older_daemon_configured(lab, tg),
+                  prepare=lambda lab: lab.configure_telegram(tg))
+        finally:
+            tg.shutdown()
+            tg.server_close()
+
+        tg = TelegramMock()
+        threading.Thread(target=tg.serve_forever, daemon=True).start()
+        try:
+            phase("[mock-provider] older hook, new daemon", options, detachd, old, claude, port,
+                  lambda lab: older_hook(lab, tg),
+                  prepare=lambda lab: lab.configure_telegram(tg))
+        finally:
+            tg.shutdown()
+            tg.server_close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--detachd", required=True, help="the detachd executable to test")
     parser.add_argument("--claude", default=shutil.which("claude"), help="default: from PATH")
+    parser.add_argument("--old-detachd", help="the pre-checkpoint-6 baseline build, for "
+                        "older-daemon compatibility")
     parser.add_argument("--interactive", action="store_true", help="you drive the Claude UI")
+    parser.add_argument("--real-provider", metavar="CONFIG_DIR",
+                        help="a detachd configuration directory for a real service (opt-in)")
+    parser.add_argument("--label", help="with --real-provider: the service, e.g. official")
     parser.add_argument("--keep", action="store_true", help="keep the scratch directory")
     options = parser.parse_args()
     if os.geteuid() == 0:
@@ -431,29 +886,23 @@ def main():
     before = user_settings()
     server = ThreadingHTTPServer(("127.0.0.1", 0), MockApi)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    lab = Lab(str(detachd), str(Path(options.claude).absolute()), server.server_port)
-    finished = False
+    claude = str(Path(options.claude).absolute())
     try:
-        version = lab.run([lab.claude, "--version"]).stdout.strip()
-        print(f"claude:  {version}\ndetachd: {detachd}\nscratch: {lab.root}\n")
         managed = Path("/etc/claude-code/managed-settings.json")
         if managed.exists():
             print(f"note: {managed} applies to these runs too and may block hooks\n")
-        lab.setup(version)
-        (interactive if options.interactive else automated)(lab)
-        lab.teardown_hooks()
-        check("the mock served Claude's requests", MockApi.requests > 0)
-        finished = True
+        if options.real_provider:
+            real_provider(options, detachd, claude, server.server_port)
+        elif options.interactive:
+            phase("[mock-model] interactive", options, detachd, detachd, claude,
+                  server.server_port, interactive)
+        else:
+            mock_phases(options, detachd, claude, server.server_port)
     finally:
-        lab.stop_daemon()
         server.shutdown()
         check("your own Claude settings are unchanged", user_settings() == before)
-        if options.keep or failures or not finished:
-            print(f"\nScratch directory kept: {lab.root}\nDelete it with: rm -rf {lab.root}")
-        else:
-            shutil.rmtree(lab.root)
-            print(f"\nScratch directory removed: {lab.root}")
 
+    check("the mock model served Claude's requests", MockApi.requests > 0)
     print("\nALL CHECKS PASSED" if not failures else f"\n{len(failures)} CHECK(S) FAILED")
     sys.exit(1 if failures else 0)
 
