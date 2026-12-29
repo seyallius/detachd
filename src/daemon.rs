@@ -877,18 +877,34 @@ mod tests {
         let paths = paths_in(dir.path());
         paths.create_data_dir().unwrap();
         let running = start(&paths, Duration::from_millis(300));
-        let _held: Vec<_> = (0..MAX_LARGE_REQUESTS)
+        let mut held: Vec<_> = (0..MAX_LARGE_REQUESTS)
             .map(|_| stalled_large(&running.socket))
             .collect();
 
-        // The waiting request gets a permit once the stalled ones time out, which is
-        // sooner than the wait for a permit gives up.
+        // The daemon ends each stalled connection when its I/O timeout expires, and
+        // that drops the connection's permit. Reading to end of stream observes the
+        // release exactly, instead of sleeping and hoping.
+        for stream in &mut held {
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut byte = [0; 1];
+            assert_eq!(
+                stream.read(&mut byte).unwrap(),
+                0,
+                "the daemon closes a stalled connection"
+            );
+        }
+
         let reply = running.call(large_command());
 
         assert!(
-            matches!(reply, Ok(Reply::Error(_) | Reply::Projects(_))),
+            matches!(&reply, Ok(Reply::Error(_) | Reply::Projects(_))),
             "{reply:?}"
         );
+        assert!(
+            !matches!(&reply, Ok(Reply::Error(message)) if message.contains("busy")),
+            "a released permit must be granted, not refused: {reply:?}"
+        );
+        drop(held);
         running.stop();
     }
 
