@@ -47,6 +47,9 @@ COMMANDS = {"mock:cd-sub": "cd sub && pwd", "mock:cd-private": "cd private && pw
 BIG_REPLY = "\n".join(f"line {i:07d} " + "x" * 40 for i in range(58000))
 # A dummy token. Only the mock accepts it; it is never printed.
 TOKEN = "123456:mock-token-not-real"
+# The bot id the token names. Like the real API, the mock's getMe must report this id:
+# Detachd refuses a bot whose reported id differs from the token's.
+BOT_ID = int(TOKEN.split(":")[0])
 
 
 class MockApi(BaseHTTPRequestHandler):
@@ -146,18 +149,29 @@ class TelegramHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("content-length") or 0)
+        raw = self.rfile.read(length)
         try:
-            body = json.loads(self.rfile.read(length) or b"{}")
+            body = json.loads(raw or b"{}")
         except ValueError:
+            # Recorded as malformed rather than hidden: the check that reads it fails.
+            self.server.record("(body is not JSON)")
             body = {}
-        if self.path.endswith("/sendMessage"):
-            code, payload = self.server.answer_send(body)
-        elif self.path.endswith("/getMe"):
-            code, payload = 200, {"ok": True, "result": {"id": 123, "is_bot": True}}
-        elif self.path.endswith("/getChat"):
-            code, payload = 200, {"ok": True, "result": {"id": 42, "type": "private"}}
+        prefix = f"/bot{TOKEN}/"
+        if not self.path.startswith(prefix):
+            # A request for another token, or a path Detachd should not use.
+            self.server.record("(unexpected token or path)")
+            code, payload = 401, {"ok": False, "error_code": 401, "description": "Unauthorized"}
         else:
-            code, payload = 404, {"ok": False, "error_code": 404, "description": "Not Found"}
+            method = self.path[len(prefix):]
+            self.server.record(method)
+            if method == "sendMessage":
+                code, payload = self.server.answer_send(body)
+            elif method == "getMe":
+                code, payload = 200, {"ok": True, "result": {"id": BOT_ID, "is_bot": True}}
+            elif method == "getChat":
+                code, payload = 200, {"ok": True, "result": {"id": 42, "type": "private"}}
+            else:
+                code, payload = 404, {"ok": False, "error_code": 404, "description": "Not Found"}
         data = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("content-type", "application/json")
@@ -180,7 +194,12 @@ class TelegramMock(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.default = 200
         self.sends = []
+        self.calls = []  # every method name requested, including refused ones
         self.next_id = 100
+
+    def record(self, method):
+        with self.lock:
+            self.calls.append(method)
 
     def answer_send(self, body):
         with self.lock:
@@ -383,17 +402,44 @@ class Lab:
 
 
 def headless(lab, prompt, cwd, resume=None, allow_bash=False):
-    """Runs `claude -p`, returning the process, its events and its result event."""
+    """Runs `claude -p`. Returns the process, its parsed events, its result event, and a
+    list describing each malformed line (where it is, its length, the JSON error and
+    whether it was the last line). Malformed lines are reported by a failed check, never
+    dropped. Every run's raw output is kept in the scratch directory."""
     args = [lab.claude, "-p", prompt, "--output-format", "stream-json", "--verbose",
             "--include-hook-events"]
     if resume:
         args += ["--resume", resume]
     if allow_bash:
         args += ["--allowedTools", "Bash"]
-    done = lab.run(args, cwd=cwd)
-    events = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+    # stdout goes to a file, not a pipe, so that nothing between Claude and this script
+    # can cut a line. The file is kept in the scratch directory for diagnosis.
+    count = len(list(lab.root.glob("claude-output-*.txt"))) + 1
+    saved = lab.root / f"claude-output-{count}.txt"
+    with open(saved, "w", encoding="utf-8") as out:
+        done = subprocess.run(
+            args, cwd=cwd or lab.app, env=lab.env, stdin=subprocess.DEVNULL, stdout=out,
+            stderr=subprocess.PIPE, text=True, timeout=120,
+        )
+    text = saved.read_text(encoding="utf-8", errors="replace")
+    lines = text.split("\n")  # JSON Lines end at LF only; splitlines() also breaks at U+2028
+    events, malformed = [], []
+    for number, line in enumerate(lines, 1):
+        if not line.startswith("{"):
+            continue
+        try:
+            events.append(json.loads(line))
+        except ValueError as error:
+            malformed.append({
+                "line": number, "of": len(lines), "length": len(line),
+                "error": error.msg, "position": error.pos,
+                "last_line": number == len(lines), "ends_with_lf": text.endswith("\n"),
+                "output_bytes": len(text.encode("utf-8")),
+            })
+    if malformed:
+        malformed.append({"raw output saved to": str(saved)})
     result = next((e for e in events if e.get("type") == "result"), {})
-    return done, events, result
+    return done, events, result, malformed
 
 
 def turn_full(lab, label, prompt, cwd, resume=None, allow_bash=False, detachd_exit=0):
@@ -401,13 +447,14 @@ def turn_full(lab, label, prompt, cwd, resume=None, allow_bash=False, detachd_ex
     saw as (CLAUDE_PROJECT_DIR, cwd), and both Stop hooks' results. Detachd's hook must
     exit `detachd_exit`: 0 for a quiet turn, 1 for a diagnostic. Never 2."""
     before = len(lab.observations())
-    done, events, result = headless(lab, prompt, cwd, resume, allow_bash)
+    done, events, result, malformed = headless(lab, prompt, cwd, resume, allow_bash)
     hooks = [e for e in events
              if e.get("subtype") == "hook_response" and e.get("hook_event") == "Stop"]
 
     print(f"\n-- {label}")
     check("claude completed the turn", done.returncode == 0 and result.get("is_error") is False,
           done.stderr or done.stdout)
+    check("every output line that starts with { is valid JSON", not malformed, malformed)
     expected = sorted([0, detachd_exit])
     if detachd_exit == 0:
         exit_label = "both Stop hooks ran (yours and Detachd's): exit 0, no output"
@@ -464,7 +511,7 @@ def automated(lab):
 
     # Newer versions can resume from elsewhere; 2.1.207 cannot. Either is fine.
     print("\n-- probe: resume the first session from a subdirectory")
-    done, _, result = headless(lab, "from sub", sub, resume=native)
+    done, _, result, _ = headless(lab, "from sub", sub, resume=native)
     if done.returncode == 0 and result.get("is_error") is False:
         print("note  this claude can resume from another directory")
         expected = [(ours, "app", f"claude:{native}", str(sub))]
@@ -548,12 +595,54 @@ def control(lab, tg, expected):
     return expected + 1
 
 
+class Halt(Exception):
+    """Stops the scenarios that depend on a failed one. The failure is already recorded."""
+
+
+def redact(text):
+    """Hides the dummy token, and anything shaped like a bot token, in logged text."""
+    text = text.replace(TOKEN, "<token>")
+    return re.sub(r"\d+:[A-Za-z0-9_-]{20,}", "<token>", text)
+
+
+def diagnose(lab, tg=None):
+    """Sanitized facts about a failed delivery: the sender and queue status, the methods
+    Detachd requested from the mock and the statuses it got back, and the tail of the
+    daemon log. No message text, no chat id and no token is printed."""
+    print(f"      status:  {delivery_line(lab)}")
+    if tg is not None:
+        with tg.lock:
+            methods = {m: tg.calls.count(m) for m in sorted(set(tg.calls))}
+            statuses = [status for status, _ in tg.sends]
+        print(f"      mock:    requests by method {methods}; send statuses {statuses}")
+    if lab.log.exists() and tg is not None:  # the real-provider log may name your chat
+        for line in lab.log.read_text(errors="replace").splitlines()[-20:]:
+            print(f"      log:     {redact(line)[:300]}")
+
+
+def require_sender(lab, tg, skipped):
+    """A check that nothing is sent is meaningful only if the sender could send. Raises
+    Halt, naming the skipped checks, unless the sender is connected."""
+    print("\n-- sender readiness")
+    ready = wait_until(lambda: delivery_line(lab).startswith("Delivery: connected;"))
+    check("the sender connected to the mock bot and chat", ready, delivery_line(lab))
+    if not ready:
+        diagnose(lab, tg)
+        raise Halt(f"the sender never connected; {skipped} skipped")
+
+
 def notification_scenarios(lab, tg):
     app, private, other = lab.app, lab.app / "private", lab.root / "work/other"
 
+    require_sender(lab, tg, "the notification scenarios were")
     print("\n-- completions reach Telegram")
     native, _, _ = turn_full(lab, "a completion in an enabled project", "hello", app)
-    check("one message was sent for it", sent_exactly(tg, 1), len(tg.accepted()))
+    delivered = sent_exactly(tg, 1)
+    check("one message was sent for it", delivered, len(tg.accepted()))
+    if not delivered:
+        diagnose(lab, tg)
+        raise Halt("the first completion was not delivered; the notification scenarios were "
+                   "skipped")
     first = tg.accepted()[0] if tg.accepted() else {}
     check("the message names the project and session, then gives the reply",
           header_session(first) is not None and plain(first).endswith(REPLY), plain(first))
@@ -676,6 +765,7 @@ def older_daemon_configured(lab, tg):
 
 def older_hook(lab, tg):
     print("\n-- older hook, new daemon")
+    require_sender(lab, tg, "the older-hook check was")
     turn_full(lab, "an older hook sends a turn without its reply", "hello", lab.app)
     check("the new daemon records the session",
           wait_until(lambda: len(lab.sessions()) == 1), lab.sessions())
@@ -797,7 +887,11 @@ def phase(title, options, daemon, hooks, claude, port, body, prepare=None):
         if prepare:
             prepare(lab)
         lab.setup(version)
-        body(lab)
+        try:
+            body(lab)
+        except Halt as halt:
+            print(f"\nstopped: {halt}")
+            failures.append(str(halt))
         lab.teardown_hooks()
         finished = True
     finally:

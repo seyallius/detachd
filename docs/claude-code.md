@@ -83,6 +83,13 @@ that only the control was sent. Claude runs its turns one after another, and eac
 hook exits only after the daemon has answered it, so the control's delivery shows
 the earlier requests were processed.
 
+Every notification scenario first waits for the sender to report `connected` to the
+mock bot and chat. If it does not, the harness prints the sender status, the methods
+it received and the tail of the daemon log (token redacted), and skips the scenarios
+that depend on delivery. A "nothing was sent" result means nothing without that
+connection. Claude's stdout goes to a file in the scratch directory; a line that is
+not valid JSON is reported with its position, and the raw output is kept there.
+
 Milestone 3's checks passed with 2.1.207 and 2.1.358 on an earlier harness; the
 interactive form was tried with 2.1.207 only. The notification and older-daemon
 scenarios have not yet been run.
