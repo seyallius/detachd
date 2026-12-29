@@ -714,7 +714,19 @@ def notification_scenarios(lab, tg):
 
     print("\n-- an oversized reply is stated, never truncated")
     before = len(tg.accepted())
-    turn_full(lab, "a reply above the notification size limit", "mock:big", app)
+    # Detachd's hook exits 1 with one diagnostic; the observation hook exits 0 quietly.
+    # Hooks are identified by their exit codes, not by the order they ran in.
+    _, _, hooks = turn_full(lab, "a reply above the notification size limit", "mock:big", app,
+                            detachd_exit=1)
+    diagnostic = [h for h in hooks if h.get("exit_code") == 1]
+    quiet = [h for h in hooks if h.get("exit_code") == 0]
+    stderr = (diagnostic[0].get("stderr") or "") if len(diagnostic) == 1 else ""
+    reply_bytes = len(BIG_REPLY.encode("utf-8"))
+    check("Detachd's hook prints one diagnostic: the reply's byte count and a queued notice",
+          len(quiet) == 1 and not (quiet[0].get("stderr") or "")
+          and stderr.startswith("detachd hook: ") and stderr.count("\n") == 1
+          and f"the reply of {reply_bytes} bytes" in stderr and "a notice was queued" in stderr,
+          [(h.get("exit_code"), h.get("stderr")) for h in hooks])
     check("one message was sent for it", sent_exactly(tg, before + 1), len(tg.accepted()))
     expected = before + 1
     notice = plain(tg.accepted()[-1]) if tg.accepted() else ""
