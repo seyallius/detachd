@@ -45,7 +45,10 @@ pub(crate) enum OutboxError {
 /// Why a notification was not queued. Nothing else was changed, so the session
 /// and execution it belongs to are unaffected.
 #[derive(Debug, thiserror::Error)]
-#[allow(dead_code, reason = "enqueue has no production caller until hook integration")]
+#[allow(
+    dead_code,
+    reason = "enqueue has no production caller until hook integration"
+)]
 pub(crate) enum EnqueueError {
     #[error("this notification is {bytes} bytes; the limit is {limit} bytes")]
     TooLarge { bytes: i64, limit: i64 },
@@ -66,7 +69,10 @@ pub(crate) enum EnqueueError {
 }
 
 /// A notification to queue for one destination.
-#[allow(dead_code, reason = "enqueue has no production caller until hook integration")]
+#[allow(
+    dead_code,
+    reason = "enqueue has no production caller until hook integration"
+)]
 pub(crate) struct NewNotification<'a> {
     pub session: &'a SessionId,
     pub instance: &'a ProviderInstanceId,
@@ -190,7 +196,10 @@ impl Database {
     /// Queues `new` in its own transaction. Use [`enqueue_in`] to queue it in the
     /// caller's transaction, so that it commits together with the outcome it
     /// belongs to.
-    #[allow(dead_code, reason = "enqueue has no production caller until hook integration")]
+    #[allow(
+        dead_code,
+        reason = "enqueue has no production caller until hook integration"
+    )]
     pub(crate) fn enqueue(
         &mut self,
         new: &NewNotification<'_>,
@@ -456,7 +465,10 @@ impl Database {
 
 /// Queues `new` inside the caller's transaction. Admission is checked before the
 /// insert. A refusal inserts nothing, and the caller decides what to commit.
-#[allow(dead_code, reason = "enqueue has no production caller until hook integration")]
+#[allow(
+    dead_code,
+    reason = "enqueue has no production caller until hook integration"
+)]
 pub(crate) fn enqueue_in(
     tx: &Transaction<'_>,
     new: &NewNotification<'_>,
@@ -558,7 +570,12 @@ fn record_mapping(tx: &Transaction<'_>, current: &Current, part: &Part) -> rusql
         "INSERT INTO message_mappings \
          (provider_instance, conversation_id, message_id, session_id) \
          VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
-        params![current.instance, current.conversation, message, current.session],
+        params![
+            current.instance,
+            current.conversation,
+            message,
+            current.session
+        ],
     )?;
     let owner: String = tx.query_row(
         "SELECT session_id FROM message_mappings \
@@ -747,13 +764,23 @@ mod tests {
                 "SELECT state, cursor, content IS NULL, ambiguous_count, last_error \
                  FROM outbox WHERE id = ?1",
                 [id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .unwrap()
     }
 
     fn count(db: &Database, sql: &str) -> i64 {
-        db.connection().query_row(sql, [], |row| row.get(0)).unwrap()
+        db.connection()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
     }
 
     #[test]
@@ -911,7 +938,9 @@ mod tests {
         assert_eq!(count(&db, "SELECT count(*) FROM delivered_parts"), 0);
         let owner: String = db
             .connection()
-            .query_row("SELECT session_id FROM message_mappings", [], |row| row.get(0))
+            .query_row("SELECT session_id FROM message_mappings", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(owner, other.id.to_string());
     }
@@ -981,7 +1010,10 @@ mod tests {
 
         assert!(state(&db, &ids[0]).2, "the oldest content is evicted");
         assert!(!state(&db, &ids[8]).2, "the newest content is kept");
-        assert_eq!(count(&db, "SELECT count(*) FROM outbox WHERE state = 'failed'"), 9);
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox WHERE state = 'failed'"),
+            9
+        );
     }
 
     #[test]
@@ -1030,8 +1062,8 @@ mod tests {
         let over = "é".repeat(1024 * 1024 + 1);
 
         let content = Markdown::new(&at_limit).unwrap();
-        assert!(db
-            .enqueue(
+        assert!(
+            db.enqueue(
                 &NewNotification {
                     session: &session,
                     instance: &to,
@@ -1040,7 +1072,8 @@ mod tests {
                 },
                 NOW,
             )
-            .is_ok());
+            .is_ok()
+        );
         let content = Markdown::new(&over).unwrap();
         let refused = db.enqueue(
             &NewNotification {
@@ -1075,8 +1108,15 @@ mod tests {
             NOW,
         );
 
-        assert!(matches!(refused, Err(EnqueueError::PendingBytesFull { .. })));
-        assert_eq!(count(&db, "SELECT count(*) FROM outbox"), 8, "nothing changed");
+        assert!(matches!(
+            refused,
+            Err(EnqueueError::PendingBytesFull { .. })
+        ));
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox"),
+            8,
+            "nothing changed"
+        );
     }
 
     #[test]
@@ -1119,7 +1159,10 @@ mod tests {
             count(&db, "SELECT count(*) FROM outbox WHERE state = 'discarded'"),
             2
         );
-        assert_eq!(count(&db, "SELECT count(*) FROM outbox WHERE content IS NOT NULL"), 0);
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox WHERE content IS NOT NULL"),
+            0
+        );
         assert_eq!(count(&db, "SELECT count(*) FROM delivered_parts"), 1);
         assert_eq!(count(&db, "SELECT count(*) FROM message_mappings"), 1);
     }
@@ -1305,6 +1348,13 @@ mod tests {
 
         let stats = db.outbox_stats(&active, &conversation()).unwrap();
 
-        assert_eq!(stats, Stats { active: 1, held: 1, failed: 0 });
+        assert_eq!(
+            stats,
+            Stats {
+                active: 1,
+                held: 1,
+                failed: 0
+            }
+        );
     }
 }

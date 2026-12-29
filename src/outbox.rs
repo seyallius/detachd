@@ -320,15 +320,7 @@ async fn deliver_one<P: MessagingProvider>(
         )
     } else {
         let step = provider.send_next(conversation, &plan, &before).await;
-        decide(
-            provider,
-            &plan,
-            &before,
-            step,
-            counters,
-            timing,
-            now_ms(),
-        )
+        decide(provider, &plan, &before, step, counters, timing, now_ms())
     };
 
     if commit(worker, &id, attempt, settlement, timing).await? == Settled::Conflict {
@@ -550,8 +542,8 @@ mod tests {
     use crate::{
         adapters::persistence::{Database, NewNotification},
         domain::{
-            AbsolutePath, AgentKind, MessageId, NativeSession, NativeSessionId, Project,
-            ProjectId, ProjectName, ProviderInstanceId, Session, SessionId,
+            AbsolutePath, AgentKind, MessageId, NativeSession, NativeSessionId, Project, ProjectId,
+            ProjectName, ProviderInstanceId, Session, SessionId,
         },
         messaging::{Markdown, Sent},
     };
@@ -837,10 +829,20 @@ mod tests {
         delivery.finish(Duration::from_secs(5)).await;
 
         assert_eq!(fake.sends(), 3);
-        assert_eq!(count(&worker, "SELECT count(*) FROM delivered_parts").await, 3);
-        assert_eq!(count(&worker, "SELECT count(*) FROM message_mappings").await, 3);
         assert_eq!(
-            count(&worker, "SELECT count(*) FROM outbox WHERE content IS NOT NULL").await,
+            count(&worker, "SELECT count(*) FROM delivered_parts").await,
+            3
+        );
+        assert_eq!(
+            count(&worker, "SELECT count(*) FROM message_mappings").await,
+            3
+        );
+        assert_eq!(
+            count(
+                &worker,
+                "SELECT count(*) FROM outbox WHERE content IS NOT NULL"
+            )
+            .await,
             0
         );
     }
@@ -865,7 +867,10 @@ mod tests {
         delivery.finish(Duration::from_secs(5)).await;
 
         assert_eq!(fake.sends(), 1, "the message was sent once");
-        assert_eq!(count(&worker, "SELECT count(*) FROM message_mappings").await, 1);
+        assert_eq!(
+            count(&worker, "SELECT count(*) FROM message_mappings").await,
+            1
+        );
     }
 
     #[tokio::test]
@@ -885,7 +890,10 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(result, Err(SenderError::Persistence { tries: 3, .. })));
+        assert!(matches!(
+            result,
+            Err(SenderError::Persistence { tries: 3, .. })
+        ));
         assert_eq!(fake.sends(), 1);
         assert_eq!(state_of(&worker, id).await, "sending");
 
@@ -918,7 +926,11 @@ mod tests {
         delivery.finish(Duration::from_secs(5)).await;
 
         let seen = fake.seen.lock().unwrap().clone();
-        assert_eq!(seen, ["0", "html-rung"], "the retry starts from the saved position");
+        assert_eq!(
+            seen,
+            ["0", "html-rung"],
+            "the retry starts from the saved position"
+        );
     }
 
     #[tokio::test]
@@ -958,7 +970,10 @@ mod tests {
         delivery.finish(Duration::from_secs(5)).await;
 
         assert_eq!(fake.sends(), 2, "the rest is not sent after a failure");
-        assert_eq!(count(&worker, "SELECT count(*) FROM delivered_parts").await, 1);
+        assert_eq!(
+            count(&worker, "SELECT count(*) FROM delivered_parts").await,
+            1
+        );
     }
 
     #[tokio::test]
@@ -972,8 +987,14 @@ mod tests {
         delivery.finish(Duration::from_secs(5)).await;
 
         assert_eq!(fake.sends(), 1, "the same units are not sent again");
-        assert_eq!(count(&worker, "SELECT count(*) FROM delivered_parts").await, 1);
-        assert_eq!(count(&worker, "SELECT count(*) FROM message_mappings").await, 1);
+        assert_eq!(
+            count(&worker, "SELECT count(*) FROM delivered_parts").await,
+            1
+        );
+        assert_eq!(
+            count(&worker, "SELECT count(*) FROM message_mappings").await,
+            1
+        );
     }
 
     #[tokio::test]
@@ -1022,7 +1043,10 @@ mod tests {
         delivery.finish(Duration::from_secs(5)).await;
 
         assert_eq!(state_of(&worker, first).await, "failed");
-        assert_eq!(count(&worker, "SELECT count(*) FROM delivered_parts").await, 1);
+        assert_eq!(
+            count(&worker, "SELECT count(*) FROM delivered_parts").await,
+            1
+        );
     }
 
     #[tokio::test]
@@ -1100,7 +1124,10 @@ mod tests {
         delivery.finish(Duration::from_millis(20)).await;
 
         assert_eq!(state_of(&worker, id).await, "sending");
-        assert_eq!(count(&worker, "SELECT count(*) FROM message_mappings").await, 0);
+        assert_eq!(
+            count(&worker, "SELECT count(*) FROM message_mappings").await,
+            0
+        );
         block_commits(&worker, false).await;
     }
 
@@ -1235,7 +1262,15 @@ mod tests {
         timing: Timing,
         now: i64,
     ) -> (Settlement, Flow) {
-        decide(fake, &1, &Cursor::from_stored("0".to_owned()), step, counters, timing, now)
+        decide(
+            fake,
+            &1,
+            &Cursor::from_stored("0".to_owned()),
+            step,
+            counters,
+            timing,
+            now,
+        )
     }
 
     fn transient() -> Step {
@@ -1292,7 +1327,11 @@ mod tests {
         assert_eq!(flow.not_before, Some(600_000));
         assert!(matches!(
             settlement,
-            Settlement::Retry { until_ms: 600_000, ambiguous: false, .. }
+            Settlement::Retry {
+                until_ms: 600_000,
+                ambiguous: false,
+                ..
+            }
         ));
     }
 
@@ -1308,8 +1347,20 @@ mod tests {
         let (first, _) = decide_once(&fake, &mut counters, throttled(), Timing::DEFAULT, 0);
         let (second, _) = decide_once(&fake, &mut counters, throttled(), Timing::DEFAULT, 0);
 
-        assert!(matches!(first, Settlement::Retry { until_ms: 1_000, .. }));
-        assert!(matches!(second, Settlement::Retry { until_ms: 2_000, .. }));
+        assert!(matches!(
+            first,
+            Settlement::Retry {
+                until_ms: 1_000,
+                ..
+            }
+        ));
+        assert!(matches!(
+            second,
+            Settlement::Retry {
+                until_ms: 2_000,
+                ..
+            }
+        ));
         assert_eq!(counters.failures, 0);
     }
 }
