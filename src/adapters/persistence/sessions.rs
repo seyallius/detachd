@@ -25,6 +25,7 @@ impl Database {
     /// Records `session`. A session already known by its agent and native id
     /// keeps its internal id and moves to the given project and directory.
     /// Returns true if it was new.
+    #[cfg(test)]
     pub(crate) fn record_session(&mut self, session: &Session) -> Result<bool, StoreError> {
         let tx = self
             .conn

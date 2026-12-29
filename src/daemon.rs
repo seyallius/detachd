@@ -136,7 +136,7 @@ async fn run_daemon(
     telegram: Option<&TelegramSettings>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), DaemonError> {
-    let daemon = Daemon::bind(paths)?;
+    let daemon = Daemon::bind(paths, telegram)?;
     let delivery = telegram.map(|settings| {
         start_telegram(
             settings,
@@ -216,12 +216,16 @@ struct Context {
     database: Arc<Worker>,
     directories: Directories,
     large: Arc<Semaphore>,
+    /// The configured messaging, if any, and the token file that completes a
+    /// destination. Read per completion, so a rotated token takes effect.
+    telegram: Option<TelegramSettings>,
+    token_file: PathBuf,
 }
 
 impl Daemon {
     /// Takes the instance locks, opens the database and binds the socket. Must
     /// be called inside a Tokio runtime.
-    fn bind(paths: &Paths) -> Result<Self, DaemonError> {
+    fn bind(paths: &Paths, telegram: Option<&TelegramSettings>) -> Result<Self, DaemonError> {
         let socket = paths.socket_file()?;
         let runtime_dir = paths.runtime_dir()?;
         create_private_dir(runtime_dir).map_err(io_error("create", runtime_dir))?;
@@ -269,6 +273,8 @@ impl Daemon {
                 database,
                 directories: Directories::default(),
                 large: Arc::new(Semaphore::new(MAX_LARGE_REQUESTS)),
+                telegram: telegram.cloned(),
+                token_file: paths.telegram_token_file(),
             }),
             io_timeout: IO_TIMEOUT,
             drain_timeout: DRAIN_TIMEOUT,
@@ -516,9 +522,19 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
         }
         Ok(Command::Sessions) => (sessions::list(&context.database).await, false),
         Ok(Command::Capabilities) => (
-            Reply::Capabilities(ipc::Capabilities { completions: false }),
+            Reply::Capabilities(ipc::Capabilities { completions: true }),
             false,
         ),
+        Ok(Command::Completion(completion)) => {
+            let messaging = sessions::Messaging {
+                settings: context.telegram.as_ref(),
+                token_file: &context.token_file,
+            };
+            let reply =
+                sessions::complete(&context.database, &context.directories, messaging, completion)
+                    .await;
+            (reply, false)
+        }
         Err(error) => {
             tracing::debug!(%error, "rejected a request");
             (Reply::Error(error.to_string()), false)
@@ -548,7 +564,10 @@ mod tests {
             NotificationId, Project, ProjectId, ProjectName, ProviderInstanceId, Session,
             SessionId,
         },
-        ipc::{CallError, CompletedTurn, ProjectRequest},
+        ipc::{
+            CallError, CompletedTurn, Completion, CompletionReport, NotificationOutcome,
+            ProjectRequest, ReplyText, SkipReason,
+        },
         messaging::Markdown,
     };
 
@@ -624,7 +643,7 @@ mod tests {
         let id = seed_in_flight(&paths);
 
         block_on_then_abandon(async {
-            let _daemon = Daemon::bind(&paths).unwrap();
+            let _daemon = Daemon::bind(&paths, None).unwrap();
         })
         .unwrap();
 
@@ -639,7 +658,7 @@ mod tests {
         let id = seed_in_flight(&paths);
 
         block_on_then_abandon(async {
-            let _first = Daemon::bind(&paths).unwrap();
+            let _first = Daemon::bind(&paths, None).unwrap();
             // The first daemon's own recovery has run. Now a send is in flight again.
             let mut db = Database::open(&paths.database_file()).unwrap();
             let instance = ProviderInstanceId::new("telegram:a#1").unwrap();
@@ -648,7 +667,7 @@ mod tests {
                 db.claim_next(&instance, &conversation, i64::MAX).unwrap(),
                 Claim::Due(_)
             ));
-            assert!(Daemon::bind(&paths).is_err());
+            assert!(Daemon::bind(&paths, None).is_err());
         })
         .unwrap();
 
@@ -669,7 +688,7 @@ mod tests {
         let (ready, is_ready) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             block_on_then_abandon(async {
-                let mut daemon = Daemon::bind(&paths).unwrap();
+                let mut daemon = Daemon::bind(&paths, None).unwrap();
                 daemon.io_timeout = io_timeout;
                 daemon.drain_timeout = Duration::from_millis(200);
                 ready.send(()).unwrap();
@@ -811,6 +830,45 @@ mod tests {
     }
 
     #[test]
+    fn a_completion_is_recorded_over_the_socket_and_reports_messaging_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let app = dir.path().join("app");
+        fs::create_dir(&app).unwrap();
+        let app = app.canonicalize().unwrap();
+        let running = start(&paths, IO_TIMEOUT);
+        running
+            .call(Command::Project(ProjectRequest::Add {
+                path: app.clone().into_os_string(),
+                name: None,
+            }))
+            .unwrap();
+
+        let reply = running.call(Command::Completion(Completion {
+            turn: CompletedTurn {
+                agent: "claude".to_owned(),
+                session_id: "n1".to_owned(),
+                start_dir: app.clone().into_os_string(),
+                current_dir: app.into_os_string(),
+            },
+            background_tasks: 0,
+            reply: ReplyText::Text {
+                text: "done".to_owned(),
+            },
+        }));
+
+        assert_eq!(
+            reply.unwrap(),
+            Reply::Completed(CompletionReport {
+                recorded: true,
+                notification: NotificationOutcome::Skipped(SkipReason::NotConfigured),
+            })
+        );
+        running.stop();
+    }
+
+    #[test]
     fn a_capability_probe_is_answered_without_the_database() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_in(dir.path());
@@ -821,7 +879,7 @@ mod tests {
 
         assert_eq!(
             reply.unwrap(),
-            Reply::Capabilities(ipc::Capabilities { completions: false })
+            Reply::Capabilities(ipc::Capabilities { completions: true })
         );
         running.stop();
     }

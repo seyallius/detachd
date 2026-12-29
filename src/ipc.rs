@@ -44,6 +44,42 @@ pub enum Command {
     /// What the daemon supports. Answered without the database, so it stays quick
     /// even when the database is busy. Clients ask before sending a newer request.
     Capabilities,
+    /// A completed turn with its reply. The daemon records the session and queues
+    /// the notification in one transaction. Only sent to a daemon whose
+    /// capabilities say `completions`.
+    Completion(Completion),
+}
+
+/// A completed turn and its reply, as the hook sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Completion {
+    pub turn: CompletedTurn,
+    /// How many background tasks the agent reports as in flight. Only the count
+    /// travels, never their descriptions.
+    pub background_tasks: u32,
+    pub reply: ReplyText,
+}
+
+/// The reply text of a completed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplyText {
+    /// The agent gave no reply text, or it was not a string.
+    Absent,
+    Text { text: String },
+    /// Not sent, because it is too large to transmit even after JSON escaping.
+    /// `bytes` is the length the agent produced. The daemon queues a notice in its
+    /// place, so the owner learns that the reply exists.
+    Omitted {
+        bytes: u64,
+        reason: OmissionReason,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmissionReason {
+    TooLargeToTransmit,
 }
 
 /// A finished agent turn, stripped of the agent's own payload shape. The daemon
@@ -143,7 +179,44 @@ pub enum Reply {
         total: u64,
     },
     Capabilities(Capabilities),
+    /// What became of a completed turn.
+    Completed(CompletionReport),
     Error(String),
+}
+
+/// What the daemon did with a completed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionReport {
+    /// Whether the session was recorded. It is not for a project that is disabled
+    /// or not registered, which is ordinary.
+    pub recorded: bool,
+    pub notification: NotificationOutcome,
+}
+
+/// The fate of a completed turn's notification. Nothing here includes content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationOutcome {
+    Queued,
+    /// Queued as a notice in place of `bytes` of reply text that was left out.
+    QueuedOmitted { bytes: u64 },
+    Skipped(SkipReason),
+    /// Refused by the queue's limits, with the reason. The session is recorded.
+    Refused(String),
+}
+
+/// Why a notification was not queued, when that is expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The turn is outside an enabled project.
+    NotAuthorized,
+    /// Muted globally or for the project.
+    Muted,
+    /// Messaging is not configured.
+    NotConfigured,
+    /// Messaging is configured, but its token is missing or invalid.
+    CredentialsUnavailable,
 }
 
 /// What the running daemon supports. A field a daemon does not know is absent,

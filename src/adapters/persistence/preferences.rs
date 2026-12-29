@@ -11,7 +11,7 @@
     reason = "notification controls call these; wired by the notification controls commit"
 )]
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 use super::{Database, StoreError, outbox, projects::by_name};
 use crate::domain::{Project, ProjectId, ProjectName};
@@ -69,6 +69,18 @@ impl Database {
             |row| row.get(0),
         )?)
     }
+}
+
+/// Whether notifications for `project` are muted, globally or by the project. Reads
+/// on `conn`, so that admission can decide it in its own transaction.
+pub(super) fn muted_in(conn: &Connection, project: &ProjectId) -> Result<bool, StoreError> {
+    let (global, own): (bool, bool) = conn.query_row(
+        "SELECT n.enabled, p.notifications FROM notification_settings AS n \
+         JOIN projects AS p ON p.id = ?1 WHERE n.id = 1",
+        [project.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(!(global && own))
 }
 
 #[cfg(test)]

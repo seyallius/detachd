@@ -5,11 +5,13 @@ mod outbox;
 mod preferences;
 mod projects;
 mod sessions;
+mod turns;
 mod worker;
 
 pub(crate) use outbox::{Claim, Part, Settled, Settlement, Work};
 pub(crate) use projects::StoreError;
 pub(crate) use sessions::StoredSession;
+pub(crate) use turns::{Notice, Queueing, Route, TurnRecord};
 pub(crate) use worker::{Worker, WorkerError};
 
 #[cfg(test)]
@@ -103,7 +105,6 @@ impl Database {
     ///
     /// The job must not touch the filesystem or the network: it holds the write
     /// lock while it runs.
-    #[allow(dead_code, reason = "used by the notification admission commit")]
     pub(crate) fn immediate<T, E: From<rusqlite::Error>>(
         &mut self,
         job: impl FnOnce(&Transaction<'_>) -> Result<T, E>,

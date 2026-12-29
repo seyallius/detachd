@@ -40,6 +40,37 @@ pub(crate) enum Body<'a> {
     Omitted { bytes: u64, reason: Omission },
 }
 
+/// Reply text the daemon owns, so that it can be moved to the database thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedBody {
+    /// Empty or blank text is stated as absent in the notification.
+    Text(String),
+    Omitted {
+        bytes: u64,
+        reason: Omission,
+    },
+}
+
+impl OwnedBody {
+    /// The length of the reply as the agent produced it.
+    pub(crate) fn bytes(&self) -> u64 {
+        match self {
+            Self::Text(text) => text.len() as u64,
+            Self::Omitted { bytes, .. } => *bytes,
+        }
+    }
+
+    pub(crate) fn as_body(&self) -> Body<'_> {
+        match self {
+            Self::Text(text) => Body::Text(text.as_str()),
+            Self::Omitted { bytes, reason } => Body::Omitted {
+                bytes: *bytes,
+                reason: *reason,
+            },
+        }
+    }
+}
+
 /// Composes the notification for one turn: a header naming the agent, the project
 /// and the session, the background tasks still in flight, then the reply text.
 ///

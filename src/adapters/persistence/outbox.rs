@@ -45,10 +45,6 @@ pub(crate) enum OutboxError {
 /// Why a notification was not queued. Nothing else was changed, so the session
 /// and execution it belongs to are unaffected.
 #[derive(Debug, thiserror::Error)]
-#[allow(
-    dead_code,
-    reason = "enqueue has no production caller until hook integration"
-)]
 pub(crate) enum EnqueueError {
     #[error("this notification is {bytes} bytes; the limit is {limit} bytes")]
     TooLarge { bytes: i64, limit: i64 },
@@ -72,10 +68,6 @@ pub(crate) enum EnqueueError {
 }
 
 /// A notification to queue for one destination.
-#[allow(
-    dead_code,
-    reason = "enqueue has no production caller until hook integration"
-)]
 pub(crate) struct NewNotification<'a> {
     pub session: &'a SessionId,
     pub instance: &'a ProviderInstanceId,
@@ -468,10 +460,6 @@ impl Database {
 
 /// Queues `new` inside the caller's transaction. Admission is checked before the
 /// insert. A refusal inserts nothing, and the caller decides what to commit.
-#[allow(
-    dead_code,
-    reason = "enqueue has no production caller until hook integration"
-)]
 pub(crate) fn enqueue_in(
     tx: &Transaction<'_>,
     new: &NewNotification<'_>,
