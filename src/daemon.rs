@@ -15,6 +15,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
 };
 
@@ -42,6 +43,12 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// it is abandoned and recovered as possibly ambiguous on the next start.
 const DELIVERY_GRACE: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// Large requests (above `ipc::MAX_FRAME`) that may be read at once. Each can hold
+/// up to `ipc::MAX_REQUEST_FRAME` bytes while it is read and decoded, so this
+/// bounds that memory. See the estimate in `docs/ARCHITECTURE.md`.
+const MAX_LARGE_REQUESTS: usize = 2;
+/// How long a large request waits for a permit before it is refused as busy.
+const LARGE_WAIT: Duration = Duration::from_secs(1);
 
 /// Failure to start or run the daemon.
 #[derive(Debug, thiserror::Error)]
@@ -208,6 +215,7 @@ struct Context {
     /// notification sender holds a reference too, and is finished before serving ends.
     database: Arc<Worker>,
     directories: Directories,
+    large: Arc<Semaphore>,
 }
 
 impl Daemon {
@@ -260,6 +268,7 @@ impl Daemon {
                 data_dir: paths.data_dir().display().to_string(),
                 database,
                 directories: Directories::default(),
+                large: Arc::new(Semaphore::new(MAX_LARGE_REQUESTS)),
             }),
             io_timeout: IO_TIMEOUT,
             drain_timeout: DRAIN_TIMEOUT,
@@ -397,15 +406,60 @@ async fn handle(mut stream: UnixStream, context: Arc<Context>, io_timeout: Durat
 
 async fn exchange(stream: &mut UnixStream, context: &Context) -> io::Result<bool> {
     let header = stream.read_u32().await?;
-    let request = match ipc::payload_len(header) {
-        Ok(len) => {
-            let mut payload = vec![0; len];
-            stream.read_exact(&mut payload).await?;
-            ipc::decode::<Request>(&payload)
-        }
-        Err(error) => Err(error),
+    let len = match ipc::request_len(header) {
+        Ok(len) => len,
+        // The body is not read, so the client is refused without sending it.
+        Err(error) => return answer(stream, Err(error), context, None).await,
     };
+    // A large request takes its permit before reading any of its body, and keeps it
+    // until it is answered. A stalled body holds the permit only until the
+    // connection's I/O timeout ends the handler, which drops it.
+    let permit = if len > ipc::MAX_FRAME {
+        match acquire_large(context).await {
+            Some(permit) => Some(permit),
+            None => {
+                let busy = "the daemon is busy with other large requests; try again";
+                write_reply(stream, Reply::Error(busy.to_owned())).await?;
+                // Drain the body into nothing before closing. Closing with it unread
+                // can reset the connection before the client reads the reply.
+                let mut body = AsyncReadExt::take(&mut *stream, len as u64);
+                tokio::io::copy(&mut body, &mut tokio::io::sink()).await?;
+                return Ok(false);
+            }
+        }
+    } else {
+        None
+    };
+    let mut payload = Vec::new();
+    let read = AsyncReadExt::take(&mut *stream, len as u64)
+        .read_to_end(&mut payload)
+        .await?;
+    if read != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let request = ipc::decode::<Request>(&payload);
+    drop(payload);
+    answer(stream, request, context, permit).await
+}
+
+/// Waits a bounded time for one of the large-request permits.
+async fn acquire_large(context: &Context) -> Option<OwnedSemaphorePermit> {
+    tokio::time::timeout(LARGE_WAIT, Arc::clone(&context.large).acquire_owned())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Runs a request and sends its reply. `permit` is released once the request has
+/// been processed and before the reply is written.
+async fn answer(
+    stream: &mut UnixStream,
+    request: Result<Request, ProtocolError>,
+    context: &Context,
+    permit: Option<OwnedSemaphorePermit>,
+) -> io::Result<bool> {
     let (reply, stop) = respond(request, context).await;
+    drop(permit);
     let frame = response_frame(reply).map_err(io::Error::other)?;
     let written = stream.write_all(&frame).await;
     // An accepted stop request stands even if the client has already gone.
@@ -413,6 +467,11 @@ async fn exchange(stream: &mut UnixStream, context: &Context) -> io::Result<bool
         return Ok(true);
     }
     written.map(|()| false)
+}
+
+async fn write_reply(stream: &mut UnixStream, reply: Reply) -> io::Result<()> {
+    let frame = response_frame(reply).map_err(io::Error::other)?;
+    stream.write_all(&frame).await
 }
 
 /// Encodes a reply. One too large to send is replaced by an explanation, so the
@@ -456,6 +515,10 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
             (reply, false)
         }
         Ok(Command::Sessions) => (sessions::list(&context.database).await, false),
+        Ok(Command::Capabilities) => (
+            Reply::Capabilities(ipc::Capabilities { completions: false }),
+            false,
+        ),
         Err(error) => {
             tracing::debug!(%error, "rejected a request");
             (Reply::Error(error.to_string()), false)
@@ -669,6 +732,98 @@ mod tests {
 
         assert!(begun.elapsed() < WAIT);
         drop(release);
+    }
+
+    /// A request above the ordinary frame limit. Its path is absolute, so the daemon
+    /// reads it and answers.
+    fn large_command() -> Command {
+        Command::Project(ProjectRequest::Which {
+            path: OsString::from(format!("/{}", "x".repeat(ipc::MAX_FRAME))),
+        })
+    }
+
+    /// A connection that announces a large request and then sends nothing more.
+    fn stalled_large(socket: &Path) -> ClientStream {
+        let mut stream = ClientStream::connect(socket).unwrap();
+        stream
+            .write_all(&((ipc::MAX_FRAME + 1) as u32).to_be_bytes())
+            .unwrap();
+        stream
+    }
+
+    #[test]
+    fn a_large_request_is_read_and_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let running = start(&paths, IO_TIMEOUT);
+
+        let reply = running.call(large_command());
+
+        assert!(
+            matches!(reply, Ok(Reply::Error(_) | Reply::Projects(_))),
+            "{reply:?}"
+        );
+        running.stop();
+    }
+
+    #[test]
+    fn a_large_request_is_refused_as_busy_while_every_permit_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let running = start(&paths, IO_TIMEOUT);
+        let held: Vec<_> = (0..MAX_LARGE_REQUESTS)
+            .map(|_| stalled_large(&running.socket))
+            .collect();
+        // The daemon must accept and take a permit for each stalled header first.
+        std::thread::sleep(Duration::from_millis(200));
+
+        let reply = running.call(large_command());
+
+        assert!(
+            matches!(&reply, Ok(Reply::Error(message)) if message.contains("busy")),
+            "{reply:?}"
+        );
+        drop(held);
+        running.stop();
+    }
+
+    #[test]
+    fn a_stalled_large_request_releases_its_permit_when_its_connection_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let running = start(&paths, Duration::from_millis(300));
+        let _held: Vec<_> = (0..MAX_LARGE_REQUESTS)
+            .map(|_| stalled_large(&running.socket))
+            .collect();
+
+        // The waiting request gets a permit once the stalled ones time out, which is
+        // sooner than the wait for a permit gives up.
+        let reply = running.call(large_command());
+
+        assert!(
+            matches!(reply, Ok(Reply::Error(_) | Reply::Projects(_))),
+            "{reply:?}"
+        );
+        running.stop();
+    }
+
+    #[test]
+    fn a_capability_probe_is_answered_without_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let running = start(&paths, IO_TIMEOUT);
+
+        let reply = running.call(Command::Capabilities);
+
+        assert_eq!(
+            reply.unwrap(),
+            Reply::Capabilities(ipc::Capabilities { completions: false })
+        );
+        running.stop();
     }
 
     #[test]
