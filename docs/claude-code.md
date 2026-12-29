@@ -15,12 +15,18 @@ real model is not covered. Other versions are covered only as far as
   The marker is how `hooks remove` finds it. Other settings are preserved, in
   their order; the file is reformatted with two-space indentation.
 - After each turn the hook sends the daemon the session id, the directory the
-  session started in (`CLAUDE_PROJECT_DIR`) and the current one (`cwd`). No
-  reply text is read yet.
+  session started in (`CLAUDE_PROJECT_DIR`) and the current one (`cwd`). It also
+  sends the reply text from `last_assistant_message` and the number of
+  `background_tasks` when they are present. A value of another shape is left
+  out, and the session is still recorded.
 - The session is recorded if it started in an enabled project and is not working
   inside a disabled one. Detachd keeps its own id beside Claude's.
 - The hook prints nothing on standard output, never exits 2, and waits at most
-  3 s per step for the daemon. With no daemon it does nothing.
+  3 s per step for the daemon. A normal skip, such as a muted or unauthorized
+  project, is silent with exit 0. With no daemon it is silent unless
+  notifications are configured. Then it prints one sanitized line on standard
+  error and exits 1, so the loss is visible in Claude Code's hook output. An
+  unconfigured install stays quiet.
 - Both directories are resolved on disk. If either cannot be, for instance
   because the agent deleted the one it was in, nothing is recorded and Claude
   Code shows a hook error (exit 1).
@@ -91,9 +97,12 @@ The first two must be settled before remote execution is enabled.
 - **Unattended permissions.** Which tools a remote run may use (`--allowedTools`,
   permission mode) is a Milestone 5 decision. Detachd changes nothing today.
 - **Real model.** Everything here was run against a mock API.
-- **Lost events.** A turn that ends while the daemon is down, or whose hook times
-  out, is not buffered. The next turn records the session; Milestone 4 must
-  decide whether a lost completion can be tolerated.
+- **Lost events.** Decided in Milestone 4: completions are not buffered in an
+  offline spool. A turn that ends while the daemon is down, or whose hook cannot
+  reach it in time, is not queued, and the hook reports it as described above.
+  The next turn that reaches the daemon records the session again. A spool would
+  need its own durability, replay and deduplication rules, which the outbox does
+  not provide for events that are not yet authorized.
 - **Interactive payloads** were observed less than headless ones, and the
   fixtures are headless only (see `tests/fixtures/claude/README.md`).
 - **Daemon and `claude`.** `status` and `hooks install` look for `claude` on the
