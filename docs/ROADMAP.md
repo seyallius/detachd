@@ -37,11 +37,13 @@ Verified against the real Claude Code with a mock model API, not the Anthropic A
 - [ ] Decide whether completions lost while the daemon is down or unresponsive need buffering.
 - [x] Implement Telegram-compatible provider and owner configuration.
 - [x] Implement Markdown rendering and lossless chunking.
-- [ ] Persist message associations for every delivered chunk.
+- [x] Persist message associations for every delivered chunk.
 - [ ] Implement global and per-project notification controls.
 - [ ] Validate provider limits and conversation structure.
 
 Verified on the official Telegram Bot API and Rasagram: [Telegram compatibility](telegram.md).
+
+Checkpoint 5 (durable outbox, migration 0002) is verified by build, rustfmt, `clippy -D warnings` and 350 Nextest tests run as a non-root user. Mock-provider integration covers, through the real daemon wiring against a loopback mock Telegram API: startup with a dummy token, session-bound delivery with its mapping and progress recorded together, recovery from a transient failure, restart without resending what was sent, a changed destination holding its rows until reverted, and clean shutdown with pending or in-flight delivery. Not yet verified: real-provider end-to-end delivery through the queue to Telegram or Rasagram. Notification controls and the Claude completion path are checkpoint 6.
 
 Exit: authorized local Claude responses reach the owner's phone; muting works and routing metadata survives restart.
 
