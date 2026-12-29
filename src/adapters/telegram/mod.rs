@@ -4,6 +4,8 @@
 mod client;
 pub mod credentials;
 mod delivery;
+#[cfg(test)]
+pub(crate) mod mock;
 mod render;
 pub mod settings;
 #[cfg(test)]
