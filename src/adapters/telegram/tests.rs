@@ -1031,7 +1031,7 @@ async fn a_position_for_other_content_settings_or_text_is_refused_without_sendin
     // A position from different content.
     let step = provider.send_next(&conversation, &long, &cursor).await;
     assert!(
-        matches!(step.outcome, Err(DeliveryError::Paused { .. })),
+        matches!(step.outcome, Err(DeliveryError::Stale { .. })),
         "{:?}",
         step.outcome
     );
@@ -1041,7 +1041,7 @@ async fn a_position_for_other_content_settings_or_text_is_refused_without_sendin
     assert!(!provider.is_complete(&short, &garbage));
     let step = provider.send_next(&conversation, &short, &garbage).await;
     assert!(
-        matches!(step.outcome, Err(DeliveryError::Paused { .. })),
+        matches!(step.outcome, Err(DeliveryError::Stale { .. })),
         "{:?}",
         step.outcome
     );
@@ -1051,7 +1051,7 @@ async fn a_position_for_other_content_settings_or_text_is_refused_without_sendin
     let plain_plan = plain.plan(&markdown("one")).expect("fits");
     let step = plain.send_next(&conversation, &plain_plan, &cursor).await;
     assert!(
-        matches!(step.outcome, Err(DeliveryError::Paused { .. })),
+        matches!(step.outcome, Err(DeliveryError::Stale { .. })),
         "{:?}",
         step.outcome
     );

@@ -105,11 +105,7 @@ pub fn run(paths: &Paths, telegram: Option<&TelegramSettings>) -> Result<(), Dae
 }
 
 /// [`run`] with the user id injected, so that refusing root can be tested.
-fn run_as(
-    uid: u32,
-    paths: &Paths,
-    telegram: Option<&TelegramSettings>,
-) -> Result<(), DaemonError> {
+fn run_as(uid: u32, paths: &Paths, telegram: Option<&TelegramSettings>) -> Result<(), DaemonError> {
     refuse_root(uid)?;
     block_on_then_abandon(async {
         // Before binding, so a signal can never kill a daemon that owns a socket.
@@ -713,7 +709,10 @@ mod tests {
         let paths = paths_in(dir.path());
         let daemon = start(&paths, WAIT);
 
-        assert!(matches!(run(&paths), Err(DaemonError::AlreadyRunning)));
+        assert!(matches!(
+            run(&paths, None),
+            Err(DaemonError::AlreadyRunning)
+        ));
 
         assert!(daemon.call(Command::Status).is_ok());
         daemon.stop();
@@ -730,7 +729,10 @@ mod tests {
         })
         .unwrap();
 
-        assert!(matches!(run(&second), Err(DaemonError::AlreadyRunning)));
+        assert!(matches!(
+            run(&second, None),
+            Err(DaemonError::AlreadyRunning)
+        ));
         daemon.stop();
     }
 
@@ -756,7 +758,7 @@ mod tests {
         let socket = paths.socket_file().unwrap();
         fs::write(&socket, "precious").unwrap();
 
-        assert!(matches!(run(&paths), Err(DaemonError::NotASocket(_))));
+        assert!(matches!(run(&paths, None), Err(DaemonError::NotASocket(_))));
         assert_eq!(fs::read_to_string(socket).unwrap(), "precious");
     }
 
