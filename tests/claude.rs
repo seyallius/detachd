@@ -141,6 +141,21 @@ fn a_hook_is_silent_when_the_daemon_is_not_running() {
 }
 
 #[test]
+fn a_configured_hook_with_no_daemon_says_the_completion_was_not_sent() {
+    let (_dir, root) = root();
+    write_telegram_config(&root);
+
+    let (code, stdout, stderr) = hook(&root, &root, &stop_in(&root));
+
+    // Messaging is wanted, so the lost completion is reported: one line, exit 1.
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("detachd hook: "), "{stderr}");
+    assert!(stderr.contains("was not sent"), "{stderr}");
+    assert!(stderr.contains("`detachd start`"), "{stderr}");
+}
+
+#[test]
 fn a_hook_that_cannot_use_its_input_fails_without_blocking_claude() {
     let (_dir, root) = root();
     let oversized = vec![b' '; 9 * 1024 * 1024];
