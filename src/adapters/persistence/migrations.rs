@@ -101,6 +101,7 @@ mod tests {
             "delivered_parts",
             "executions",
             "message_mappings",
+            "notification_settings",
             "outbox",
             "projects",
             "sessions",
