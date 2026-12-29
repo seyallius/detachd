@@ -34,16 +34,16 @@ Verified against the real Claude Code with a mock model API, not the Anthropic A
 
 ## Milestone 4 — Outbound messaging
 
-- [ ] Decide whether completions lost while the daemon is down or unresponsive need buffering.
+- [x] Decide whether completions lost while the daemon is down or unresponsive need buffering.
 - [x] Implement Telegram-compatible provider and owner configuration.
 - [x] Implement Markdown rendering and lossless chunking.
 - [x] Persist message associations for every delivered chunk.
-- [ ] Implement global and per-project notification controls.
+- [x] Implement global and per-project notification controls.
 - [ ] Validate provider limits and conversation structure.
 
 Verified on the official Telegram Bot API and Rasagram: [Telegram compatibility](telegram.md).
 
-Checkpoint 5 (durable outbox, migration 0002) is verified by build, rustfmt, `clippy -D warnings` and 350 Nextest tests run as a non-root user. Mock-provider integration covers, through the real daemon wiring against a loopback mock Telegram API: startup with a dummy token, session-bound delivery with its mapping and progress recorded together, recovery from a transient failure, restart without resending what was sent, a changed destination holding its rows until reverted, and clean shutdown with pending or in-flight delivery. Not yet verified: real-provider end-to-end delivery through the queue to Telegram or Rasagram. Checkpoint 6 (notification controls and the Claude completion path) is implemented on this branch and awaits verification; its items stay unchecked until it is verified. The buffering decision is recorded: no offline spool, with the hook reporting lost completions visibly ([Claude Code integration](claude-code.md), Lost events). Still unverified, as for checkpoint 5: real-provider delivery of completions through the queue to Telegram or Rasagram.
+Checkpoint 5 (durable outbox, migration 0002) is verified by build, rustfmt, `clippy -D warnings` and 350 Nextest tests run as a non-root user. Mock-provider integration covers, through the real daemon wiring against a loopback mock Telegram API: startup with a dummy token, session-bound delivery with its mapping and progress recorded together, recovery from a transient failure, restart without resending what was sent, a changed destination holding its rows until reverted, and clean shutdown with pending or in-flight delivery. Not yet verified: real-provider end-to-end delivery through the queue to Telegram or Rasagram. Checkpoint 6 (notification controls and the Claude completion path) is verified at commit 73935b7 by build, rustfmt, `clippy -D warnings` and 401 Nextest tests run as a non-root user. It covers global and per-project preferences with muting that discards pending rows, the hook's completion path over the daemon, sender health in status, and end-to-end tests against the loopback mock Telegram API. The buffering decision is recorded: no offline spool, with the hook reporting lost completions visibly ([Claude Code integration](claude-code.md), Lost events). Still unverified: real Claude Code Stop hooks producing notifications end to end, real-provider delivery of completions to Telegram or Rasagram, and older-daemon compatibility against a build from before checkpoint 6. Checkpoint 7 (final milestone 4 verification) remains; the milestone's provider-limits item stays unchecked until then.
 
 Exit: authorized local Claude responses reach the owner's phone; muting works and routing metadata survives restart.
 
