@@ -64,6 +64,9 @@ pub(crate) enum EnqueueError {
     PendingBytesFull { limit: i64 },
     #[error("the session's project is disabled, so its notification was not queued")]
     ProjectDisabled,
+    /// Muted globally or for the project. Expected, not a failure.
+    #[error("notifications are muted, globally or for this project; nothing was queued")]
+    Muted,
     #[error("database error")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -481,16 +484,28 @@ pub(crate) fn enqueue_in(
             limit: MAX_NOTIFICATION_BYTES,
         });
     }
-    let enabled: Option<bool> = tx
+    // The project is the session's project as read here. The caller records the
+    // session in this same transaction, so this is the project that authorized it,
+    // and it is stored on the row so that later muting can find it.
+    let scope: Option<(String, bool, bool, bool)> = tx
         .query_row(
-            "SELECT p.enabled FROM sessions AS s JOIN projects AS p ON p.id = s.project_id \
+            "SELECT s.project_id, p.enabled, p.notifications, n.enabled \
+             FROM sessions AS s \
+             JOIN projects AS p ON p.id = s.project_id \
+             JOIN notification_settings AS n ON n.id = 1 \
              WHERE s.id = ?1",
             [new.session.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    if enabled != Some(true) {
+    let Some((project, enabled, project_on, global_on)) = scope else {
         return Err(EnqueueError::ProjectDisabled);
+    };
+    if !enabled {
+        return Err(EnqueueError::ProjectDisabled);
+    }
+    if !(project_on && global_on) {
+        return Err(EnqueueError::Muted);
     }
     // Every destination counts, so that held rows cannot crowd out a new one.
     let (pending, pending_bytes): (i64, i64) = tx.query_row(
@@ -512,11 +527,13 @@ pub(crate) fn enqueue_in(
     let id = NotificationId::random();
     tx.execute(
         "INSERT INTO outbox \
-         (id, session_id, provider_instance, conversation_id, bytes, content, created_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         (id, session_id, project_id, provider_instance, conversation_id, bytes, content, \
+          created_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             id.to_string(),
             new.session.to_string(),
+            project,
             new.instance.as_str(),
             new.conversation.as_str(),
             bytes,
@@ -539,15 +556,18 @@ pub(crate) fn discard_for_project(
     tx: &Transaction<'_>,
     project: &ProjectId,
 ) -> rusqlite::Result<usize> {
+    // By the project stored on each row, not the session's current project: a
+    // session can move, and its earlier notifications still belong to this one.
     tx.execute(
-        &format!("{DISCARD} AND session_id IN (SELECT id FROM sessions WHERE project_id = ?1)"),
+        &format!("{DISCARD} AND project_id = ?1"),
         [project.to_string()],
     )
 }
 
-/// Discards every remaining notification. For muting, which is wired in a later
-/// milestone; every queued row is unsolicited until remote replies are queued.
-#[allow(dead_code, reason = "muting is wired in checkpoint 6")]
+/// Discards every remaining notification, for every destination. Used when
+/// notifications are muted globally. Every queued row is unsolicited until remote
+/// replies are queued.
+#[allow(dead_code, reason = "muting calls this; wired by the notification controls commit")]
 pub(crate) fn discard_all(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute(DISCARD, [])
 }
@@ -1163,6 +1183,109 @@ mod tests {
             count(&db, "SELECT count(*) FROM outbox WHERE content IS NOT NULL"),
             0
         );
+        assert_eq!(count(&db, "SELECT count(*) FROM delivered_parts"), 1);
+        assert_eq!(count(&db, "SELECT count(*) FROM message_mappings"), 1);
+    }
+
+    /// Adds a second project and moves the session of `database()` into it. The
+    /// session keeps its stored id, so existing notifications still refer to it.
+    fn move_session_to_other_project(db: &mut Database) {
+        let other = Project {
+            id: ProjectId::random(),
+            name: ProjectName::new("other").unwrap(),
+            path: AbsolutePath::new("/w/other").unwrap(),
+            enabled: true,
+        };
+        db.add_project(&other).unwrap();
+        let moved = Session {
+            id: SessionId::random(),
+            project_id: other.id,
+            native: NativeSession {
+                agent: AgentKind::Claude,
+                id: NativeSessionId::new("n1").unwrap(),
+            },
+            working_dir: AbsolutePath::new("/w/other").unwrap(),
+        };
+        assert!(!db.record_session(&moved).unwrap());
+    }
+
+    #[test]
+    fn muting_cancels_by_the_project_that_authorized_a_notification() {
+        let (_dir, mut db, _, session) = database();
+        let to = instance("telegram:a#1");
+        queue(&mut db, &session, &to, "queued while in app");
+        move_session_to_other_project(&mut db);
+
+        // The session now belongs to `other`, but its notification is still `app`'s.
+        let other_name = ProjectName::new("other").unwrap();
+        db.set_project_enabled(&other_name, false).unwrap();
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox WHERE state = 'queued'"),
+            1,
+            "disabling the session's current project must not touch the row"
+        );
+
+        let app_name = ProjectName::new("app").unwrap();
+        db.set_project_notifications(&app_name, false).unwrap();
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox WHERE state = 'discarded'"),
+            1
+        );
+    }
+
+    #[test]
+    fn muting_globally_discards_every_destination_and_enabling_restores_nothing() {
+        let (_dir, mut db, _, session) = database();
+        queue(&mut db, &session, &instance("telegram:a#1"), "one");
+        queue(&mut db, &session, &instance("telegram:b#2"), "two");
+
+        db.set_notifications_enabled(false).unwrap();
+        db.set_notifications_enabled(true).unwrap();
+
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox WHERE state = 'discarded'"),
+            2
+        );
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox WHERE state = 'queued'"),
+            0
+        );
+    }
+
+    #[test]
+    fn admission_is_refused_while_the_project_or_everything_is_muted() {
+        let (_dir, mut db, _, session) = database();
+        let to = instance("telegram:a#1");
+        let content = Markdown::new("muted").unwrap();
+        let new = NewNotification {
+            session: &session,
+            instance: &to,
+            conversation: &conversation(),
+            content: &content,
+        };
+        let name = ProjectName::new("app").unwrap();
+
+        db.set_project_notifications(&name, false).unwrap();
+        assert!(matches!(db.enqueue(&new, NOW), Err(EnqueueError::Muted)));
+
+        db.set_project_notifications(&name, true).unwrap();
+        db.set_notifications_enabled(false).unwrap();
+        assert!(matches!(db.enqueue(&new, NOW), Err(EnqueueError::Muted)));
+
+        assert_eq!(count(&db, "SELECT count(*) FROM outbox"), 0);
+    }
+
+    #[test]
+    fn muting_keeps_delivered_parts_and_their_mappings() {
+        let (_dir, mut db, _, session) = database();
+        let to = instance("telegram:a#1");
+        let id = queue(&mut db, &session, &to, "two parts");
+        let work = due(&mut db, &to, NOW);
+        db.settle(&id, work.attempt, accepted(0..1, "m1", "1", false))
+            .unwrap();
+
+        db.set_notifications_enabled(false).unwrap();
+
         assert_eq!(count(&db, "SELECT count(*) FROM delivered_parts"), 1);
         assert_eq!(count(&db, "SELECT count(*) FROM message_mappings"), 1);
     }

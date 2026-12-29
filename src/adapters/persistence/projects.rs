@@ -29,12 +29,18 @@ pub(crate) enum StoreError {
 
 const SELECT: &str = "SELECT id, name, path, enabled FROM projects";
 
+/// All projects, ordered by name, read on `conn`. Within a transaction this is the
+/// snapshot that authorization decides on.
+pub(crate) fn projects_in(conn: &Connection) -> Result<Vec<Project>, StoreError> {
+    let mut statement = conn.prepare(&format!("{SELECT} ORDER BY name"))?;
+    let rows = statement.query_map([], columns)?;
+    rows.map(|row| parse(row?)).collect()
+}
+
 impl Database {
     /// All projects, ordered by name.
     pub(crate) fn projects(&self) -> Result<Vec<Project>, StoreError> {
-        let mut statement = self.conn.prepare(&format!("{SELECT} ORDER BY name"))?;
-        let rows = statement.query_map([], columns)?;
-        rows.map(|row| parse(row?)).collect()
+        projects_in(&self.conn)
     }
 
     /// The project called `name`, ignoring ASCII case.
@@ -166,7 +172,7 @@ fn find(
         .transpose()
 }
 
-fn by_name(conn: &Connection, name: &ProjectName) -> Result<Project, StoreError> {
+pub(super) fn by_name(conn: &Connection, name: &ProjectName) -> Result<Project, StoreError> {
     // The column's collation makes this comparison ignore case.
     find(conn, "name = ?1", [name.as_str()])?.ok_or_else(|| StoreError::NotFound(name.clone()))
 }

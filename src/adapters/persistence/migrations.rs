@@ -20,6 +20,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: include_str!("../../../migrations/0002_outbox.sql"),
     },
+    Migration {
+        version: 3,
+        sql: include_str!("../../../migrations/0003_notification_preferences.sql"),
+    },
 ];
 
 /// Brings the database up to the latest schema.
@@ -121,6 +125,38 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(schema_version(&conn).unwrap(), latest());
+    }
+
+    #[test]
+    fn upgrading_records_the_project_of_queued_notifications() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, &MIGRATIONS[..2]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, path) VALUES ('p', 'demo', x'2f61');
+             INSERT INTO sessions (id, project_id, agent, native_session_id, working_dir)
+                 VALUES ('s', 'p', 'claude', 'n', x'2f61');
+             INSERT INTO outbox (id, session_id, provider_instance, conversation_id, bytes,
+                                 content, created_ms)
+                 VALUES ('o', 's', 'i', 'c', 1, 'x', 0);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let project: String = conn
+            .query_row("SELECT project_id FROM outbox WHERE id = 'o'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(project, "p");
+        let muted_by_default: i64 = conn
+            .query_row(
+                "SELECT notifications FROM projects WHERE id = 'p'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(muted_by_default, 1);
     }
 
     #[test]

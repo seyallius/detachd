@@ -2,6 +2,7 @@
 
 mod migrations;
 mod outbox;
+mod preferences;
 mod projects;
 mod sessions;
 mod worker;
@@ -22,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -95,6 +96,24 @@ impl Database {
 
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Runs `job` in one immediate transaction, committed only if it returns `Ok`.
+    /// Anything the job returns as an error rolls back everything it wrote.
+    ///
+    /// The job must not touch the filesystem or the network: it holds the write
+    /// lock while it runs.
+    #[allow(dead_code, reason = "used by the notification admission commit")]
+    pub(crate) fn immediate<T, E: From<rusqlite::Error>>(
+        &mut self,
+        job: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = job(&tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 }
 
