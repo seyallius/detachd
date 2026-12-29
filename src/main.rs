@@ -56,6 +56,12 @@ fn main() -> anyhow::Result<ExitCode> {
         Command::Service(ServiceCommand::Remove) => service::remove(&systemd, out)?,
         Command::Project(command) => cli::project(&paths, command, out)?,
         Command::Session(command) => cli::sessions(&paths, command, out)?,
+        Command::Notify(NotifyCommand::On { project }) => {
+            cli::notify_preference(&paths, true, project, out)?
+        }
+        Command::Notify(NotifyCommand::Off { project }) => {
+            cli::notify_preference(&paths, false, project, out)?
+        }
         Command::Notify(NotifyCommand::Test) => notify::test(
             config.telegram.as_ref(),
             &paths.config_file(),

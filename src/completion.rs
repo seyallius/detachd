@@ -6,11 +6,6 @@
 //! reply text is copied unchanged, and the header comes first, so a reply that
 //! leaves a code fence open cannot swallow the header.
 
-#![allow(
-    dead_code,
-    reason = "the completion handler calls this; wired by the completion commit"
-)]
-
 use crate::{
     domain::{AgentKind, DomainError, ProjectName, SessionId},
     messaging::Markdown,

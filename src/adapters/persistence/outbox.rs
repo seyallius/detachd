@@ -555,7 +555,6 @@ pub(crate) fn discard_for_project(
 /// Discards every remaining notification, for every destination. Used when
 /// notifications are muted globally. Every queued row is unsolicited until remote
 /// replies are queued.
-#[allow(dead_code, reason = "muting calls this; wired by the notification controls commit")]
 pub(crate) fn discard_all(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute(DISCARD, [])
 }

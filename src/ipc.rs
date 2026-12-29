@@ -48,6 +48,10 @@ pub enum Command {
     /// the notification in one transaction. Only sent to a daemon whose
     /// capabilities say `completions`.
     Completion(Completion),
+    /// Turns notifications on or off for every project. Off discards what waits.
+    SetNotifications { enabled: bool },
+    /// Turns notifications on or off for one project. Off discards what waits for it.
+    SetProjectNotifications { name: String, enabled: bool },
 }
 
 /// A completed turn and its reply, as the hook sends it.
@@ -181,7 +185,20 @@ pub enum Reply {
     Capabilities(Capabilities),
     /// What became of a completed turn.
     Completed(CompletionReport),
+    /// The global preference, after a change.
+    Notifications { enabled: bool },
+    /// A project's preference after a change, with the global one, so that a
+    /// project turned on under a global mute can say so.
+    ProjectNotifications(ProjectNotifications),
     Error(String),
+}
+
+/// One project's notification preference, and the global preference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectNotifications {
+    pub name: String,
+    pub enabled: bool,
+    pub global: bool,
 }
 
 /// What the daemon did with a completed turn.

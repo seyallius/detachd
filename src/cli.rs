@@ -22,7 +22,7 @@ use crate::{
     domain::{AgentKind, ProjectName},
     ipc::{
         self, CallError, Completion, NotificationOutcome, OmissionReason, ProjectInfo,
-        ProjectRequest, Reply, ReplyText, SessionInfo, SkipReason,
+        ProjectNotifications, ProjectRequest, Reply, ReplyText, SessionInfo, SkipReason,
     },
     logging::LogLevel,
     paths::{Paths, PathsError, own_uid},
@@ -90,6 +90,16 @@ pub enum SessionCommand {
 pub enum NotifyCommand {
     /// Verify the bot and your private chat, then send one test message. Not retried.
     Test,
+    /// Turn notifications on for every project, or for one (needs the daemon).
+    On {
+        /// Defaults to every project: the global preference.
+        project: Option<ProjectName>,
+    },
+    /// Turn notifications off; waiting ones are discarded (needs the daemon).
+    Off {
+        /// Defaults to every project: the global preference.
+        project: Option<ProjectName>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -144,7 +154,7 @@ impl Command {
     /// Whether an invalid configuration file must stop the command. Commands
     /// that diagnose or shut down have to work regardless.
     pub fn requires_config(&self) -> bool {
-        matches!(self, Self::Init | Self::Run | Self::Notify(_))
+        matches!(self, Self::Init | Self::Run | Self::Notify(NotifyCommand::Test))
     }
 
     /// Whether the command installs or starts the service. As root these are
@@ -249,6 +259,57 @@ pub fn project(
     match ask(paths, ipc::Command::Project(request), CALL_TIMEOUT)? {
         Reply::Projects(projects) => Ok(report(&action, &projects, out)?),
         _ => Err(unexpected_reply()),
+    }
+}
+
+/// Turns notifications on or off, globally or for one project. The daemon
+/// discards waiting notifications in the same step as an off, so this needs it.
+pub fn notify_preference(
+    paths: &Paths,
+    enabled: bool,
+    project: Option<ProjectName>,
+    out: &mut impl Write,
+) -> Result<(), RequestError> {
+    let request = match project {
+        Some(name) => ipc::Command::SetProjectNotifications {
+            name: name.as_str().to_owned(),
+            enabled,
+        },
+        None => ipc::Command::SetNotifications { enabled },
+    };
+    match ask(paths, request, CALL_TIMEOUT)? {
+        Reply::Notifications { enabled } => Ok(report_global(enabled, out)?),
+        Reply::ProjectNotifications(project) => Ok(report_project(&project, out)?),
+        _ => Err(unexpected_reply()),
+    }
+}
+
+fn report_global(enabled: bool, out: &mut impl Write) -> io::Result<()> {
+    if enabled {
+        writeln!(out, "Notifications are on for every project.")
+    } else {
+        writeln!(
+            out,
+            "Notifications are off for every project. Waiting notifications were discarded."
+        )
+    }
+}
+
+fn report_project(project: &ProjectNotifications, out: &mut impl Write) -> io::Result<()> {
+    let name = &project.name;
+    if !project.enabled {
+        writeln!(
+            out,
+            "Notifications are off for project {name}. Waiting notifications for it were discarded."
+        )
+    } else if project.global {
+        writeln!(out, "Notifications are on for project {name}.")
+    } else {
+        writeln!(
+            out,
+            "Notifications are on for project {name}, but notifications are off for \
+             every project, so none are sent until that is turned on."
+        )
     }
 }
 
@@ -717,6 +778,9 @@ mod tests {
         assert!(requires(&["detachd", "run"]));
         // Reported as invalid, rather than silently treated as absent.
         assert!(requires(&["detachd", "notify", "test"]));
+        // Turning notifications on or off needs the daemon, not a valid config.
+        assert!(!requires(&["detachd", "notify", "on"]));
+        assert!(!requires(&["detachd", "notify", "off", "app"]));
         for args in [
             &["detachd", "status"][..],
             &["detachd", "stop"],

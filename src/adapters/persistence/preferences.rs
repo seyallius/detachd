@@ -6,11 +6,6 @@
 //! discards nothing and resurrects nothing: a discarded notification stays
 //! discarded.
 
-#![allow(
-    dead_code,
-    reason = "notification controls call these; wired by the notification controls commit"
-)]
-
 use rusqlite::{Connection, params};
 
 use super::{Database, StoreError, outbox, projects::by_name};
@@ -62,6 +57,8 @@ impl Database {
     }
 
     /// Whether one project's own preference is enabled. Ignores the global one.
+    /// Read by tests; the replies to a change report the value they set.
+    #[cfg(test)]
     pub(crate) fn project_notifications(&self, project: &ProjectId) -> Result<bool, StoreError> {
         Ok(self.conn.query_row(
             "SELECT notifications FROM projects WHERE id = ?1",

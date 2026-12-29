@@ -525,6 +525,14 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
             Reply::Capabilities(ipc::Capabilities { completions: true }),
             false,
         ),
+        Ok(Command::SetNotifications { enabled }) => (
+            projects::set_notifications(&context.database, enabled).await,
+            false,
+        ),
+        Ok(Command::SetProjectNotifications { name, enabled }) => (
+            projects::set_project_notifications(&context.database, name, enabled).await,
+            false,
+        ),
         Ok(Command::Completion(completion)) => {
             let messaging = sessions::Messaging {
                 settings: context.telegram.as_ref(),
@@ -1010,6 +1018,40 @@ mod tests {
             panic!("expected projects, got {listed:?}");
         };
         assert_eq!(projects[0].path, work.into_os_string());
+        daemon.stop();
+    }
+
+    #[test]
+    fn notification_preferences_are_changed_over_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let work = dir.path().canonicalize().unwrap().join("work");
+        fs::create_dir(&work).unwrap();
+        let daemon = start(&paths, WAIT);
+        daemon
+            .call(Command::Project(ProjectRequest::Add {
+                path: work.into(),
+                name: None,
+            }))
+            .unwrap();
+
+        let project = daemon.call(Command::SetProjectNotifications {
+            name: "work".to_owned(),
+            enabled: false,
+        });
+        assert!(matches!(
+            project,
+            Ok(Reply::ProjectNotifications(ref state))
+                if state.name == "work" && !state.enabled && state.global
+        ));
+        let global = daemon.call(Command::SetNotifications { enabled: false });
+        assert!(matches!(global, Ok(Reply::Notifications { enabled: false })));
+        // A project that was never registered is refused, not created.
+        let missing = daemon.call(Command::SetProjectNotifications {
+            name: "nope".to_owned(),
+            enabled: true,
+        });
+        assert!(matches!(missing, Ok(Reply::Error(_))));
         daemon.stop();
     }
 

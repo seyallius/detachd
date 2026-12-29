@@ -16,7 +16,7 @@ use tokio::{sync::Semaphore, task::JoinSet};
 use crate::{
     adapters::persistence::{StoreError, Worker, WorkerError},
     domain::{AbsolutePath, Access, DomainError, Project, ProjectId, ProjectName, access},
-    ipc::{ProjectInfo, ProjectRequest, Reply},
+    ipc::{ProjectInfo, ProjectNotifications, ProjectRequest, Reply},
     service::with_causes,
 };
 
@@ -228,6 +228,40 @@ fn default_name(path: &Path) -> Result<ProjectName, ProjectError> {
         .and_then(|name| name.to_str())
         .and_then(|name| ProjectName::new(name).ok())
         .ok_or_else(|| ProjectError::NoDefaultName(path.to_owned()))
+}
+
+/// Sets the global notification preference. Off discards every waiting
+/// notification for all destinations, in the same job as the change.
+pub(crate) async fn set_notifications(database: &Worker, enabled: bool) -> Reply {
+    let set = async {
+        database.run(move |db| db.set_notifications_enabled(enabled)).await??;
+        Ok::<_, ProjectError>(Reply::Notifications { enabled })
+    };
+    set.await.unwrap_or_else(|error| Reply::Error(with_causes(&error)))
+}
+
+/// Sets one project's notification preference and reports the global one too,
+/// so a reply can say when a project is on but a global mute still holds.
+pub(crate) async fn set_project_notifications(
+    database: &Worker,
+    name: String,
+    enabled: bool,
+) -> Reply {
+    let set = async {
+        let name = ProjectName::new(name)?;
+        let (project, global) = database
+            .run(move |db| -> Result<_, StoreError> {
+                let project = db.set_project_notifications(&name, enabled)?;
+                Ok((project, db.notifications_enabled()?))
+            })
+            .await??;
+        Ok::<_, ProjectError>(Reply::ProjectNotifications(ProjectNotifications {
+            name: project.name.as_str().to_owned(),
+            enabled,
+            global,
+        }))
+    };
+    set.await.unwrap_or_else(|error| Reply::Error(with_causes(&error)))
 }
 
 fn info(project: Project, available: bool) -> ProjectInfo {
