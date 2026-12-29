@@ -167,7 +167,10 @@ fn a_relative_path_is_resolved_where_the_command_runs() {
 
     project(&app, &["disable", "APP"]);
     let listed = project(&app, &["list"]);
-    assert_eq!(listed, format!("app  disabled  {}\n", app.display()));
+    assert_eq!(
+        listed,
+        format!("app  disabled, notifications on  {}\n", app.display())
+    );
 
     project(&app, &["remove", "app"]);
     assert!(project(&app, &["list"]).starts_with("No projects."));
