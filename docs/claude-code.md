@@ -60,12 +60,64 @@ python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd
 python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd --interactive
 ```
 
-It runs the installed `claude` against a mock API with a dummy key, in a scratch
-`/tmp` directory holding its own Claude config and Detachd state, and compares
-your Claude settings before and after. Run it as a normal user. It passed with
-2.1.207 and 2.1.358; the interactive form was tried with 2.1.207 only. On
-2026-12-28 both forms also passed on a second Linux machine with 2.1.207,
-including an interactive resume with several turns.
+Every line of output is tagged with what it verifies:
+
+- `[mock-model]`: the installed `claude`, against a mock Anthropic API with a dummy
+  key. Covers the hook, sessions and, with `--old-detachd`, older-daemon checks.
+- `[mock-provider]`: the real Detachd, against a loopback mock Telegram Bot API.
+  Covers delivery, session identity, preferences, authorization, downtime, queue
+  recovery across a crash, sender health and oversized replies.
+- `[real-provider]`: the real Detachd, against a Telegram-compatible service you
+  choose. Opt-in, described below. Not automated.
+
+Real-model verification (the real Anthropic API) is deferred to Milestone 6. The
+checks here never consume Anthropic credits.
+
+Every scratch instance runs in its own `/tmp` directory with its own Claude config,
+Detachd databases and runtime directory, and your Claude settings are compared
+before and after. Run it as a normal user.
+
+Negative notification checks (nothing is sent for a muted, disabled or lost
+completion) end with a control completion in an enabled project, and they check
+that only the control was sent. Claude runs its turns one after another, and each
+hook exits only after the daemon has answered it, so the control's delivery shows
+the earlier requests were processed.
+
+Milestone 3's checks passed with 2.1.207 and 2.1.358 on an earlier harness; the
+interactive form was tried with 2.1.207 only. The notification and older-daemon
+scenarios have not yet been run.
+
+### Older-daemon compatibility
+
+Build the pre-checkpoint-6 baseline in its own worktree, which leaves your current
+branch alone:
+
+```sh
+git worktree add /tmp/detachd-pre6 6a0523c
+(cd /tmp/detachd-pre6 && cargo build --release)
+python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd \
+    --old-detachd /tmp/detachd-pre6/target/release/detachd
+```
+
+It checks both directions: the new hook against the old daemon (record-only, with a
+diagnostic when messaging is configured), and the old hook against the new daemon
+(the session is recorded and nothing is sent). Each side has its own databases, and
+the older binary never opens a database the new one migrated.
+
+### Real providers
+
+```sh
+python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd \
+    --real-provider ~/detachd-test/detachd --label official
+```
+
+The directory must be named `detachd` and hold `config.toml` and `telegram.token`,
+a dedicated test bot and chat. The script reads that directory in place. It never
+opens, copies or changes those files and never prints a token. It needs a terminal
+and asks you to type `SEND`. It then sends exactly two messages: one `notify test`
+message and one completion from a mock session. It reports whether the queue drained
+with nothing failed. Confirm the two messages in the chat yourself. Run it only on
+your own machine.
 
 Interactive first-run onboarding quits unless `api.anthropic.com` is reachable,
 even with another base URL, so the check marks its scratch config as onboarded.
