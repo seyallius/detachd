@@ -757,7 +757,8 @@ mod tests {
                 );
                 release.send(()).unwrap();
             };
-            tokio::join!(blocker, abandoned);
+            let (blocked, ()) = tokio::join!(blocker, abandoned);
+            assert!(blocked.is_ok(), "the blocking job ran: {blocked:?}");
 
             for _ in 0..5000 {
                 if semaphore.available_permits() == 1 {
