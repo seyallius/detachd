@@ -518,12 +518,18 @@ fn muting_discards_what_waits_and_nothing_further_is_sent() {
     add_project(&env.paths, &work);
 
     let first = outcome_of(ask(&env.paths, completion(&work, "first")));
-    assert!(matches!(first.notification, ipc::NotificationOutcome::Queued));
+    assert!(matches!(
+        first.notification,
+        ipc::NotificationOutcome::Queued
+    ));
     wait_until("the first message to be in flight", || {
         count_in(&env.paths, "sending") == 1
     });
     let second = outcome_of(ask(&env.paths, completion(&work, "second")));
-    assert!(matches!(second.notification, ipc::NotificationOutcome::Queued));
+    assert!(matches!(
+        second.notification,
+        ipc::NotificationOutcome::Queued
+    ));
 
     let muted = ask(
         &env.paths,
@@ -545,7 +551,11 @@ fn muting_discards_what_waits_and_nothing_further_is_sent() {
     let texts = sent_texts(&mock);
     assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(texts[0].ends_with("first"), "{texts:?}");
-    assert_eq!(count_in(&env.paths, "discarded"), 2, "both rows are discarded");
+    assert_eq!(
+        count_in(&env.paths, "discarded"),
+        2,
+        "both rows are discarded"
+    );
 }
 
 #[test]
@@ -578,7 +588,11 @@ fn missing_credentials_keep_the_session_and_status_names_the_token() {
     });
     daemon.shutdown().unwrap();
 
-    assert_eq!(mock.count("/getMe"), 0, "nothing is contacted without a token");
+    assert_eq!(
+        mock.count("/getMe"),
+        0,
+        "nothing is contacted without a token"
+    );
     assert_eq!(query::<i64>(&env.paths, "SELECT count(*) FROM outbox"), 0);
     assert_eq!(query::<i64>(&env.paths, "SELECT count(*) FROM sessions"), 1);
 }

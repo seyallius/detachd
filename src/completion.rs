@@ -32,7 +32,10 @@ pub(crate) enum Omission {
 pub(crate) enum Body<'a> {
     Text(&'a str),
     /// Left out. `bytes` is the length of the reply as the agent produced it.
-    Omitted { bytes: u64, reason: Omission },
+    Omitted {
+        bytes: u64,
+        reason: Omission,
+    },
 }
 
 /// Reply text the daemon owns, so that it can be moved to the database thread.
@@ -85,7 +88,11 @@ pub(crate) fn compose(
         short(session)
     );
     if background_tasks > 0 {
-        let noun = if background_tasks == 1 { "task" } else { "tasks" };
+        let noun = if background_tasks == 1 {
+            "task"
+        } else {
+            "tasks"
+        };
         text.push_str(&format!(
             "\n{background_tasks} background {noun} reported in flight."
         ));

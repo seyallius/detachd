@@ -38,7 +38,10 @@ pub fn instance_id(endpoint: &ApiEndpoint, bot_id: u64) -> Result<ProviderInstan
 /// The bot's id comes from the token, which the API must confirm when the
 /// provider connects, so a token for another bot is refused there. Both paths
 /// use this function, so what is bound at enqueue is what the sender sends to.
-pub fn destination(settings: &TelegramSettings, token: &BotToken) -> Result<Destination, DomainError> {
+pub fn destination(
+    settings: &TelegramSettings,
+    token: &BotToken,
+) -> Result<Destination, DomainError> {
     Ok(Destination {
         instance: instance_id(&settings.api_url, token.bot_id())?,
         conversation: ConversationId::new(settings.chat_id.get().to_string())?,
@@ -56,7 +59,10 @@ pub enum BindError {
 
 /// Binds the destination of `settings`, reading the token file on the blocking
 /// pool. Reads the file again on every call, so a rotated token takes effect.
-pub async fn bind(settings: &TelegramSettings, token_file: &Path) -> Result<Destination, BindError> {
+pub async fn bind(
+    settings: &TelegramSettings,
+    token_file: &Path,
+) -> Result<Destination, BindError> {
     let path = token_file.to_owned();
     let token = tokio::task::spawn_blocking(move || load_bot_token(&path))
         .await
@@ -220,7 +226,10 @@ mod binding_tests {
 
         let bound = block_on(bind(&settings(), &path)).unwrap();
 
-        assert_eq!(bound.instance, instance_id(&settings().api_url, 123).unwrap());
+        assert_eq!(
+            bound.instance,
+            instance_id(&settings().api_url, 123).unwrap()
+        );
         assert_eq!(bound.conversation.as_str(), "42");
     }
 

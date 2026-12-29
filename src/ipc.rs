@@ -49,9 +49,14 @@ pub enum Command {
     /// capabilities say `completions`.
     Completion(Completion),
     /// Turns notifications on or off for every project. Off discards what waits.
-    SetNotifications { enabled: bool },
+    SetNotifications {
+        enabled: bool,
+    },
     /// Turns notifications on or off for one project. Off discards what waits for it.
-    SetProjectNotifications { name: String, enabled: bool },
+    SetProjectNotifications {
+        name: String,
+        enabled: bool,
+    },
 }
 
 /// A completed turn and its reply, as the hook sends it.
@@ -70,7 +75,9 @@ pub struct Completion {
 pub enum ReplyText {
     /// The agent gave no reply text, or it was not a string.
     Absent,
-    Text { text: String },
+    Text {
+        text: String,
+    },
     /// Not sent, because it is too large to transmit even after JSON escaping.
     /// `bytes` is the length the agent produced. The daemon queues a notice in its
     /// place, so the owner learns that the reply exists.
@@ -191,7 +198,9 @@ pub enum Reply {
     /// What became of a completed turn.
     Completed(CompletionReport),
     /// The global preference, after a change.
-    Notifications { enabled: bool },
+    Notifications {
+        enabled: bool,
+    },
     /// A project's preference after a change, with the global one, so that a
     /// project turned on under a global mute can say so.
     ProjectNotifications(ProjectNotifications),
@@ -221,7 +230,9 @@ pub struct CompletionReport {
 pub enum NotificationOutcome {
     Queued,
     /// Queued as a notice in place of `bytes` of reply text that was left out.
-    QueuedOmitted { bytes: u64 },
+    QueuedOmitted {
+        bytes: u64,
+    },
     Skipped(SkipReason),
     /// Refused by the queue's limits, with the reason. The session is recorded.
     Refused(String),

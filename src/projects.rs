@@ -131,9 +131,7 @@ impl Directories {
         projects
             .into_iter()
             .zip(available)
-            .map(|((project, notifications), available)| {
-                info(project, available, notifications)
-            })
+            .map(|((project, notifications), available)| info(project, available, notifications))
             .collect()
     }
 }

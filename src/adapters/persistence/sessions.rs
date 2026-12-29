@@ -5,7 +5,7 @@ use std::{
     os::unix::ffi::{OsStrExt, OsStringExt},
 };
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, params};
 
 use super::{Database, StoreError};
 use crate::domain::{
@@ -27,6 +27,8 @@ impl Database {
     /// Returns true if it was new.
     #[cfg(test)]
     pub(crate) fn record_session(&mut self, session: &Session) -> Result<bool, StoreError> {
+        use rusqlite::TransactionBehavior;
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -161,15 +163,11 @@ mod tests {
         let first = session(&project, "n1", "/w/app");
         let again = session(&project, "n1", "/w/app/sub");
 
-        let (stored, new) = database
-            .immediate(|tx| upsert_session(tx, &first))
-            .unwrap();
+        let (stored, new) = database.immediate(|tx| upsert_session(tx, &first)).unwrap();
         assert_eq!((stored, new), (first.id, true));
 
         // A fresh random id must not be what a later notification refers to.
-        let (stored, new) = database
-            .immediate(|tx| upsert_session(tx, &again))
-            .unwrap();
+        let (stored, new) = database.immediate(|tx| upsert_session(tx, &again)).unwrap();
         assert_eq!((stored, new), (first.id, false));
     }
 

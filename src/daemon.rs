@@ -1133,7 +1133,10 @@ mod tests {
             "{info:?}"
         );
         let global = daemon.call(Command::SetNotifications { enabled: false });
-        assert!(matches!(global, Ok(Reply::Notifications { enabled: false })));
+        assert!(matches!(
+            global,
+            Ok(Reply::Notifications { enabled: false })
+        ));
         // A project that was never registered is refused, not created.
         let missing = daemon.call(Command::SetProjectNotifications {
             name: "nope".to_owned(),

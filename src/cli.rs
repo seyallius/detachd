@@ -154,7 +154,10 @@ impl Command {
     /// Whether an invalid configuration file must stop the command. Commands
     /// that diagnose or shut down have to work regardless.
     pub fn requires_config(&self) -> bool {
-        matches!(self, Self::Init | Self::Run | Self::Notify(NotifyCommand::Test))
+        matches!(
+            self,
+            Self::Init | Self::Run | Self::Notify(NotifyCommand::Test)
+        )
     }
 
     /// Whether the command installs or starts the service. As root these are
@@ -398,7 +401,11 @@ pub fn hook(
         Err(error) => return Err(error.into()),
     };
     if !completions {
-        return match ask(paths, ipc::Command::TurnCompleted(completion.turn), HOOK_TIMEOUT) {
+        return match ask(
+            paths,
+            ipc::Command::TurnCompleted(completion.turn),
+            HOOK_TIMEOUT,
+        ) {
             Ok(_) if configured => Err(HookError::Notification(
                 "the running daemon predates notifications; restart it with `detachd restart` \
                  so that completions are sent"
@@ -897,10 +904,7 @@ mod hook_tests {
 
         let command = fitted(completion(ReplyText::Text { text: text.clone() }));
 
-        assert_eq!(
-            is_completion(&command).reply,
-            ReplyText::Text { text }
-        );
+        assert_eq!(is_completion(&command).reply, ReplyText::Text { text });
     }
 
     #[test]
@@ -908,10 +912,12 @@ mod hook_tests {
         // Every quote becomes two bytes in JSON, so this text is about 6 MiB on
         // the wire, although it is only 3 MiB as produced.
         let text = "\"".repeat(3 * 1024 * 1024);
-        assert!(ipc::request_size(&ipc::Command::Completion(completion(ReplyText::Text {
-            text: text.clone()
-        })))
-        .is_err());
+        assert!(
+            ipc::request_size(&ipc::Command::Completion(completion(ReplyText::Text {
+                text: text.clone()
+            })))
+            .is_err()
+        );
 
         let command = fitted(completion(ReplyText::Text { text }));
 
@@ -947,8 +953,8 @@ mod hook_tests {
 
     #[test]
     fn a_reply_too_large_to_queue_is_reported_with_its_size() {
-        let error = notification(NotificationOutcome::QueuedOmitted { bytes: 9_000_000 })
-            .unwrap_err();
+        let error =
+            notification(NotificationOutcome::QueuedOmitted { bytes: 9_000_000 }).unwrap_err();
 
         assert!(error.to_string().contains("9000000 bytes"), "{error}");
     }

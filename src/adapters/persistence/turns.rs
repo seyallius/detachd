@@ -19,7 +19,7 @@ use super::{
 use crate::{
     completion::{self, Omission, OwnedBody},
     domain::{
-        Access, AbsolutePath, AgentKind, DomainError, NativeSession, NotificationId, Project,
+        AbsolutePath, Access, AgentKind, DomainError, NativeSession, NotificationId, Project,
         Session, SessionId, access,
     },
     messaging::{Destination, Markdown},
@@ -63,7 +63,9 @@ pub(crate) struct TurnRecord {
 pub(crate) enum Queueing {
     Queued,
     /// Queued as a notice in place of `bytes` of reply text that was left out.
-    QueuedOmitted { bytes: u64 },
+    QueuedOmitted {
+        bytes: u64,
+    },
     /// Muted globally or for the project. Expected.
     Muted,
     NotConfigured,

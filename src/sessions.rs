@@ -21,8 +21,8 @@ use crate::{
     completion::{Omission, OwnedBody},
     domain::{AbsolutePath, AgentKind, DomainError, NativeSession, NativeSessionId},
     ipc::{
-        CompletedTurn, Completion, CompletionReport, NotificationOutcome, OmissionReason,
-        Reply, ReplyText, SessionInfo, SkipReason,
+        CompletedTurn, Completion, CompletionReport, NotificationOutcome, OmissionReason, Reply,
+        ReplyText, SessionInfo, SkipReason,
     },
     outbox::now_ms,
     projects::{Directories, ProjectError},
@@ -229,14 +229,15 @@ mod tests {
         fs,
         os::unix::fs::{PermissionsExt, symlink},
         path::PathBuf,
+        time::Duration,
     };
 
     use rusqlite::types::Value;
 
     use super::*;
     use crate::{
-        adapters::telegram::settings::{ApiEndpoint, ChatId, Format},
         adapters::persistence::Database,
+        adapters::telegram::settings::{ApiEndpoint, ChatId, Format},
         domain::{AbsolutePath, Project, ProjectId, ProjectName},
     };
 
@@ -526,7 +527,10 @@ mod tests {
             assert_eq!(report.notification, NotificationOutcome::Queued);
         }
 
-        assert_eq!(fixture.column("SELECT state FROM outbox"), ["queued", "queued"]);
+        assert_eq!(
+            fixture.column("SELECT state FROM outbox"),
+            ["queued", "queued"]
+        );
         let sessions = fixture.column("SELECT id FROM sessions");
         assert_eq!(sessions.len(), 1);
         assert_eq!(
@@ -551,7 +555,11 @@ mod tests {
         assert!(report.recorded);
         let content = fixture.column("SELECT content FROM outbox");
         assert_eq!(content.len(), 1);
-        assert!(content[0].contains("Reply text omitted: 2097152 bytes"), "{}", content[0]);
+        assert!(
+            content[0].contains("Reply text omitted: 2097152 bytes"),
+            "{}",
+            content[0]
+        );
     }
 
     #[test]
@@ -610,14 +618,8 @@ mod tests {
         let fixture = Fixture::new();
         let token = fixture.root.join("absent.token");
 
-        let report = completed(fixture.complete(
-            "n1",
-            "work",
-            "work",
-            ReplyText::Absent,
-            None,
-            &token,
-        ));
+        let report =
+            completed(fixture.complete("n1", "work", "work", ReplyText::Absent, None, &token));
 
         assert!(report.recorded);
         assert_eq!(

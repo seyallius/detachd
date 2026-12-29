@@ -404,9 +404,7 @@ where
 async fn report_queue(worker: &Worker, destination: &Destination) {
     let destination = destination.clone();
     match worker
-        .run(move |db| {
-            db.outbox_stats(Some((&destination.instance, &destination.conversation)))
-        })
+        .run(move |db| db.outbox_stats(Some((&destination.instance, &destination.conversation))))
         .await
     {
         Ok(Ok(stats)) => tracing::info!(
@@ -896,7 +894,9 @@ mod tests {
             connects.fetch_add(1, Ordering::SeqCst);
             let result: Result<(Fake, ConversationId), ConnectFailure> = if refusals > 0 {
                 refusals -= 1;
-                Err(ConnectFailure::Unverified("the bot is unreachable".to_owned()))
+                Err(ConnectFailure::Unverified(
+                    "the bot is unreachable".to_owned(),
+                ))
             } else {
                 Ok((fake.clone(), conversation()))
             };
@@ -1144,9 +1144,10 @@ mod tests {
 
         let delivery = Delivery::spawn(fixed_connect(fake.clone()), Arc::clone(&worker), quick());
         let observer = delivery.observer();
-        let shown = observed(&observer, |p| {
-            matches!(p.state, SenderState::Backoff { failures } if failures >= 3)
-        })
+        let shown = observed(
+            &observer,
+            |p| matches!(p.state, SenderState::Backoff { failures } if failures >= 3),
+        )
         .await;
         delivery.finish(Duration::from_secs(5)).await;
 
@@ -1213,10 +1214,7 @@ mod tests {
 
         let delivery = Delivery::spawn(connect, Arc::clone(&worker), quick());
         let observer = delivery.observer();
-        let shown = observed(&observer, |p| {
-            matches!(p.state, SenderState::Failed { .. })
-        })
-        .await;
+        let shown = observed(&observer, |p| matches!(p.state, SenderState::Failed { .. })).await;
         delivery.finish(Duration::from_secs(5)).await;
 
         assert_eq!(
@@ -1237,10 +1235,7 @@ mod tests {
 
         let delivery = Delivery::spawn(fixed_connect(fake.clone()), Arc::clone(&worker), quick());
         let observer = delivery.observer();
-        let shown = observed(&observer, |p| {
-            matches!(p.state, SenderState::Failed { .. })
-        })
-        .await;
+        let shown = observed(&observer, |p| matches!(p.state, SenderState::Failed { .. })).await;
         delivery.finish(Duration::from_secs(5)).await;
 
         assert_eq!(
@@ -1541,7 +1536,9 @@ mod tests {
     async fn stop_during_a_pending_connection_returns_promptly() {
         let (_dir, worker, _session) = worker();
         let connect = || -> Connect {
-            Box::pin(std::future::pending::<Result<(Fake, ConversationId), ConnectFailure>>())
+            Box::pin(std::future::pending::<
+                Result<(Fake, ConversationId), ConnectFailure>,
+            >())
         };
         let delivery = Delivery::spawn(connect, Arc::clone(&worker), quick());
         tokio::time::sleep(Duration::from_millis(5)).await;
