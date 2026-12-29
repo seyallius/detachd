@@ -496,16 +496,15 @@ fn a_completion_is_delivered_with_its_header_and_reply_while_the_sender_is_ready
         Some(0),
         "nothing is left waiting"
     );
+    // The plain format renders the header's Markdown as plain text.
     let texts = sent_texts(&mock);
     assert_eq!(texts.len(), 1, "{texts:?}");
-    let (header, body) = texts[0]
-        .split_once("\n\n")
-        .expect("a header, a blank line, then the reply");
     assert!(
-        header.starts_with("**Claude Code** · project `app` · session `"),
-        "{header}"
+        texts[0].starts_with("Claude Code · project app · session "),
+        "{}",
+        texts[0]
     );
-    assert_eq!(body, "All tests pass.");
+    assert!(texts[0].ends_with("All tests pass."), "{}", texts[0]);
 }
 
 #[test]
@@ -536,15 +535,17 @@ fn muting_discards_what_waits_and_nothing_further_is_sent() {
     );
     // The message in flight may finish; the one still waiting must not be sent.
     release.send(()).unwrap();
+    // Muting marks the in-flight row discarded at once, so its outcome is
+    // recorded as a delivered part rather than as a delivered row.
     wait_until("the in-flight message to be recorded", || {
-        count_in(&env.paths, "delivered") == 1
+        query::<i64>(&env.paths, "SELECT count(*) FROM delivered_parts") == 1
     });
     daemon.shutdown().unwrap();
 
     let texts = sent_texts(&mock);
     assert_eq!(texts.len(), 1, "{texts:?}");
-    assert!(texts[0].ends_with("\n\nfirst"), "{texts:?}");
-    assert_eq!(count_in(&env.paths, "discarded"), 1);
+    assert!(texts[0].ends_with("first"), "{texts:?}");
+    assert_eq!(count_in(&env.paths, "discarded"), 2, "both rows are discarded");
 }
 
 #[test]
