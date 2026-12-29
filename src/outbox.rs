@@ -16,9 +16,9 @@ use std::{
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
-    adapters::persistence::{Claim, Part, Settled, Settlement, Work, Worker},
-    domain::{ConversationId, NotificationId, ProviderInstanceId},
-    messaging::{Cursor, DeliveryError, MessagingProvider, Step},
+    adapters::persistence::{Claim, Part, Settled, Settlement, Stats, Work, Worker},
+    domain::{ConversationId, NotificationId},
+    messaging::{Cursor, DeliveryError, Destination, MessagingProvider, Step},
 };
 
 /// The longest single sleep. The sender re-checks the time and any stop request
@@ -62,30 +62,112 @@ pub(crate) enum SenderError {
     Persistence { tries: u32, reason: String },
 }
 
+/// What the sender is doing, as status reports it. Only the sender task
+/// publishes this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SenderState {
+    /// Verifying the bot and chat; `attempts` have failed so far.
+    Connecting { attempts: u32 },
+    /// The token cannot be read or holds no valid token. Retried, since the file
+    /// is read again on every attempt.
+    CredentialsUnavailable,
+    /// Connected, and no send has failed since the last accepted message.
+    Ready,
+    /// Connected, but sends keep failing: `failures` in a row, retried after a
+    /// delay. Kept after a reconnect, so a successful connection cannot hide it.
+    Backoff { failures: u32 },
+    /// Stopped by itself, for a fixed reason. Nothing is sent until a restart.
+    Failed { reason: &'static str },
+}
+
+/// The sender's state, and the destination it delivers to while connected. The
+/// destination is absent unless connected, so counts never claim that waiting
+/// notifications are being sent when they are not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Published {
+    pub(crate) state: SenderState,
+    pub(crate) destination: Option<Destination>,
+}
+
+/// Why a connection attempt failed. Both kinds are retried. The kind decides
+/// what status says. Texts must not contain secrets.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConnectFailure {
+    /// The token file cannot be read or holds no valid token.
+    #[error("{0}")]
+    Credentials(String),
+    /// The bot or the chat could not be verified.
+    #[error("{0}")]
+    Unverified(String),
+}
+
+const UNSAVED: &str = "an outcome could not be saved; see the daemon log";
+const STOPPED: &str = "the delivery task ended unexpectedly; see the daemon log";
+
+/// Read access to the sender's published state, for status.
+#[derive(Clone)]
+pub(crate) struct Observer(watch::Receiver<Published>);
+
+impl Observer {
+    /// The current state. A task that ended without a stop request has dropped its
+    /// sender; that reads as failed, unless it already recorded why.
+    pub(crate) fn published(&self) -> Published {
+        let mut view = self.0.clone();
+        let last = view.borrow().clone();
+        if view.has_changed().is_err() && !matches!(last.state, SenderState::Failed { .. }) {
+            return Published {
+                state: SenderState::Failed { reason: STOPPED },
+                destination: None,
+            };
+        }
+        last
+    }
+}
+
 /// The running sender for one destination, and the means to stop it.
 pub(crate) struct Delivery {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+    observed: Observer,
 }
 
 impl Delivery {
     /// Starts sending the queue. `connect` is called until it returns a provider
     /// and the conversation to send to; it is called again after a provider reports
     /// that it is paused. Each call should re-read whatever it needs, such as the
-    /// token file. Its error text is logged, so it must not contain secrets.
+    /// token file. Its error text is logged and shown in status, so it must not
+    /// contain secrets.
     pub(crate) fn spawn<P, F, Fut>(connect: F, worker: Arc<Worker>, timing: Timing) -> Self
     where
         P: MessagingProvider + 'static,
         F: FnMut() -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(P, ConversationId), String>> + Send + 'static,
+        Fut: Future<Output = Result<(P, ConversationId), ConnectFailure>> + Send + 'static,
     {
         let (stop, stopping) = watch::channel(false);
+        let (state, observed) = watch::channel(Published {
+            state: SenderState::Connecting { attempts: 0 },
+            destination: None,
+        });
         let task = tokio::spawn(async move {
-            if let Err(error) = run::<P, F, Fut>(connect, worker, stopping, timing).await {
+            if let Err(error) = run::<P, F, Fut>(connect, worker, stopping, timing, &state).await {
                 tracing::error!(%error, "notification delivery stopped");
+                let _ = state.send_replace(Published {
+                    state: SenderState::Failed { reason: UNSAVED },
+                    destination: None,
+                });
             }
         });
-        Self { stop, task }
+        Self {
+            stop,
+            task,
+            observed: Observer(observed),
+        }
+    }
+
+    /// Read access to the state this sender publishes. Still readable after the
+    /// sender has stopped.
+    pub(crate) fn observer(&self) -> Observer {
+        self.observed.clone()
     }
 
     /// Stops claiming new notifications. A part already being sent is allowed to
@@ -132,11 +214,12 @@ async fn run<P, F, Fut>(
     worker: Arc<Worker>,
     mut stopping: watch::Receiver<bool>,
     timing: Timing,
+    state: &watch::Sender<Published>,
 ) -> Result<(), SenderError>
 where
     P: MessagingProvider,
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<(P, ConversationId), String>> + Send,
+    Fut: Future<Output = Result<(P, ConversationId), ConnectFailure>> + Send,
 {
     let mut link: Option<(P, ConversationId)> = None;
     let mut counters = Counters::default();
@@ -147,9 +230,11 @@ where
             return Ok(());
         }
         if link.is_none() {
-            match connect_until_stopped(&mut connect, &mut stopping, timing).await {
+            match connect_until_stopped(&mut connect, &mut stopping, timing, state).await {
                 Some(connected) => {
-                    report_queue(&worker, connected.0.instance(), &connected.1).await;
+                    let destination = destination_of(&connected.0, &connected.1);
+                    report_queue(&worker, &destination).await;
+                    publish(state, &counters, Some(destination));
                     link = Some(connected);
                 }
                 None => return Ok(()),
@@ -177,6 +262,11 @@ where
                     (&stopping, timing),
                 )
                 .await?;
+                publish(
+                    state,
+                    &counters,
+                    Some(destination_of(provider, conversation)),
+                );
                 if let Some(until) = flow.not_before {
                     not_before = not_before.max(until);
                 }
@@ -198,22 +288,57 @@ where
     }
 }
 
+/// Publishes what status shows while connected. A failure since the last accepted
+/// message is shown as `Backoff`, even on a fresh connection.
+fn publish(
+    state: &watch::Sender<Published>,
+    counters: &Counters,
+    destination: Option<Destination>,
+) {
+    let sender = if counters.failures > 0 {
+        SenderState::Backoff {
+            failures: counters.failures,
+        }
+    } else {
+        SenderState::Ready
+    };
+    let _ = state.send_replace(Published {
+        state: sender,
+        destination,
+    });
+}
+
+fn destination_of<P: MessagingProvider>(
+    provider: &P,
+    conversation: &ConversationId,
+) -> Destination {
+    Destination {
+        instance: provider.instance().clone(),
+        conversation: conversation.clone(),
+    }
+}
+
 /// Connects until it succeeds or a stop is requested. Its failures back off on
 /// their own counter, which deliveries do not share.
 async fn connect_until_stopped<P, F, Fut>(
     connect: &mut F,
     stopping: &mut watch::Receiver<bool>,
     timing: Timing,
+    state: &watch::Sender<Published>,
 ) -> Option<(P, ConversationId)>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<(P, ConversationId), String>> + Send,
+    Fut: Future<Output = Result<(P, ConversationId), ConnectFailure>> + Send,
 {
     let mut failures: u32 = 0;
     loop {
         if is_stopping(stopping) {
             return None;
         }
+        let _ = state.send_replace(Published {
+            state: SenderState::Connecting { attempts: failures },
+            destination: None,
+        });
         let attempt = connect();
         let outcome = tokio::select! {
             result = attempt => Some(result),
@@ -224,10 +349,17 @@ where
                 tracing::info!("notification delivery is connected to the bot");
                 return Some(connected);
             }
-            Some(Err(reason)) => {
+            Some(Err(failure)) => {
                 failures = failures.saturating_add(1);
+                if matches!(failure, ConnectFailure::Credentials(_)) {
+                    let _ = state.send_replace(Published {
+                        state: SenderState::CredentialsUnavailable,
+                        destination: None,
+                    });
+                }
                 tracing::error!(
-                    %reason,
+                    %failure,
+                    failures = failures,
                     "notification delivery cannot reach the bot yet; retrying"
                 );
                 pause(backoff(failures, timing), stopping).await;
@@ -239,13 +371,14 @@ where
 
 /// Logs what this destination's queue holds. Notifications held for other
 /// destinations are not sent, so they are reported rather than silently waiting.
-async fn report_queue(
-    worker: &Worker,
-    instance: &ProviderInstanceId,
-    conversation: &ConversationId,
-) {
-    let (i, c) = (instance.clone(), conversation.clone());
-    match worker.run(move |db| db.outbox_stats(&i, &c)).await {
+async fn report_queue(worker: &Worker, destination: &Destination) {
+    let destination = destination.clone();
+    match worker
+        .run(move |db| {
+            db.outbox_stats(Some((&destination.instance, &destination.conversation)))
+        })
+        .await
+    {
         Ok(Ok(stats)) => tracing::info!(
             active = stats.active,
             held = stats.held,
@@ -254,6 +387,57 @@ async fn report_queue(
         ),
         Ok(Err(error)) => tracing::warn!(%error, "cannot read the notification queue"),
         Err(error) => tracing::warn!(%error, "cannot read the notification queue"),
+    }
+}
+
+/// How long status waits for the database. Status must answer while the database
+/// is busy, so a slow read shows as unavailable instead of hanging.
+const STATUS_WAIT: Duration = Duration::from_secs(1);
+
+/// The queue counts status shows: the destination's own, or, with no usable
+/// destination, every waiting notification as held. `None` when the database does
+/// not answer in time.
+pub(crate) async fn queue_counts(
+    worker: &Worker,
+    destination: Option<Destination>,
+) -> Option<Stats> {
+    let read = worker.run(move |db| {
+        db.outbox_stats(destination.as_ref().map(|d| (&d.instance, &d.conversation)))
+    });
+    match tokio::time::timeout(STATUS_WAIT, read).await {
+        Ok(Ok(Ok(stats))) => Some(stats),
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(%error, "status cannot count the queue");
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "status cannot count the queue");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("status did not count the queue in time");
+            None
+        }
+    }
+}
+
+/// The global notification preference for status, bounded like [`queue_counts`].
+pub(crate) async fn notifications_enabled(worker: &Worker) -> Option<bool> {
+    let read = worker.run(|db| db.notifications_enabled());
+    match tokio::time::timeout(STATUS_WAIT, read).await {
+        Ok(Ok(Ok(enabled))) => Some(enabled),
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(%error, "status cannot read the notification preference");
+            None
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "status cannot read the notification preference");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("status did not read the notification preference in time");
+            None
+        }
     }
 }
 
@@ -531,7 +715,7 @@ mod tests {
         pin::Pin,
         sync::{
             Mutex,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Instant,
     };
@@ -664,7 +848,8 @@ mod tests {
         }
     }
 
-    type Connect = Pin<Box<dyn Future<Output = Result<(Fake, ConversationId), String>> + Send>>;
+    type Connect =
+        Pin<Box<dyn Future<Output = Result<(Fake, ConversationId), ConnectFailure>> + Send>>;
 
     fn conversation() -> ConversationId {
         ConversationId::new("42").unwrap()
@@ -679,9 +864,9 @@ mod tests {
         let mut refusals = refusals;
         move || {
             connects.fetch_add(1, Ordering::SeqCst);
-            let result: Result<(Fake, ConversationId), String> = if refusals > 0 {
+            let result: Result<(Fake, ConversationId), ConnectFailure> = if refusals > 0 {
                 refusals -= 1;
-                Err("the bot is unreachable".to_owned())
+                Err(ConnectFailure::Unverified("the bot is unreachable".to_owned()))
             } else {
                 Ok((fake.clone(), conversation()))
             };
@@ -873,6 +1058,170 @@ mod tests {
         );
     }
 
+    /// Waits, up to a bound, until the published state satisfies `want`, and
+    /// returns what was last published.
+    async fn observed(observer: &Observer, want: impl Fn(&Published) -> bool) -> Published {
+        for _ in 0..5000 {
+            let published = observer.published();
+            if want(&published) {
+                return published;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        observer.published()
+    }
+
+    #[tokio::test]
+    async fn a_connected_sender_publishes_its_destination_and_is_ready() {
+        let (_dir, worker, session) = worker();
+        let id = queue(&worker, session, "short").await;
+        let fake = Fake::new(vec![]);
+
+        let delivery = Delivery::spawn(fixed_connect(fake.clone()), Arc::clone(&worker), quick());
+        let observer = delivery.observer();
+        wait_for(&worker, id, "delivered").await;
+        let shown = observed(&observer, |p| {
+            p.state == SenderState::Ready && p.destination.is_some()
+        })
+        .await;
+        delivery.finish(Duration::from_secs(5)).await;
+
+        assert_eq!(
+            shown,
+            Published {
+                state: SenderState::Ready,
+                destination: Some(Destination {
+                    instance: ProviderInstanceId::new(INSTANCE).unwrap(),
+                    conversation: conversation(),
+                }),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_send_failures_are_shown_even_while_connected() {
+        let (_dir, worker, session) = worker();
+        queue(&worker, session, "short").await;
+        let script = (0..200)
+            .map(|_| Act::Fail {
+                cursor: "html-rung",
+                error: DeliveryError::Transient {
+                    reason: "dropped".to_owned(),
+                },
+            })
+            .collect();
+        let fake = Fake::new(script);
+
+        let delivery = Delivery::spawn(fixed_connect(fake.clone()), Arc::clone(&worker), quick());
+        let observer = delivery.observer();
+        let shown = observed(&observer, |p| {
+            matches!(p.state, SenderState::Backoff { failures } if failures >= 3)
+        })
+        .await;
+        delivery.finish(Duration::from_secs(5)).await;
+
+        assert!(
+            matches!(shown.state, SenderState::Backoff { failures } if failures >= 3),
+            "{shown:?}"
+        );
+        assert!(
+            shown.destination.is_some(),
+            "a connected sender names its destination"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_credentials_are_reported_until_they_are_fixed() {
+        let (_dir, worker, session) = worker();
+        queue(&worker, session, "short").await;
+        let fake = Fake::new(vec![]);
+        let fixed = Arc::new(AtomicBool::new(false));
+        let connect = {
+            let (fake, fixed) = (fake.clone(), Arc::clone(&fixed));
+            move || -> Connect {
+                let result = if fixed.load(Ordering::SeqCst) {
+                    Ok((fake.clone(), conversation()))
+                } else {
+                    Err(ConnectFailure::Credentials(
+                        "the token file is missing".to_owned(),
+                    ))
+                };
+                Box::pin(async move { result })
+            }
+        };
+        // Long enough that the state is seen between attempts.
+        let timing = Timing {
+            initial_backoff: Duration::from_millis(150),
+            max_backoff: Duration::from_millis(150),
+            ..quick()
+        };
+
+        let delivery = Delivery::spawn(connect, Arc::clone(&worker), timing);
+        let observer = delivery.observer();
+        let missing = observed(&observer, |p| {
+            p.state == SenderState::CredentialsUnavailable
+        })
+        .await;
+        assert_eq!(
+            missing,
+            Published {
+                state: SenderState::CredentialsUnavailable,
+                destination: None,
+            }
+        );
+
+        fixed.store(true, Ordering::SeqCst);
+        let connected = observed(&observer, |p| p.state == SenderState::Ready).await;
+        delivery.finish(Duration::from_secs(5)).await;
+        assert!(connected.destination.is_some(), "{connected:?}");
+    }
+
+    #[tokio::test]
+    async fn a_sender_that_ends_unexpectedly_reads_as_failed() {
+        let (_dir, worker, _session) = worker();
+        let connect = || -> Connect { panic!("the connect function failed") };
+
+        let delivery = Delivery::spawn(connect, Arc::clone(&worker), quick());
+        let observer = delivery.observer();
+        let shown = observed(&observer, |p| {
+            matches!(p.state, SenderState::Failed { .. })
+        })
+        .await;
+        delivery.finish(Duration::from_secs(5)).await;
+
+        assert_eq!(
+            shown,
+            Published {
+                state: SenderState::Failed { reason: STOPPED },
+                destination: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_outcome_is_shown_as_a_failed_sender() {
+        let (_dir, worker, session) = worker();
+        queue(&worker, session, "short").await;
+        let fake = Fake::new(vec![]);
+        block_commits(&worker, true).await;
+
+        let delivery = Delivery::spawn(fixed_connect(fake.clone()), Arc::clone(&worker), quick());
+        let observer = delivery.observer();
+        let shown = observed(&observer, |p| {
+            matches!(p.state, SenderState::Failed { .. })
+        })
+        .await;
+        delivery.finish(Duration::from_secs(5)).await;
+
+        assert_eq!(
+            shown,
+            Published {
+                state: SenderState::Failed { reason: UNSAVED },
+                destination: None,
+            }
+        );
+    }
+
     #[tokio::test]
     async fn an_unrecoverable_commit_stops_delivery_and_is_recovered_on_restart() {
         let (_dir, worker, session) = worker();
@@ -881,12 +1230,17 @@ mod tests {
         block_commits(&worker, true).await;
         // Keep the sender half alive: dropping it would look like a stop request.
         let (_stop, stopping) = watch::channel(false);
+        let (state, _observed) = watch::channel(Published {
+            state: SenderState::Connecting { attempts: 0 },
+            destination: None,
+        });
 
         let result = run(
             fixed_connect(fake.clone()),
             Arc::clone(&worker),
             stopping,
             quick(),
+            &state,
         )
         .await;
 
@@ -1135,7 +1489,7 @@ mod tests {
     async fn stop_during_a_pending_connection_returns_promptly() {
         let (_dir, worker, _session) = worker();
         let connect = || -> Connect {
-            Box::pin(std::future::pending::<Result<(Fake, ConversationId), String>>())
+            Box::pin(std::future::pending::<Result<(Fake, ConversationId), ConnectFailure>>())
         };
         let delivery = Delivery::spawn(connect, Arc::clone(&worker), quick());
         tokio::time::sleep(Duration::from_millis(5)).await;

@@ -7,7 +7,7 @@ use std::{
     io,
     os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -26,7 +26,7 @@ use crate::{
     },
     domain::ConversationId,
     ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response},
-    outbox::{Delivery, Timing},
+    outbox::{self, ConnectFailure, Delivery, Observer, SenderState, Timing},
     paths::{Paths, PathsError, create_private_dir, own_uid},
     projects::{self, Directories},
     sessions,
@@ -144,6 +144,11 @@ async fn run_daemon(
             Arc::clone(&daemon.context.database),
         )
     });
+    if let Some(delivery) = &delivery {
+        // Set once, before serving, so status can read the sender. A second set
+        // is impossible here, so its refusal carries no information.
+        let _ = daemon.context.sender.set(delivery.observer());
+    }
     daemon.serve(shutdown, delivery).await;
     Ok(())
 }
@@ -171,12 +176,15 @@ fn start_telegram(
 async fn connect_telegram(
     settings: TelegramSettings,
     token_file: PathBuf,
-) -> Result<(TelegramProvider, ConversationId), String> {
-    let token = load_bot_token(&token_file)
-        .map_err(|error| format!("the bot token cannot be read: {error}"))?;
+) -> Result<(TelegramProvider, ConversationId), ConnectFailure> {
+    let token = load_bot_token(&token_file).map_err(|error| {
+        ConnectFailure::Credentials(format!("the bot token cannot be read: {error}"))
+    })?;
     let provider = TelegramProvider::connect(&settings, token)
         .await
-        .map_err(|error| format!("the bot or chat could not be verified: {error}"))?;
+        .map_err(|error| {
+            ConnectFailure::Unverified(format!("the bot or chat could not be verified: {error}"))
+        })?;
     let conversation = provider.conversation().clone();
     Ok((provider, conversation))
 }
@@ -192,6 +200,23 @@ fn block_on_then_abandon<T>(future: impl Future<Output = T>) -> Result<T, Daemon
     let output = runtime.block_on(future);
     runtime.shutdown_background();
     Ok(output)
+}
+
+/// The wire form of the sender's state. Every reason is a fixed text.
+fn wire_state(state: &SenderState) -> ipc::DeliveryState {
+    match state {
+        SenderState::Connecting { attempts } => ipc::DeliveryState::Connecting {
+            attempts: *attempts,
+        },
+        SenderState::CredentialsUnavailable => ipc::DeliveryState::CredentialsUnavailable,
+        SenderState::Ready => ipc::DeliveryState::Ready,
+        SenderState::Backoff { failures } => ipc::DeliveryState::Backoff {
+            failures: *failures,
+        },
+        SenderState::Failed { reason } => ipc::DeliveryState::Failed {
+            reason: (*reason).to_owned(),
+        },
+    }
 }
 
 /// A daemon that owns its socket but is not yet serving.
@@ -220,6 +245,9 @@ struct Context {
     /// destination. Read per completion, so a rotated token takes effect.
     telegram: Option<TelegramSettings>,
     token_file: PathBuf,
+    /// The sender's published state, for status. Unset when no destination is
+    /// configured, and set once when delivery starts.
+    sender: OnceLock<Observer>,
 }
 
 impl Daemon {
@@ -275,6 +303,7 @@ impl Daemon {
                 large: Arc::new(Semaphore::new(MAX_LARGE_REQUESTS)),
                 telegram: telegram.cloned(),
                 token_file: paths.telegram_token_file(),
+                sender: OnceLock::new(),
             }),
             io_timeout: IO_TIMEOUT,
             drain_timeout: DRAIN_TIMEOUT,
@@ -502,12 +531,29 @@ fn response_frame(reply: Reply) -> Result<Vec<u8>, ProtocolError> {
 async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> (Reply, bool) {
     match request.map(|request| request.command) {
         Ok(Command::Status) => {
+            // Each read is bounded, so a busy database leaves the rest of status intact.
+            let (state, destination) = match context.sender.get() {
+                Some(observer) => {
+                    let published = observer.published();
+                    (wire_state(&published.state), published.destination)
+                }
+                None => (ipc::DeliveryState::Unconfigured, None),
+            };
+            let queue = outbox::queue_counts(&context.database, destination)
+                .await
+                .map(|stats| ipc::QueueStatus {
+                    pending: stats.active,
+                    held: stats.held,
+                    failed: stats.failed,
+                });
             let status = ipc::Status {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 uptime_secs: context.started.elapsed().as_secs(),
                 schema_version: context.schema_version,
                 data_dir: context.data_dir.clone(),
+                notifications: outbox::notifications_enabled(&context.database).await,
+                delivery: Some(ipc::DeliveryStatus { state, queue }),
             };
             (Reply::Status(status), false)
         }
@@ -1018,6 +1064,31 @@ mod tests {
             panic!("expected projects, got {listed:?}");
         };
         assert_eq!(projects[0].path, work.into_os_string());
+        daemon.stop();
+    }
+
+    #[test]
+    fn status_reports_the_preference_and_an_unconfigured_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let daemon = start(&paths, WAIT);
+
+        let Reply::Status(status) = daemon.call(Command::Status).unwrap() else {
+            panic!("expected a status reply");
+        };
+
+        assert_eq!(status.notifications, Some(true));
+        assert_eq!(
+            status.delivery,
+            Some(ipc::DeliveryStatus {
+                state: ipc::DeliveryState::Unconfigured,
+                queue: Some(ipc::QueueStatus {
+                    pending: 0,
+                    held: 0,
+                    failed: 0,
+                }),
+            })
+        );
         daemon.stop();
     }
 

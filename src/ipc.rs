@@ -253,6 +253,51 @@ pub struct Status {
     pub schema_version: i64,
     /// For display and comparison only; lossy for non-UTF-8 paths.
     pub data_dir: String,
+    /// The global notification preference. Absent from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<bool>,
+    /// The sender and its queue. Absent from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryStatus>,
+}
+
+/// What the sender is doing. Carries no token, notification content or provider
+/// error text: every reason is a fixed text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeliveryState {
+    /// No destination is configured, so nothing is sent.
+    Unconfigured,
+    /// The token file cannot be read or holds no valid token. Retried.
+    CredentialsUnavailable,
+    /// Verifying the bot and chat; `attempts` have failed so far.
+    Connecting { attempts: u32 },
+    /// Connected, and no send has failed since the last accepted message.
+    Ready,
+    /// Connected, but sends keep failing: `failures` in a row.
+    Backoff { failures: u32 },
+    /// Stopped by itself. A restart resumes sending.
+    Failed { reason: String },
+}
+
+/// The sender's state, with its queue when the database answered in time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryStatus {
+    pub state: DeliveryState,
+    /// Counted for the destination the sender uses. Absent when the database did
+    /// not answer in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueStatus>,
+}
+
+/// Waiting notifications, by how they are held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStatus {
+    /// Waiting for the destination the sender uses.
+    pub pending: i64,
+    /// Waiting for another destination, or for any destination when none is usable.
+    pub held: i64,
+    pub failed: i64,
 }
 
 /// A frame that cannot be produced or understood.

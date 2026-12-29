@@ -432,21 +432,31 @@ impl Database {
         )?)
     }
 
-    /// Counts the notifications still waiting, by destination.
+    /// Counts the notifications still waiting: those for `destination`, and those
+    /// for any other destination, which are held. With no destination, every
+    /// waiting notification is held. The NULL parameters make the match false, and
+    /// COALESCE keeps that false rather than unknown.
     pub(crate) fn outbox_stats(
         &self,
-        instance: &ProviderInstanceId,
-        conversation: &ConversationId,
+        destination: Option<(&ProviderInstanceId, &ConversationId)>,
     ) -> Result<Stats, OutboxError> {
+        let (instance, conversation) = match destination {
+            Some((instance, conversation)) => {
+                (Some(instance.as_str()), Some(conversation.as_str()))
+            }
+            None => (None, None),
+        };
         Ok(self.conn.query_row(
             "SELECT \
              COALESCE(SUM(CASE WHEN state IN ('queued', 'sending') \
-                 AND provider_instance = ?1 AND conversation_id = ?2 THEN 1 ELSE 0 END), 0), \
+                 AND COALESCE(provider_instance = ?1 AND conversation_id = ?2, 0) \
+                 THEN 1 ELSE 0 END), 0), \
              COALESCE(SUM(CASE WHEN state IN ('queued', 'sending') \
-                 AND NOT (provider_instance = ?1 AND conversation_id = ?2) THEN 1 ELSE 0 END), 0), \
+                 AND NOT COALESCE(provider_instance = ?1 AND conversation_id = ?2, 0) \
+                 THEN 1 ELSE 0 END), 0), \
              COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0) \
              FROM outbox",
-            params![instance.as_str(), conversation.as_str()],
+            params![instance, conversation],
             |row| {
                 Ok(Stats {
                     active: row.get(0)?,
@@ -815,7 +825,12 @@ mod tests {
             db.claim_next(&active, &conversation(), NOW).unwrap(),
             Claim::Idle
         ));
-        assert_eq!(db.outbox_stats(&active, &conversation()).unwrap().held, 1);
+        assert_eq!(
+            db.outbox_stats(Some((&active, &conversation())))
+                .unwrap()
+                .held,
+            1
+        );
     }
 
     #[test]
@@ -1456,7 +1471,7 @@ mod tests {
         queue(&mut db, &session, &active, "active");
         queue(&mut db, &session, &instance("telegram:b#2"), "held");
 
-        let stats = db.outbox_stats(&active, &conversation()).unwrap();
+        let stats = db.outbox_stats(Some((&active, &conversation()))).unwrap();
 
         assert_eq!(
             stats,

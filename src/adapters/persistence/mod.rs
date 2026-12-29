@@ -8,7 +8,7 @@ mod sessions;
 mod turns;
 mod worker;
 
-pub(crate) use outbox::{Claim, Part, Settled, Settlement, Work};
+pub(crate) use outbox::{Claim, Part, Settled, Settlement, Stats, Work};
 pub(crate) use projects::StoreError;
 pub(crate) use sessions::StoredSession;
 pub(crate) use turns::{Notice, Queueing, Route, TurnRecord};
