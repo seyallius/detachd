@@ -44,8 +44,7 @@ const BOT: u64 = 123;
 const CHAT: i64 = 42;
 /// Bounds every wait. A transient failure waits one second before its retry.
 const WAIT: Duration = Duration::from_secs(20);
-const SERVER_ERROR: &str =
-    r#"{"ok":false,"error_code":500,"description":"Internal Server Error"}"#;
+const SERVER_ERROR: &str = r#"{"ok":false,"error_code":500,"description":"Internal Server Error"}"#;
 const UNAUTHORIZED: &str = r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#;
 
 /// Isolated directories and a dummy token for one daemon. Nothing is read from
@@ -59,8 +58,7 @@ impl Env {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = OsString::from(dir.path());
-        let paths =
-            Paths::resolve(|name| name.starts_with("XDG_").then(|| base.clone())).unwrap();
+        let paths = Paths::resolve(|name| name.starts_with("XDG_").then(|| base.clone())).unwrap();
         paths.create_data_dir().unwrap();
         let token = paths.telegram_token_file();
         fs::create_dir_all(token.parent().unwrap()).unwrap();
@@ -167,7 +165,10 @@ fn query<T: rusqlite::types::FromSql>(paths: &Paths, sql: &str) -> T {
 }
 
 fn state(paths: &Paths, id: &NotificationId) -> String {
-    query(paths, &format!("SELECT state FROM outbox WHERE id = '{id}'"))
+    query(
+        paths,
+        &format!("SELECT state FROM outbox WHERE id = '{id}'"),
+    )
 }
 
 /// The text of each send the mock received, in order.
@@ -245,7 +246,11 @@ fn starts_with_a_valid_configuration_and_a_dummy_token_then_stops_cleanly() {
     daemon.shutdown().unwrap();
 
     assert_eq!(mock.count("/getMe"), 1);
-    assert_eq!(mock.count("/sendMessage"), 0, "an empty queue sends nothing");
+    assert_eq!(
+        mock.count("/sendMessage"),
+        0,
+        "an empty queue sends nothing"
+    );
     assert!(
         !env.paths.socket_file().unwrap().exists(),
         "the socket is removed on exit"
@@ -299,7 +304,11 @@ fn a_transient_send_failure_is_retried_until_the_message_is_delivered() {
     });
     daemon.shutdown().unwrap();
 
-    assert_eq!(mock.count("/sendMessage"), 2, "one failed send, then one delivery");
+    assert_eq!(
+        mock.count("/sendMessage"),
+        2,
+        "one failed send, then one delivery"
+    );
     assert_eq!(sent_texts(&mock), ["Retry me", "Retry me"]);
     let ambiguous: i64 = query(&env.paths, "SELECT ambiguous_count FROM outbox");
     assert_eq!(ambiguous, 0, "a server error is not an ambiguous outcome");
@@ -332,7 +341,11 @@ fn a_restart_delivers_what_was_pending_and_never_resends_what_was_sent() {
     });
     second_run.shutdown().unwrap();
 
-    assert_eq!(sent_texts(&mock), ["first", "second"], "each is sent exactly once");
+    assert_eq!(
+        sent_texts(&mock),
+        ["first", "second"],
+        "each is sent exactly once"
+    );
     let mappings: i64 = query(&env.paths, "SELECT count(*) FROM message_mappings");
     assert_eq!(mappings, 2);
 }
@@ -357,7 +370,10 @@ fn a_changed_destination_holds_its_notifications_and_reverting_resumes_them() {
     assert_eq!(state(&env.paths, &ids[0]), "queued");
     let bound: String = query(
         &env.paths,
-        &format!("SELECT provider_instance FROM outbox WHERE id = '{}'", ids[0]),
+        &format!(
+            "SELECT provider_instance FROM outbox WHERE id = '{}'",
+            ids[0]
+        ),
     );
     assert_eq!(bound, instance.as_str(), "the destination is never rebound");
     assert_eq!(new.count("/sendMessage"), 0);

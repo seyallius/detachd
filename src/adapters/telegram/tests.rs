@@ -12,11 +12,11 @@ use std::{
 
 use serde_json::Value;
 
+use super::*;
 use super::{
     mock::{Mock, Reply, TOKEN, healthy, reply, sending},
     settings::Format,
 };
-use super::*;
 use crate::{
     domain::MessageId,
     messaging::{Markdown, deliver},
