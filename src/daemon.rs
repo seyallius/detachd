@@ -47,8 +47,12 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// up to `ipc::MAX_REQUEST_FRAME` bytes while it is read and decoded, so this
 /// bounds that memory. See the estimate in `docs/ARCHITECTURE.md`.
 const MAX_LARGE_REQUESTS: usize = 2;
-/// How long a large request waits for a permit before it is refused as busy.
+/// How long a large request waits for a permit before it is refused as busy. The
+/// wait is inside the connection's `IO_TIMEOUT`, so it must end first: a busy reply
+/// is written only if the header arrived promptly and the wait ran out in time.
+/// A client that sends its header slowly, or stalls, gets no reply at all.
 const LARGE_WAIT: Duration = Duration::from_secs(1);
+const _: () = assert!(LARGE_WAIT.as_nanos() < IO_TIMEOUT.as_nanos());
 
 /// Failure to start or run the daemon.
 #[derive(Debug, thiserror::Error)]
@@ -858,10 +862,18 @@ mod tests {
         let held: Vec<_> = (0..MAX_LARGE_REQUESTS)
             .map(|_| stalled_large(&running.socket))
             .collect();
-        // The daemon must accept and take a permit for each stalled header first.
-        std::thread::sleep(Duration::from_millis(200));
-
-        let reply = running.call(large_command());
+        // The daemon takes each permit only after it accepts the stalled header, which
+        // is asynchronous. Probe until it refuses one as busy, within a deadline. A
+        // probe that gets a permit is answered and releases it, so probing cannot
+        // disturb the state being waited for.
+        let deadline = Instant::now() + WAIT;
+        let reply = loop {
+            let reply = running.call(large_command());
+            let busy = matches!(&reply, Ok(Reply::Error(message)) if message.contains("busy"));
+            if busy || Instant::now() >= deadline {
+                break reply;
+            }
+        };
 
         assert!(
             matches!(&reply, Ok(Reply::Error(message)) if message.contains("busy")),
