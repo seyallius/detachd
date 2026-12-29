@@ -89,6 +89,7 @@ fn describe(state: &ipc::DeliveryState) -> String {
             format!("connecting; {attempts} attempt(s) failed")
         }
         ipc::DeliveryState::Ready => "connected".to_owned(),
+        ipc::DeliveryState::Paused => "the bot refused a send; reconnecting".to_owned(),
         ipc::DeliveryState::Backoff { failures } => {
             format!("connected, but {failures} send(s) failed in a row; retrying")
         }
@@ -114,7 +115,6 @@ pub fn status(
                 "Daemon:   running (pid {}, version {}, up {}s, schema version {})",
                 status.pid, status.version, status.uptime_secs, status.schema_version
             )?;
-            report_delivery(&status, out)?;
             if status.version != env!("CARGO_PKG_VERSION") {
                 writeln!(
                     out,
@@ -130,6 +130,7 @@ pub fn status(
                     status.data_dir
                 )?;
             }
+            report_delivery(&status, out)?;
             Health::Running
         }
         Err(LifecycleError::Daemon(CallError::NotRunning { stale_socket })) => {

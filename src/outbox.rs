@@ -76,6 +76,9 @@ pub(crate) enum SenderState {
     /// Connected, but sends keep failing: `failures` in a row, retried after a
     /// delay. Kept after a reconnect, so a successful connection cannot hide it.
     Backoff { failures: u32 },
+    /// The bot refused a send, so the connection is rebuilt. Kept from the refusal
+    /// until a message is accepted, across the reconnect.
+    Paused,
     /// Stopped by itself, for a fixed reason. Nothing is sent until a restart.
     Failed { reason: &'static str },
 }
@@ -112,9 +115,11 @@ impl Observer {
     /// The current state. A task that ended without a stop request has dropped its
     /// sender; that reads as failed, unless it already recorded why.
     pub(crate) fn published(&self) -> Published {
-        let mut view = self.0.clone();
-        let last = view.borrow().clone();
-        if view.has_changed().is_err() && !matches!(last.state, SenderState::Failed { .. }) {
+        // Read the closed flag first. A failure published before the sender drops is
+        // then returned as it was recorded, not replaced by the generic reason.
+        let closed = self.0.has_changed().is_err();
+        let last = self.0.borrow().clone();
+        if closed && !matches!(last.state, SenderState::Failed { .. }) {
             return Published {
                 state: SenderState::Failed { reason: STOPPED },
                 destination: None,
@@ -135,8 +140,8 @@ impl Delivery {
     /// Starts sending the queue. `connect` is called until it returns a provider
     /// and the conversation to send to; it is called again after a provider reports
     /// that it is paused. Each call should re-read whatever it needs, such as the
-    /// token file. Its error text is logged and shown in status, so it must not
-    /// contain secrets.
+    /// token file. Its error text is logged, so it must not contain secrets. Status
+    /// shows only the kind of failure.
     pub(crate) fn spawn<P, F, Fut>(connect: F, worker: Arc<Worker>, timing: Timing) -> Self
     where
         P: MessagingProvider + 'static,
@@ -225,16 +230,17 @@ where
     let mut counters = Counters::default();
     let mut not_before: i64 = 0;
     let mut plan_cache: Option<(NotificationId, P::Plan)> = None;
+    let mut paused = false;
     loop {
         if is_stopping(&mut stopping) {
             return Ok(());
         }
         if link.is_none() {
-            match connect_until_stopped(&mut connect, &mut stopping, timing, state).await {
+            match connect_until_stopped(&mut connect, &mut stopping, timing, state, paused).await {
                 Some(connected) => {
                     let destination = destination_of(&connected.0, &connected.1);
                     report_queue(&worker, &destination).await;
-                    publish(state, &counters, Some(destination));
+                    publish(state, &counters, paused, Some(destination));
                     link = Some(connected);
                 }
                 None => return Ok(()),
@@ -262,9 +268,16 @@ where
                     (&stopping, timing),
                 )
                 .await?;
+                // A refusal keeps the sender paused until a message is accepted.
+                if flow.reconnect {
+                    paused = true;
+                } else if counters.failures == 0 {
+                    paused = false;
+                }
                 publish(
                     state,
                     &counters,
+                    paused,
                     Some(destination_of(provider, conversation)),
                 );
                 if let Some(until) = flow.not_before {
@@ -288,16 +301,19 @@ where
     }
 }
 
-/// Publishes what status shows while connected. A failure since the last accepted
-/// message is shown as `Backoff`, even on a fresh connection.
+/// Publishes what status shows while connected. A refusal keeps `Paused`, and a
+/// failed or rate-limited send is `Backoff` even on a fresh connection.
 fn publish(
     state: &watch::Sender<Published>,
     counters: &Counters,
+    paused: bool,
     destination: Option<Destination>,
 ) {
-    let sender = if counters.failures > 0 {
+    let sender = if paused {
+        SenderState::Paused
+    } else if counters.failures > 0 || counters.throttles > 0 {
         SenderState::Backoff {
-            failures: counters.failures,
+            failures: counters.failures.max(counters.throttles),
         }
     } else {
         SenderState::Ready
@@ -318,6 +334,16 @@ fn destination_of<P: MessagingProvider>(
     }
 }
 
+/// What status shows while connecting: a refusal keeps `Paused`, anything else is
+/// counted attempts.
+fn connecting(paused: bool, attempts: u32) -> SenderState {
+    if paused {
+        SenderState::Paused
+    } else {
+        SenderState::Connecting { attempts }
+    }
+}
+
 /// Connects until it succeeds or a stop is requested. Its failures back off on
 /// their own counter, which deliveries do not share.
 async fn connect_until_stopped<P, F, Fut>(
@@ -325,6 +351,7 @@ async fn connect_until_stopped<P, F, Fut>(
     stopping: &mut watch::Receiver<bool>,
     timing: Timing,
     state: &watch::Sender<Published>,
+    paused: bool,
 ) -> Option<(P, ConversationId)>
 where
     F: FnMut() -> Fut,
@@ -336,7 +363,7 @@ where
             return None;
         }
         let _ = state.send_replace(Published {
-            state: SenderState::Connecting { attempts: failures },
+            state: connecting(paused, failures),
             destination: None,
         });
         let attempt = connect();
@@ -351,12 +378,15 @@ where
             }
             Some(Err(failure)) => {
                 failures = failures.saturating_add(1);
-                if matches!(failure, ConnectFailure::Credentials(_)) {
-                    let _ = state.send_replace(Published {
-                        state: SenderState::CredentialsUnavailable,
-                        destination: None,
-                    });
-                }
+                // Published now, not after the pause, so the count is current while waiting.
+                let shown = match failure {
+                    ConnectFailure::Credentials(_) => SenderState::CredentialsUnavailable,
+                    ConnectFailure::Unverified(_) => connecting(paused, failures),
+                };
+                let _ = state.send_replace(Published {
+                    state: shown,
+                    destination: None,
+                });
                 tracing::error!(
                     %failure,
                     failures = failures,
@@ -1220,6 +1250,28 @@ mod tests {
                 destination: None,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_send_keeps_the_sender_paused_across_reconnects() {
+        let (_dir, worker, session) = worker();
+        queue(&worker, session, "short").await;
+        let refusals = (0..20)
+            .map(|_| Act::Fail {
+                cursor: "html-rung",
+                error: DeliveryError::Paused {
+                    reason: "blocked".to_owned(),
+                },
+            })
+            .collect();
+        let fake = Fake::new(refusals);
+
+        let delivery = Delivery::spawn(fixed_connect(fake.clone()), Arc::clone(&worker), quick());
+        let observer = delivery.observer();
+        let shown = observed(&observer, |p| p.state == SenderState::Paused).await;
+        delivery.finish(Duration::from_secs(5)).await;
+
+        assert_eq!(shown.state, SenderState::Paused, "{shown:?}");
     }
 
     #[tokio::test]

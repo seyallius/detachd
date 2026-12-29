@@ -213,6 +213,7 @@ fn wire_state(state: &SenderState) -> ipc::DeliveryState {
         SenderState::Backoff { failures } => ipc::DeliveryState::Backoff {
             failures: *failures,
         },
+        SenderState::Paused => ipc::DeliveryState::Paused,
         SenderState::Failed { reason } => ipc::DeliveryState::Failed {
             reason: (*reason).to_owned(),
         },

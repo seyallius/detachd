@@ -276,6 +276,8 @@ pub enum DeliveryState {
     Ready,
     /// Connected, but sends keep failing: `failures` in a row.
     Backoff { failures: u32 },
+    /// The bot refused a send. Shown until a message is accepted.
+    Paused,
     /// Stopped by itself. A restart resumes sending.
     Failed { reason: String },
 }
