@@ -191,10 +191,7 @@ impl Database {
     /// Queues `new` in its own transaction. Use [`enqueue_in`] to queue it in the
     /// caller's transaction, so that it commits together with the outcome it
     /// belongs to.
-    #[allow(
-        dead_code,
-        reason = "enqueue has no production caller until hook integration"
-    )]
+    #[cfg(test)]
     pub(crate) fn enqueue(
         &mut self,
         new: &NewNotification<'_>,
