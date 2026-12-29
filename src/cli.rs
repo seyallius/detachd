@@ -69,7 +69,7 @@ pub enum Command {
     /// Show the agent sessions Detachd has discovered (needs the daemon).
     #[command(subcommand)]
     Session(SessionCommand),
-    /// Check messaging and send a test message; works without the daemon.
+    /// Check messaging, send a test message, or turn notifications on or off.
     #[command(subcommand)]
     Notify(NotifyCommand),
     /// Manage the Claude Code hook that reports sessions.
@@ -611,10 +611,21 @@ fn report(action: &Action, projects: &[ProjectInfo], out: &mut impl Write) -> io
         } else {
             ", unavailable"
         };
+        let notify = match project.notifications {
+            Some(true) => ", notifications on",
+            Some(false) => ", notifications off",
+            None => "",
+        };
         match action {
             Action::Added => writeln!(out, "Added project {name}: {path}")?,
-            Action::List => writeln!(out, "{name}  {state}{missing}  {path}")?,
-            Action::Info => writeln!(out, "Name:  {name}\nPath:  {path}\nState: {state}{missing}")?,
+            Action::List => writeln!(out, "{name}  {state}{missing}{notify}  {path}")?,
+            Action::Info => {
+                writeln!(out, "Name:  {name}\nPath:  {path}\nState: {state}{missing}")?;
+                if let Some(on) = project.notifications {
+                    let on = if on { "on" } else { "off" };
+                    writeln!(out, "Notify: {on}")?;
+                }
+            }
             Action::Which(dir) => writeln!(
                 out,
                 "{} belongs to project {name} ({state}{missing}): {path}",

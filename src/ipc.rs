@@ -151,6 +151,11 @@ pub struct ProjectInfo {
     pub enabled: bool,
     /// The directory answered in time, is readable and resolves to itself.
     pub available: bool,
+    /// The project's own notification preference, read by the listing that
+    /// produced this entry. `None` where a reply does not read it, and from an
+    /// older daemon, which omits the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

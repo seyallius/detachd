@@ -1124,6 +1124,14 @@ mod tests {
             Ok(Reply::ProjectNotifications(ref state))
                 if state.name == "work" && !state.enabled && state.global
         ));
+        let info = daemon.call(Command::Project(ProjectRequest::Info {
+            name: "work".to_owned(),
+        }));
+        assert!(
+            matches!(&info, Ok(Reply::Projects(listed))
+                if listed[0].notifications == Some(false)),
+            "{info:?}"
+        );
         let global = daemon.call(Command::SetNotifications { enabled: false });
         assert!(matches!(global, Ok(Reply::Notifications { enabled: false })));
         // A project that was never registered is refused, not created.

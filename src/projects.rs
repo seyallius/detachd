@@ -14,7 +14,7 @@ use std::{
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::{
-    adapters::persistence::{StoreError, Worker, WorkerError},
+    adapters::persistence::{Database, StoreError, Worker, WorkerError},
     domain::{AbsolutePath, Access, DomainError, Project, ProjectId, ProjectName, access},
     ipc::{ProjectInfo, ProjectNotifications, ProjectRequest, Reply},
     service::with_causes,
@@ -111,9 +111,9 @@ impl Directories {
     /// Reports each project with whether its directory answers and still resolves
     /// to itself, rather than having been replaced by a symlink elsewhere. All
     /// are checked at once, so a stalled one does not hide the others.
-    async fn describe(&self, projects: Vec<Project>) -> Vec<ProjectInfo> {
+    async fn describe(&self, projects: Vec<(Project, Option<bool>)>) -> Vec<ProjectInfo> {
         let mut checks = JoinSet::new();
-        for (index, project) in projects.iter().enumerate() {
+        for (index, (project, _)) in projects.iter().enumerate() {
             let directories = self.clone();
             let path = project.path.as_path().to_owned();
             checks.spawn(async move {
@@ -131,7 +131,9 @@ impl Directories {
         projects
             .into_iter()
             .zip(available)
-            .map(|(project, available)| info(project, available))
+            .map(|((project, notifications), available)| {
+                info(project, available, notifications)
+            })
             .collect()
     }
 }
@@ -162,14 +164,21 @@ async fn execute(
     database: &Worker,
     directories: &Directories,
     request: ProjectRequest,
-) -> Result<Vec<Project>, ProjectError> {
+) -> Result<Vec<(Project, Option<bool>)>, ProjectError> {
     let project = match request {
-        ProjectRequest::List => return Ok(database.run(|db| db.projects()).await??),
+        ProjectRequest::List => {
+            return Ok(database
+                .run(|db| -> Result<_, StoreError> {
+                    let projects = db.projects()?;
+                    with_preferences(db, projects)
+                })
+                .await??);
+        }
         ProjectRequest::Which { path } => {
             let dir = directories.canonical(Path::new(&path)).await?;
             let projects = database.run(|db| db.projects()).await??;
             return Ok(match access(projects, &dir) {
-                Access::Allowed(project) | Access::Disabled(project) => vec![project],
+                Access::Allowed(project) | Access::Disabled(project) => vec![(project, None)],
                 Access::Unregistered => Vec::new(),
             });
         }
@@ -185,7 +194,14 @@ async fn execute(
         }
         ProjectRequest::Info { name } => {
             let name = ProjectName::new(name)?;
-            database.run(move |db| db.project(&name)).await??
+            let listed = database
+                .run(move |db| -> Result<_, StoreError> {
+                    let project = db.project(&name)?;
+                    let enabled = db.project_notifications(&project.id)?;
+                    Ok((project, Some(enabled)))
+                })
+                .await??;
+            return Ok(vec![listed]);
         }
         ProjectRequest::Rename { name, new_name } => {
             let (name, new_name) = (ProjectName::new(name)?, ProjectName::new(new_name)?);
@@ -204,7 +220,22 @@ async fn execute(
             database.run(move |db| db.remove_project(&name)).await??
         }
     };
-    Ok(vec![project])
+    Ok(vec![(project, None)])
+}
+
+/// Each project with its own notification preference, read in the same database
+/// job as the projects, so one listing is one consistent read.
+fn with_preferences(
+    db: &Database,
+    projects: Vec<Project>,
+) -> Result<Vec<(Project, Option<bool>)>, StoreError> {
+    projects
+        .into_iter()
+        .map(|project| {
+            let enabled = db.project_notifications(&project.id)?;
+            Ok((project, Some(enabled)))
+        })
+        .collect()
 }
 
 /// A new enabled project, named after its directory unless a name was chosen.
@@ -234,10 +265,13 @@ fn default_name(path: &Path) -> Result<ProjectName, ProjectError> {
 /// notification for all destinations, in the same job as the change.
 pub(crate) async fn set_notifications(database: &Worker, enabled: bool) -> Reply {
     let set = async {
-        database.run(move |db| db.set_notifications_enabled(enabled)).await??;
+        database
+            .run(move |db| db.set_notifications_enabled(enabled))
+            .await??;
         Ok::<_, ProjectError>(Reply::Notifications { enabled })
     };
-    set.await.unwrap_or_else(|error| Reply::Error(with_causes(&error)))
+    set.await
+        .unwrap_or_else(|error| Reply::Error(with_causes(&error)))
 }
 
 /// Sets one project's notification preference and reports the global one too,
@@ -261,15 +295,17 @@ pub(crate) async fn set_project_notifications(
             global,
         }))
     };
-    set.await.unwrap_or_else(|error| Reply::Error(with_causes(&error)))
+    set.await
+        .unwrap_or_else(|error| Reply::Error(with_causes(&error)))
 }
 
-fn info(project: Project, available: bool) -> ProjectInfo {
+fn info(project: Project, available: bool, notifications: Option<bool>) -> ProjectInfo {
     ProjectInfo {
         available,
         name: project.name.as_str().to_owned(),
         path: project.path.as_path().as_os_str().to_owned(),
         enabled: project.enabled,
+        notifications,
     }
 }
 
@@ -383,6 +419,7 @@ mod tests {
             path: app.into_os_string(),
             enabled: true,
             available: true,
+            notifications: None,
         };
         assert_eq!(added, [expected]);
     }
