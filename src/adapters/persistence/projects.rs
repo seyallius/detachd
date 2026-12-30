@@ -116,6 +116,8 @@ impl Database {
             // Disabling stops the remaining notifications in the same transaction, so
             // no message for the project can be sent after the change is saved.
             super::outbox::discard_for_project(&tx, &project.id)?;
+            // Queued runs are cancelled in the same transaction. A running one finishes.
+            super::executions::cancel_queued_for_project(&tx, &project.id)?;
         }
         tx.commit()?;
         project.enabled = enabled;

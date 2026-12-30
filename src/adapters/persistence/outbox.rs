@@ -502,7 +502,40 @@ pub(crate) fn enqueue_in(
     if !(project_on && global_on) {
         return Err(EnqueueError::Muted);
     }
-    // Every destination counts, so that held rows cannot crowd out a new one.
+    admit_queue(tx, bytes)?;
+    insert_row(tx, new, &project, bytes, now_ms, "unsolicited")
+}
+
+/// Queues a solicited response: the reply to a prompt the owner sent. It is exempt
+/// from the global and project mute flags and from the project's enabled state,
+/// because the execution that produced it was authorized when the prompt was
+/// accepted. The size and queue limits still apply. The project is the session's
+/// project as it is now, which only matters for discards, and solicited rows are
+/// never discarded by muting or disabling.
+pub(crate) fn enqueue_solicited_in(
+    tx: &Transaction<'_>,
+    new: &NewNotification<'_>,
+    now_ms: i64,
+) -> Result<NotificationId, EnqueueError> {
+    let bytes = i64::try_from(new.content.as_str().len()).unwrap_or(i64::MAX);
+    if bytes > MAX_NOTIFICATION_BYTES {
+        return Err(EnqueueError::TooLarge {
+            bytes,
+            limit: MAX_NOTIFICATION_BYTES,
+        });
+    }
+    let project: String = tx.query_row(
+        "SELECT project_id FROM sessions WHERE id = ?1",
+        [new.session.to_string()],
+        |row| row.get(0),
+    )?;
+    admit_queue(tx, bytes)?;
+    insert_row(tx, new, &project, bytes, now_ms, "solicited")
+}
+
+/// Refuses a row when the queue is full. Every destination counts, so that held
+/// rows cannot crowd out a new one.
+fn admit_queue(tx: &Transaction<'_>, bytes: i64) -> Result<(), EnqueueError> {
     let (pending, pending_bytes): (i64, i64) = tx.query_row(
         "SELECT count(*), COALESCE(SUM(bytes), 0) FROM outbox \
          WHERE state IN ('queued', 'sending')",
@@ -519,12 +552,23 @@ pub(crate) fn enqueue_in(
             limit: MAX_PENDING_BYTES,
         });
     }
+    Ok(())
+}
+
+fn insert_row(
+    tx: &Transaction<'_>,
+    new: &NewNotification<'_>,
+    project: &str,
+    bytes: i64,
+    now_ms: i64,
+    kind: &str,
+) -> Result<NotificationId, EnqueueError> {
     let id = NotificationId::random();
     tx.execute(
         "INSERT INTO outbox \
          (id, session_id, project_id, provider_instance, conversation_id, bytes, content, \
-          created_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+          created_ms, kind) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             id.to_string(),
             new.session.to_string(),
@@ -533,7 +577,8 @@ pub(crate) fn enqueue_in(
             new.conversation.as_str(),
             bytes,
             new.content.as_str(),
-            now_ms
+            now_ms,
+            kind
         ],
     )?;
     Ok(id)

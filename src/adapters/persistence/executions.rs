@@ -1,0 +1,717 @@
+//! Managed prompt executions: claiming, process identity, settlement, cancellation
+//! and recovery. Each operation is one transaction on the database thread, and
+//! every state change is checked against the domain transition table.
+//!
+//! A session has at most one active execution, meaning claimed, running or
+//! uncertain. An uncertain execution blocks its session until the owner resolves
+//! it. It is never replayed.
+
+use rusqlite::{OptionalExtension, Transaction, params};
+
+use super::{
+    Database,
+    outbox::{self, EnqueueError, NewNotification},
+};
+use crate::{
+    domain::{
+        ConversationId, DomainError, ExecutionId, ExecutionState, NotificationId, ProjectId,
+        ProviderInstanceId, SessionId,
+    },
+    messaging::Markdown,
+};
+
+/// A failed execution operation. Nothing was changed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ExecutionError {
+    #[error("no execution has that id")]
+    NotFound,
+    #[error(transparent)]
+    Transition(#[from] DomainError),
+    #[error("the execution changed state before this operation ran")]
+    Stale,
+    #[error("a stored execution record is invalid")]
+    Corrupt(#[source] DomainError),
+    #[error("database error")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// A run handed to the runner: everything it needs, nothing from the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaimedRun {
+    pub id: ExecutionId,
+    pub session: SessionId,
+    /// The random marker the process is started with.
+    pub nonce: String,
+    pub prompt: String,
+    pub instance: ProviderInstanceId,
+    pub conversation: ConversationId,
+}
+
+/// Why a session has no run to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// An earlier run is claimed or running.
+    Active,
+    /// An earlier run is uncertain and waits for the owner.
+    Uncertain,
+}
+
+/// What claiming for a session produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClaimOutcome {
+    Claimed(ClaimedRun),
+    /// Nothing is queued, or the session's project is disabled.
+    Nothing,
+    Held(Hold),
+}
+
+/// The process identity of a running execution, read from the operating system.
+/// `start_ticks` is field 22 of `/proc/<pid>/stat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessIdentity {
+    pub pid: u32,
+    pub start_ticks: i64,
+    pub boot_id: String,
+}
+
+/// How a run ended. A reply is queued as a solicited response to the prompt's
+/// destination.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Outcome<'a> {
+    Completed {
+        reply: &'a Markdown,
+    },
+    Failed {
+        reason: &'a str,
+        reply: Option<&'a Markdown>,
+    },
+    Cancelled {
+        reason: &'a str,
+    },
+}
+
+/// The result of settling a run. The outcome is recorded whatever the response.
+#[derive(Debug)]
+pub(crate) struct Settled {
+    pub state: ExecutionState,
+    /// `Ok(None)` when no reply was asked for. `Err` when the queue refused the
+    /// reply, which the caller must report, since the owner will not otherwise
+    /// receive it.
+    pub response: Result<Option<NotificationId>, EnqueueError>,
+}
+
+/// How the owner resolves an uncertain run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resolution {
+    Completed,
+    Failed,
+}
+
+/// The stored fields that transitions and claims need.
+struct Row {
+    state: ExecutionState,
+    session: SessionId,
+    instance: ProviderInstanceId,
+    conversation: ConversationId,
+}
+
+impl Database {
+    /// Claims the next queued run of `session`, if the session is free.
+    pub(crate) fn claim_next_execution(
+        &mut self,
+        session: &SessionId,
+        now_ms: i64,
+    ) -> Result<ClaimOutcome, ExecutionError> {
+        self.immediate(|tx| claim_next_in(tx, session, now_ms))
+    }
+
+    /// Records the process of a claimed run. Only a claimed run can start running.
+    pub(crate) fn mark_running(
+        &mut self,
+        id: &ExecutionId,
+        identity: &ProcessIdentity,
+    ) -> Result<(), ExecutionError> {
+        self.immediate(|tx| mark_running_in(tx, id, identity))
+    }
+
+    /// Settles a run that has a process identity, or one that failed before it
+    /// started. A run cannot complete without first running.
+    pub(crate) fn settle_execution(
+        &mut self,
+        id: &ExecutionId,
+        outcome: Outcome<'_>,
+        now_ms: i64,
+    ) -> Result<Settled, ExecutionError> {
+        self.immediate(|tx| settle_in(tx, id, outcome, now_ms))
+    }
+
+    /// Cancels a queued run. Returns `false`, and changes nothing, if the run is
+    /// not queued.
+    pub(crate) fn cancel_queued(
+        &mut self,
+        id: &ExecutionId,
+        now_ms: i64,
+    ) -> Result<bool, ExecutionError> {
+        self.immediate(|tx| -> Result<bool, ExecutionError> {
+            if load(tx, id)?.state != ExecutionState::Queued {
+                return Ok(false);
+            }
+            let changed = tx.execute(
+                "UPDATE executions SET state = 'cancelled', reason = 'cancelled', \
+                 finished_ms = ?1 WHERE id = ?2 AND state = 'queued'",
+                params![now_ms, id.to_string()],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// Asks a claimed or running run to stop. The process is stopped by the runner,
+    /// and the run settles as cancelled when that is known. Returns `false` if the
+    /// run is neither claimed nor running.
+    pub(crate) fn request_cancel(&mut self, id: &ExecutionId) -> Result<bool, ExecutionError> {
+        self.immediate(|tx| -> Result<bool, ExecutionError> {
+            let changed = tx.execute(
+                "UPDATE executions SET cancel_requested = 1 WHERE id = ?1 \
+                 AND state IN ('claimed', 'running')",
+                [id.to_string()],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// Marks every claimed or running run uncertain. Run this only at daemon start,
+    /// under the instance locks, when no run can still be in progress. Returns how
+    /// many runs were marked.
+    pub(crate) fn recover_interrupted(&mut self, now_ms: i64) -> Result<usize, ExecutionError> {
+        Ok(self.immediate(|tx| -> rusqlite::Result<usize> {
+            tx.execute(
+                "UPDATE executions SET state = 'uncertain', reason = 'interrupted', \
+                 finished_ms = ?1 WHERE state IN ('claimed', 'running')",
+                [now_ms],
+            )
+        })?)
+    }
+
+    /// Records the owner's decision for an uncertain run. The run's session is
+    /// free again afterwards. No response is queued, because the outcome is the
+    /// owner's assertion, not an observation.
+    pub(crate) fn resolve_uncertain(
+        &mut self,
+        id: &ExecutionId,
+        resolution: Resolution,
+        now_ms: i64,
+    ) -> Result<(), ExecutionError> {
+        self.immediate(|tx| -> Result<(), ExecutionError> {
+            let next = match resolution {
+                Resolution::Completed => ExecutionState::Completed,
+                Resolution::Failed => ExecutionState::Failed,
+            };
+            advance(tx, id, next)?;
+            let changed = tx.execute(
+                "UPDATE executions SET state = ?1, reason = 'resolved_by_owner', \
+                 finished_ms = ?2 WHERE id = ?3 AND state = 'uncertain'",
+                params![next.as_str(), now_ms, id.to_string()],
+            )?;
+            stale_unless(changed == 1)
+        })
+    }
+}
+
+/// Cancels the queued runs of a project, inside the caller's transaction. Running
+/// work is left to finish. Used when the project is disabled.
+pub(crate) fn cancel_queued_for_project(
+    tx: &Transaction<'_>,
+    project: &ProjectId,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE executions SET state = 'cancelled', reason = 'project_disabled', \
+         finished_ms = unixepoch() * 1000 \
+         WHERE project_id = ?1 AND state = 'queued'",
+        [project.to_string()],
+    )
+}
+
+fn claim_next_in(
+    tx: &Transaction<'_>,
+    session: &SessionId,
+    now_ms: i64,
+) -> Result<ClaimOutcome, ExecutionError> {
+    let session_text = session.to_string();
+    let active: Option<String> = tx
+        .query_row(
+            "SELECT state FROM executions WHERE session_id = ?1 \
+             AND state IN ('claimed', 'running', 'uncertain') LIMIT 1",
+            [&session_text],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match active.as_deref() {
+        Some("uncertain") => return Ok(ClaimOutcome::Held(Hold::Uncertain)),
+        Some(_) => return Ok(ClaimOutcome::Held(Hold::Active)),
+        None => {}
+    }
+
+    // A disabled project's queued runs were cancelled when it was disabled, so the
+    // join is a second check, not the main one.
+    let next = tx
+        .query_row(
+            "SELECT e.id, e.nonce, e.prompt, e.provider_instance, e.conversation_id \
+             FROM executions AS e JOIN projects AS p ON p.id = e.project_id \
+             WHERE e.session_id = ?1 AND e.state = 'queued' AND p.enabled = 1 \
+             ORDER BY e.sequence LIMIT 1",
+            [&session_text],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, nonce, prompt, instance, conversation)) = next else {
+        return Ok(ClaimOutcome::Nothing);
+    };
+    let id: ExecutionId = id.parse().map_err(ExecutionError::Corrupt)?;
+    advance(tx, &id, ExecutionState::Claimed)?;
+    let changed = tx.execute(
+        "UPDATE executions SET state = 'claimed', claimed_ms = ?1 \
+         WHERE id = ?2 AND state = 'queued'",
+        params![now_ms, id.to_string()],
+    )?;
+    stale_unless(changed == 1)?;
+    Ok(ClaimOutcome::Claimed(ClaimedRun {
+        id,
+        session: *session,
+        nonce,
+        prompt,
+        instance: ProviderInstanceId::new(instance).map_err(ExecutionError::Corrupt)?,
+        conversation: ConversationId::new(conversation).map_err(ExecutionError::Corrupt)?,
+    }))
+}
+
+fn mark_running_in(
+    tx: &Transaction<'_>,
+    id: &ExecutionId,
+    identity: &ProcessIdentity,
+) -> Result<(), ExecutionError> {
+    advance(tx, id, ExecutionState::Running)?;
+    let changed = tx.execute(
+        "UPDATE executions SET state = 'running', child_pid = ?1, child_start_ticks = ?2, \
+         boot_id = ?3 WHERE id = ?4 AND state = 'claimed'",
+        params![
+            i64::from(identity.pid),
+            identity.start_ticks,
+            identity.boot_id,
+            id.to_string()
+        ],
+    )?;
+    stale_unless(changed == 1)
+}
+
+fn settle_in(
+    tx: &Transaction<'_>,
+    id: &ExecutionId,
+    outcome: Outcome<'_>,
+    now_ms: i64,
+) -> Result<Settled, ExecutionError> {
+    let (next, reason, reply) = match outcome {
+        Outcome::Completed { reply } => (ExecutionState::Completed, None, Some(reply)),
+        Outcome::Failed { reason, reply } => (ExecutionState::Failed, Some(reason), reply),
+        Outcome::Cancelled { reason } => (ExecutionState::Cancelled, Some(reason), None),
+    };
+    let row = load(tx, id)?;
+    let from = row.state;
+    advance(tx, id, next)?;
+    let changed = tx.execute(
+        "UPDATE executions SET state = ?1, reason = ?2, finished_ms = ?3 \
+         WHERE id = ?4 AND state = ?5",
+        params![
+            next.as_str(),
+            reason,
+            now_ms,
+            id.to_string(),
+            from.as_str()
+        ],
+    )?;
+    stale_unless(changed == 1)?;
+
+    let response = match reply {
+        None => Ok(None),
+        Some(content) => match outbox::enqueue_solicited_in(
+            tx,
+            &NewNotification {
+                session: &row.session,
+                instance: &row.instance,
+                conversation: &row.conversation,
+                content,
+            },
+            now_ms,
+        ) {
+            Ok(queued) => Ok(Some(queued)),
+            Err(EnqueueError::Sqlite(error)) => return Err(error.into()),
+            Err(refused) => Err(refused),
+        },
+    };
+    Ok(Settled {
+        state: next,
+        response,
+    })
+}
+
+/// Reads a run and checks that `next` is a valid move from its current state.
+fn advance(
+    tx: &Transaction<'_>,
+    id: &ExecutionId,
+    next: ExecutionState,
+) -> Result<(), ExecutionError> {
+    load(tx, id)?.state.transition(next)?;
+    Ok(())
+}
+
+fn load(tx: &Transaction<'_>, id: &ExecutionId) -> Result<Row, ExecutionError> {
+    let found = tx
+        .query_row(
+            "SELECT state, session_id, provider_instance, conversation_id \
+             FROM executions WHERE id = ?1",
+            [id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((state, session, instance, conversation)) = found else {
+        return Err(ExecutionError::NotFound);
+    };
+    Ok(Row {
+        state: state.parse().map_err(ExecutionError::Corrupt)?,
+        session: session.parse().map_err(ExecutionError::Corrupt)?,
+        instance: ProviderInstanceId::new(instance).map_err(ExecutionError::Corrupt)?,
+        conversation: ConversationId::new(conversation).map_err(ExecutionError::Corrupt)?,
+    })
+}
+
+fn stale_unless(changed: bool) -> Result<(), ExecutionError> {
+    if changed {
+        Ok(())
+    } else {
+        Err(ExecutionError::Stale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        adapters::persistence::{
+            inbound::{Accepted, NewPrompt},
+            outbox::EnqueueError,
+        },
+        domain::{
+            AbsolutePath, AgentKind, MessageId, NativeSession, NativeSessionId, Project,
+            ProjectName, Session,
+        },
+    };
+
+    const NOW: i64 = 1_000;
+
+    fn database() -> (tempfile::TempDir, Database, ProjectId, SessionId) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("detachd.db")).unwrap();
+        let project = Project {
+            id: ProjectId::random(),
+            name: ProjectName::new("app").unwrap(),
+            path: AbsolutePath::new("/w/app").unwrap(),
+            enabled: true,
+        };
+        db.add_project(&project).unwrap();
+        let session = session(&mut db, &project.id, "n1");
+        (dir, db, project.id, session)
+    }
+
+    fn session(db: &mut Database, project: &ProjectId, native: &str) -> SessionId {
+        let session = Session {
+            id: SessionId::random(),
+            project_id: *project,
+            native: NativeSession {
+                agent: AgentKind::Claude,
+                id: NativeSessionId::new(native).unwrap(),
+            },
+            working_dir: AbsolutePath::new("/w/app").unwrap(),
+        };
+        db.record_session(&session).unwrap();
+        session.id
+    }
+
+    fn accept(db: &mut Database, session: &SessionId, message: &str, update: i64) -> ExecutionId {
+        let instance = ProviderInstanceId::new("telegram:test#1").unwrap();
+        let conversation = ConversationId::new("42").unwrap();
+        let message = MessageId::new(message).unwrap();
+        let prompt = NewPrompt {
+            update_id: update,
+            instance: &instance,
+            conversation: &conversation,
+            message: &message,
+            session,
+            prompt: "do it",
+        };
+        match db.accept_prompt(&prompt, NOW).unwrap() {
+            Accepted::Queued(id) => id,
+            other => panic!("expected a queued execution, got {other:?}"),
+        }
+    }
+
+    fn claim(db: &mut Database, session: &SessionId) -> ClaimOutcome {
+        db.claim_next_execution(session, NOW).unwrap()
+    }
+
+    fn claimed_id(db: &mut Database, session: &SessionId) -> ExecutionId {
+        match claim(db, session) {
+            ClaimOutcome::Claimed(run) => run.id,
+            other => panic!("expected a claimed run, got {other:?}"),
+        }
+    }
+
+    fn identity(pid: u32) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            start_ticks: 77,
+            boot_id: "boot".to_owned(),
+        }
+    }
+
+    fn state_of(db: &Database, id: &ExecutionId) -> String {
+        db.connection()
+            .query_row(
+                "SELECT state FROM executions WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn count(db: &Database, sql: &str) -> i64 {
+        db.connection().query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_sessions_prompts_run_in_arrival_order_one_at_a_time() {
+        let (_dir, mut db, _, session) = database();
+        let first = accept(&mut db, &session, "m1", 1);
+        let second = accept(&mut db, &session, "m2", 2);
+
+        assert_eq!(claimed_id(&mut db, &session), first);
+        assert_eq!(claim(&mut db, &session), ClaimOutcome::Held(Hold::Active));
+
+        db.mark_running(&first, &identity(10)).unwrap();
+        let reply = Markdown::new("done").unwrap();
+        let settled = db
+            .settle_execution(&first, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+        assert_eq!(settled.state, ExecutionState::Completed);
+        assert_eq!(claimed_id(&mut db, &session), second);
+    }
+
+    #[test]
+    fn independent_sessions_run_concurrently_and_an_active_one_holds_only_itself() {
+        let (_dir, mut db, project, first_session) = database();
+        let second_session = session(&mut db, &project, "n2");
+        let a = accept(&mut db, &first_session, "m1", 1);
+        let b = accept(&mut db, &second_session, "m2", 2);
+
+        assert_eq!(claimed_id(&mut db, &first_session), a);
+        assert_eq!(claimed_id(&mut db, &second_session), b);
+        assert_eq!(
+            claim(&mut db, &first_session),
+            ClaimOutcome::Held(Hold::Active)
+        );
+    }
+
+    #[test]
+    fn a_run_starts_only_from_a_claim_and_records_its_process_identity() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+
+        assert!(matches!(
+            db.mark_running(&id, &identity(10)),
+            Err(ExecutionError::Transition(_))
+        ));
+
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+
+        assert_eq!(state_of(&db, &id), "running");
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM executions \
+                 WHERE child_pid = 10 AND child_start_ticks = 77 AND boot_id = 'boot'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn a_completed_run_queues_a_solicited_reply_to_the_prompt_destination() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+
+        let reply = Markdown::new("answer").unwrap();
+        let settled = db
+            .settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+
+        let queued = settled.response.unwrap().expect("a reply was queued");
+        let (kind, instance, conversation, content): (String, String, String, String) = db
+            .connection()
+            .query_row(
+                "SELECT kind, provider_instance, conversation_id, content FROM outbox \
+                 WHERE id = ?1 AND state = 'queued'",
+                [queued.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "solicited");
+        assert_eq!(instance, "telegram:test#1");
+        assert_eq!(conversation, "42");
+        assert_eq!(content, "answer");
+        assert_eq!(state_of(&db, &id), "completed");
+    }
+
+    #[test]
+    fn a_refused_reply_is_reported_and_the_outcome_is_still_recorded() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+
+        let oversized = Markdown::new("a".repeat(2 * 1024 * 1024 + 1)).unwrap();
+        let settled = db
+            .settle_execution(&id, Outcome::Completed { reply: &oversized }, NOW)
+            .unwrap();
+
+        assert!(matches!(
+            settled.response,
+            Err(EnqueueError::TooLarge { .. })
+        ));
+        assert_eq!(state_of(&db, &id), "completed");
+        assert_eq!(count(&db, "SELECT count(*) FROM outbox"), 0);
+    }
+
+    #[test]
+    fn a_settled_run_cannot_settle_again_and_a_claimed_run_cannot_complete() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        let reply = Markdown::new("done").unwrap();
+        claimed_id(&mut db, &session);
+
+        assert!(matches!(
+            db.settle_execution(&id, Outcome::Completed { reply: &reply }, NOW),
+            Err(ExecutionError::Transition(_))
+        ));
+
+        db.mark_running(&id, &identity(10)).unwrap();
+        db.settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+        assert!(matches!(
+            db.settle_execution(&id, Outcome::Completed { reply: &reply }, NOW),
+            Err(ExecutionError::Transition(_))
+        ));
+    }
+
+    #[test]
+    fn cancelling_a_queued_run_is_immediate_and_a_claimed_run_is_only_asked_to_stop() {
+        let (_dir, mut db, _, session) = database();
+        let a = accept(&mut db, &session, "m1", 1);
+        let b = accept(&mut db, &session, "m2", 2);
+
+        assert!(db.cancel_queued(&a, NOW).unwrap());
+        assert!(!db.cancel_queued(&a, NOW).unwrap());
+        assert_eq!(claimed_id(&mut db, &session), b);
+
+        assert!(!db.cancel_queued(&b, NOW).unwrap());
+        assert!(db.request_cancel(&b).unwrap());
+        assert_eq!(state_of(&db, &b), "claimed");
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM executions WHERE cancel_requested = 1"),
+            1
+        );
+    }
+
+    #[test]
+    fn disabling_a_project_cancels_queued_runs_and_lets_the_running_one_finish() {
+        let (_dir, mut db, _, session) = database();
+        let running = accept(&mut db, &session, "m1", 1);
+        let queued = accept(&mut db, &session, "m2", 2);
+        claimed_id(&mut db, &session);
+        db.mark_running(&running, &identity(10)).unwrap();
+
+        db.set_project_enabled(&ProjectName::new("app").unwrap(), false)
+            .unwrap();
+
+        assert_eq!(state_of(&db, &running), "running");
+        assert_eq!(state_of(&db, &queued), "cancelled");
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM executions WHERE reason = 'project_disabled'"
+            ),
+            1
+        );
+        let reply = Markdown::new("finished").unwrap();
+        let settled = db
+            .settle_execution(&running, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+        assert!(matches!(settled.response, Ok(Some(_))));
+    }
+
+    #[test]
+    fn an_uncertain_run_blocks_its_session_until_the_owner_resolves_it() {
+        let (_dir, mut db, _, session) = database();
+        let a = accept(&mut db, &session, "m1", 1);
+        let b = accept(&mut db, &session, "m2", 2);
+        claimed_id(&mut db, &session);
+
+        assert_eq!(db.recover_interrupted(NOW).unwrap(), 1);
+        assert_eq!(state_of(&db, &a), "uncertain");
+        assert_eq!(claim(&mut db, &session), ClaimOutcome::Held(Hold::Uncertain));
+
+        db.resolve_uncertain(&a, Resolution::Completed, NOW).unwrap();
+        assert_eq!(state_of(&db, &a), "completed");
+        assert_eq!(claimed_id(&mut db, &session), b);
+    }
+
+    #[test]
+    fn only_an_uncertain_run_can_be_resolved() {
+        let (_dir, mut db, _, session) = database();
+        let a = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+
+        assert!(matches!(
+            db.resolve_uncertain(&a, Resolution::Failed, NOW),
+            Err(ExecutionError::Stale)
+        ));
+        assert_eq!(state_of(&db, &a), "claimed");
+    }
+
+    #[test]
+    fn recovery_marks_only_claimed_and_running_runs_uncertain() {
+        let (_dir, mut db, _, session) = database();
+        let a = accept(&mut db, &session, "m1", 1);
+        let b = accept(&mut db, &session, "m2", 2);
+        claimed_id(&mut db, &session);
+
+        assert_eq!(db.recover_interrupted(NOW).unwrap(), 1);
+        assert_eq!(state_of(&db, &a), "uncertain");
+        assert_eq!(state_of(&db, &b), "queued");
+    }
+}

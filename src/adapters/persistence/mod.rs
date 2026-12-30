@@ -1,6 +1,11 @@
 //! SQLite persistence adapter (Linux).
 
 mod migrations;
+// Not called by the daemon until the inbound and execution paths are wired (checkpoints 2 and 3).
+#[allow(dead_code)]
+mod executions;
+#[allow(dead_code)]
+mod inbound;
 mod outbox;
 mod preferences;
 mod projects;
