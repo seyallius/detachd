@@ -32,6 +32,8 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -248,12 +250,16 @@ def wait_until(probe, timeout=30.0):
 class Lab:
     """The scratch directories, environment and daemon."""
 
-    def __init__(self, detachd, claude, port, hooks_detachd=None):
+    def __init__(self, detachd, claude, port, hooks_detachd=None, real_provider=False):
         # Under /tmp whatever TMPDIR says: a Unix socket path must stay short.
         self.root = Path(tempfile.mkdtemp(prefix="detachd-verify-", dir="/tmp")).resolve()
+        # mkdtemp makes the root 0700; main() sets umask 077, so every directory and file
+        # below is owner-only too. Checked here rather than assumed.
+        if self.root.stat().st_mode & 0o077:
+            raise RuntimeError(f"the scratch directory is not owner-only: {self.root}")
         for name in ["home", "claude", "data", "config", "bin", "work/app/sub",
                      "work/app/private", "work/other"]:
-            (self.root / name).mkdir(parents=True, exist_ok=True)
+            (self.root / name).mkdir(parents=True, exist_ok=True, mode=0o700)
         (self.root / "run").mkdir(mode=0o700)
         (self.root / "bin/claude").symlink_to(claude)
         self.detachd = detachd
@@ -265,8 +271,9 @@ class Lab:
         self.observed = self.root / "observed.jsonl"
         self.log = self.root / "daemon.log"
         self.daemon = None
+        self.stopped = None  # how the daemon stopped, set by stop_daemon
+        self.completion_session = None  # Detachd's id for the completion, set by a scenario
         url = f"http://127.0.0.1:{port}"
-        dead = "http://127.0.0.1:9"
         # Built from nothing, so no setting, proxy or credential of yours leaks in.
         self.env = {
             "PATH": f"{self.root / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
@@ -282,10 +289,17 @@ class Lab:
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "DISABLE_AUTOUPDATER": "1",
             "DISABLE_TELEMETRY": "1",
-            # Anything that is not the mock goes to a closed port.
-            "HTTP_PROXY": dead, "HTTPS_PROXY": dead, "http_proxy": dead, "https_proxy": dead,
-            "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
         }
+        if not real_provider:
+            # Automated runs: anything that is not the mock goes to a closed port.
+            # Real runs set no proxy at all. Detachd applies no_proxy() only to http://
+            # endpoints, so a dead proxy would break every https:// provider.
+            dead = "http://127.0.0.1:9"
+            self.env.update({
+                "HTTP_PROXY": dead, "HTTPS_PROXY": dead,
+                "http_proxy": dead, "https_proxy": dead,
+                "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
+            })
 
     def run(self, args, cwd=None):
         return subprocess.run(
@@ -339,10 +353,23 @@ class Lab:
                 raise RuntimeError(f"the daemon did not start:\n{self.log.read_text()}")
             time.sleep(0.05)
 
-    def stop_daemon(self):
-        if self.daemon and self.daemon.poll() is None:
-            self.daemon.terminate()
-            self.daemon.wait(timeout=10)
+    def stop_daemon(self, grace=10, kill_wait=5):
+        """Stops the scratch daemon this script started. SIGTERM first, so the daemon can
+        shut down cleanly; SIGKILL only if it has not exited within `grace` seconds.
+        Returns "graceful", "killed" or "not running". Only `self.daemon` is touched."""
+        if not self.daemon or self.daemon.poll() is not None:
+            return "not running"
+        self.daemon.terminate()
+        try:
+            self.daemon.wait(timeout=grace)
+            return "graceful"
+        except subprocess.TimeoutExpired:
+            self.daemon.kill()
+        try:
+            self.daemon.wait(timeout=kill_wait)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"the scratch daemon (pid {self.daemon.pid}) survived SIGKILL")
+        return "killed"
 
     def kill_daemon(self):
         """Stops the daemon with no chance to clean up, as a crash would."""
@@ -786,13 +813,34 @@ def older_hook(lab, tg):
 
 
 def tree_state(directory):
-    """Names, sizes, modes and modification times of a directory's files. Contents are
-    never read, so credentials stay unread."""
+    """Names, inodes, sizes, modes and change times of a directory's entries. Contents are
+    never read, so credentials stay unread. A changed file, or one replaced by a link,
+    shows here."""
     state = []
     for entry in os.scandir(directory):
         info = entry.stat(follow_symlinks=False)
-        state.append((entry.name, info.st_size, info.st_mtime_ns, info.st_mode))
+        state.append((entry.name, info.st_ino, info.st_size, info.st_mtime_ns,
+                      info.st_ctime_ns, info.st_mode))
     return sorted(state)
+
+
+def config_problems(config_dir):
+    """Why a real configuration directory cannot be used, or [] if it can. Checks names
+    and entry types with lstat only: a symlink is refused, and no file is opened."""
+    problems = []
+    if config_dir.name != "detachd" or not config_dir.is_dir():
+        problems.append("the directory must be named detachd")
+    for name in ["config.toml", "telegram.token"]:
+        try:
+            info = (config_dir / name).lstat()
+        except FileNotFoundError:
+            problems.append(f"{name} is missing")
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            problems.append(f"{name} is a symbolic link; use the real file")
+        elif not stat.S_ISREG(info.st_mode):
+            problems.append(f"{name} is not a regular file")
+    return problems
 
 
 def real_scenario(lab):
@@ -800,19 +848,62 @@ def real_scenario(lab):
     # The output is not shown: it may name the chat or carry provider text.
     check("notify test sent one test message and reported success",
           lab.detach("notify", "test").returncode == 0)
+    require_sender(lab, None, "the completion was")
     turn_full(lab, "a completion to the real chat", "hello", lab.app)
+    rows = lab.sessions()
+    check("the completion is recorded in exactly one session", len(rows) == 1, rows)
+    if len(rows) == 1:
+        lab.completion_session = rows[0][0]  # Detachd's session id, not Claude's
     drained = wait_until(lambda: "connected; 0 pending, 0 held, 0 failed" in delivery_line(lab),
                          timeout=120)
     check("the completion left the queue with nothing failed", drained, delivery_line(lab))
 
 
+def completion_acknowledged(lab):
+    """Run after the daemon has stopped. Checks, read-only, that the one completion was
+    delivered and that its provider message is mapped to its session. The database is
+    copied with its write-ahead log, and only the copy is opened. Nothing is sent."""
+    print("\n-- the provider acknowledged the completion")
+    check("the daemon stopped gracefully, so its database can be read", lab.stopped == "graceful",
+          lab.stopped)
+    if lab.stopped != "graceful" or lab.completion_session is None:
+        return
+    inspect = lab.root / "inspect"
+    inspect.mkdir()
+    source = lab.root / "data/detachd/detachd.db"
+    for suffix in ["", "-wal", "-shm"]:
+        if Path(f"{source}{suffix}").exists():
+            shutil.copyfile(f"{source}{suffix}", inspect / f"detachd.db{suffix}")
+    connection = sqlite3.connect(f"file:{inspect / 'detachd.db'}?mode=ro", uri=True)
+    try:
+        rows = connection.execute("SELECT sequence, session_id, state FROM outbox").fetchall()
+        mapped = connection.execute(
+            "SELECT count(*) FROM delivered_parts d "
+            "JOIN outbox o ON o.sequence = d.outbox_sequence "
+            "JOIN message_mappings m ON m.provider_instance = d.provider_instance "
+            "  AND m.conversation_id = d.conversation_id AND m.message_id = d.message_id "
+            "WHERE o.session_id = ? AND m.session_id = ? AND o.state = 'delivered'",
+            (lab.completion_session, lab.completion_session),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    # Session ids and states only: no content, chat id or message id is printed.
+    check("the outbox holds exactly one row, for the completion", len(rows) == 1,
+          [(s, st) for _, s, st in rows])
+    own = [row for row in rows if row[1] == lab.completion_session]
+    check("the completion's outbox row is delivered",
+          len(own) == 1 and own[0][2] == "delivered", [(s, st) for _, s, st in rows])
+    check("its provider message is mapped to its session and recorded as delivered",
+          mapped >= 1, mapped)
+
+
 def real_provider(options, detachd, claude, port):
-    config_dir = Path(options.real_provider).resolve()
-    if (config_dir.name != "detachd" or not config_dir.is_dir()
-            or not (config_dir / "config.toml").is_file()
-            or not (config_dir / "telegram.token").is_file()):
-        sys.exit("--real-provider needs a directory named detachd that holds config.toml and "
-                 "telegram.token. Only their names and existence are checked.")
+    config_dir = Path(options.real_provider).expanduser().resolve()
+    problems = config_problems(config_dir)
+    if problems:
+        sys.exit("--real-provider needs a detachd configuration directory:\n  - "
+                 + "\n  - ".join(problems)
+                 + "\nOnly names and entry types were checked. No file was read.")
     if not options.label:
         sys.exit("--label names the service under test, for example: --label official")
     if not sys.stdin.isatty():
@@ -831,7 +922,8 @@ by this script, and none of their contents is printed.
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         phase(f"[real-provider] {options.label}", options, detachd, detachd, claude, port,
-              real_scenario, prepare=lambda lab: lab.use_config_dir(config_dir))
+              real_scenario, prepare=lambda lab: lab.use_config_dir(config_dir),
+              after_stop=completion_acknowledged, real_provider=True)
     finally:
         server.shutdown()
     check("the supplied configuration and token files are unchanged",
@@ -888,10 +980,12 @@ def user_settings():
     return found
 
 
-def phase(title, options, daemon, hooks, claude, port, body, prepare=None):
-    """Runs one scratch Detachd, with its own databases, through `body`, then cleans up."""
+def phase(title, options, daemon, hooks, claude, port, body, prepare=None, after_stop=None,
+          real_provider=False):
+    """Runs one scratch Detachd, with its own databases, through `body`, then cleans up.
+    `after_stop` runs once the daemon has stopped, for read-only checks of its databases."""
     print(f"\n== {title}")
-    lab = Lab(str(daemon), claude, port, hooks_detachd=str(hooks))
+    lab = Lab(str(daemon), claude, port, hooks_detachd=str(hooks), real_provider=real_provider)
     finished = False
     try:
         version = lab.run([lab.claude, "--version"]).stdout.strip()
@@ -907,9 +1001,25 @@ def phase(title, options, daemon, hooks, claude, port, body, prepare=None):
         lab.teardown_hooks()
         finished = True
     finally:
-        lab.stop_daemon()
+        # Cleanup runs even after a failure, and its own errors are recorded without
+        # replacing the original exception or the failures already counted.
+        try:
+            lab.stopped = lab.stop_daemon()
+        except Exception as error:
+            lab.stopped = "failed"
+            print(f"\ncleanup: {error}")
+            failures.append("cleanup: the scratch daemon did not stop")
+        if after_stop:
+            try:
+                after_stop(lab)
+            except Exception as error:
+                print(f"\ninspection: {error}")
+                failures.append("inspection: the daemon's database could not be read")
         if options.keep or failures or not finished:
-            print(f"\nScratch directory kept: {lab.root}\nDelete it with: rm -rf {lab.root}")
+            print(f"\nScratch directory kept: {lab.root}\n"
+                  "It may hold sensitive metadata (the daemon log, the databases and, in a "
+                  "real-provider run, your chat id and message text). Keep it private and "
+                  f"delete it when finished: rm -rf {lab.root}")
         else:
             shutil.rmtree(lab.root)
             print(f"\nScratch directory removed: {lab.root}")
@@ -985,6 +1095,9 @@ def main():
         sys.exit("Run this as a normal user: the Detachd daemon refuses to run as root.")
     if not options.claude:
         sys.exit("No `claude` on PATH; pass --claude /path/to/claude.")
+    # Everything created from here on, by this script or by the programs it starts, is
+    # owner-only, so scratch directories never hold readable copies of your settings.
+    os.umask(0o077)
     detachd = Path(options.detachd).resolve()
     if not os.access(detachd, os.X_OK):
         sys.exit(f"Not an executable: {detachd}")

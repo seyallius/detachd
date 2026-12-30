@@ -119,12 +119,36 @@ python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd \
 ```
 
 The directory must be named `detachd` and hold `config.toml` and `telegram.token`,
-a dedicated test bot and chat. The script reads that directory in place. It never
-opens, copies or changes those files and never prints a token. It needs a terminal
-and asks you to type `SEND`. It then sends exactly two messages: one `notify test`
-message and one completion from a mock session. It reports whether the queue drained
-with nothing failed. Confirm the two messages in the chat yourself. Run it only on
-your own machine.
+a dedicated test bot and chat. Preflight checks only names and entry types, with
+`lstat`. A symbolic link for either file is refused, and no file is opened. The script
+then never copies or changes those files and never prints a token. Detachd reads the
+directory in place, through `XDG_CONFIG_HOME`, and writes nothing to it. The
+directory's entries (inode, size, times, mode) are compared before and after.
+
+The script needs a terminal and asks you to type `SEND`. It then sends exactly two
+messages: one `notify test` message and one completion from a mock session.
+
+- The `notify test` exit status must be 0.
+- The completion must reach `connected; 0 pending, 0 held, 0 failed`.
+- After the daemon has stopped, the script reads a copy of its database, with the
+  write-ahead log, read-only. It checks that the outbox holds exactly one row, that
+  it belongs to the completion's session and is `delivered`, and that its provider
+  message is mapped to that session.
+
+Real runs set no proxy variables. Detachd applies `no_proxy()` only to `http://`
+endpoints, so a dead proxy would break every `https://` provider. Automated runs keep
+the dead proxy.
+
+The daemon gets SIGTERM and 10 seconds to exit. If it has not exited, it gets SIGKILL,
+and the script reports that. Only the daemon this script started is stopped. A cleanup
+failure is reported and counted, but it never replaces the result of the run.
+
+Every scratch directory is owner-only. A failed run keeps its directory, with a warning:
+it can hold your chat id, message text and the daemon log. Delete it when you have
+finished, with the exact `rm -rf` command the script prints. The script never deletes
+by wildcard.
+
+Confirm the two messages in the chat yourself. Run it only on your own machine.
 
 Interactive first-run onboarding quits unless `api.anthropic.com` is reachable,
 even with another base URL, so the check marks its scratch config as onboarded.
