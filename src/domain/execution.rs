@@ -7,18 +7,23 @@ use super::{DomainError, ExecutionId, SessionId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExecutionState {
     Queued,
+    /// Reserved for a run whose process identity is not yet known. A crash here
+    /// means the process may or may not have started, so it is uncertain.
+    Claimed,
     Running,
     Completed,
     Failed,
     Cancelled,
     /// The outcome is unknown, e.g. the daemon crashed mid-run. Never replayed
-    /// automatically; reconciliation is defined with the reliability milestone.
+    /// automatically. The owner resolves it to `Completed` or `Failed`, and until
+    /// then it blocks its session.
     Uncertain,
 }
 
 impl ExecutionState {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Queued,
+        Self::Claimed,
         Self::Running,
         Self::Completed,
         Self::Failed,
@@ -29,6 +34,7 @@ impl ExecutionState {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Claimed => "claimed",
             Self::Running => "running",
             Self::Completed => "completed",
             Self::Failed => "failed",
@@ -39,10 +45,13 @@ impl ExecutionState {
 
     /// Whether the state diagram has an edge from `self` to `next`.
     pub fn can_transition_to(&self, next: Self) -> bool {
-        use ExecutionState::{Cancelled, Completed, Failed, Queued, Running, Uncertain};
+        use ExecutionState::{Cancelled, Claimed, Completed, Failed, Queued, Running, Uncertain};
         matches!(
             (*self, next),
-            (Queued, Running | Cancelled) | (Running, Completed | Failed | Cancelled | Uncertain)
+            (Queued, Claimed | Cancelled)
+                | (Claimed, Running | Failed | Cancelled | Uncertain)
+                | (Running, Completed | Failed | Cancelled | Uncertain)
+                | (Uncertain, Completed | Failed)
         )
     }
 
@@ -120,12 +129,18 @@ mod tests {
     #[test]
     fn transition_table_matches_the_architecture_diagram() {
         let allowed = [
-            (S::Queued, S::Running),
+            (S::Queued, S::Claimed),
             (S::Queued, S::Cancelled),
+            (S::Claimed, S::Running),
+            (S::Claimed, S::Failed),
+            (S::Claimed, S::Cancelled),
+            (S::Claimed, S::Uncertain),
             (S::Running, S::Completed),
             (S::Running, S::Failed),
             (S::Running, S::Cancelled),
             (S::Running, S::Uncertain),
+            (S::Uncertain, S::Completed),
+            (S::Uncertain, S::Failed),
         ];
         for from in ExecutionState::ALL {
             for to in ExecutionState::ALL {
@@ -145,7 +160,8 @@ mod tests {
             to: S::Running,
         };
         assert_eq!(S::Completed.transition(S::Running), Err(expected));
-        assert_eq!(S::Queued.transition(S::Running), Ok(S::Running));
+        assert_eq!(S::Queued.transition(S::Claimed), Ok(S::Claimed));
+        assert!(S::Queued.transition(S::Running).is_err());
     }
 
     #[test]
@@ -160,6 +176,7 @@ mod tests {
     fn execution_starts_queued_and_advances_in_order() {
         let mut execution = Execution::queued(SessionId::random(), "hello");
         assert_eq!(execution.state(), S::Queued);
+        execution.advance(S::Claimed).unwrap();
         execution.advance(S::Running).unwrap();
         execution.advance(S::Completed).unwrap();
         assert_eq!(execution.state(), S::Completed);
