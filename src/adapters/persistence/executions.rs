@@ -25,6 +25,10 @@ use crate::{
 pub(crate) enum ExecutionError {
     #[error("no execution has that id")]
     NotFound,
+    #[error("this execution has no reply waiting for the outbox")]
+    NoPendingReply,
+    #[error(transparent)]
+    Outbox(EnqueueError),
     #[error(transparent)]
     Transition(#[from] DomainError),
     #[error("the execution changed state before this operation ran")]
@@ -192,6 +196,31 @@ impl Database {
         })?)
     }
 
+    /// Queues a reply that the outbox refused earlier, now that it may have room. The
+    /// reply goes to the run's original destination, and its stored copy is cleared
+    /// only once it is queued. A refusal leaves the reply pending.
+    pub(crate) fn retry_pending_reply(
+        &mut self,
+        id: &ExecutionId,
+        now_ms: i64,
+    ) -> Result<NotificationId, ExecutionError> {
+        self.immediate(|tx| retry_pending_in(tx, id, now_ms))
+    }
+
+    /// Lists the executions whose replies are waiting for the outbox, oldest first.
+    pub(crate) fn pending_replies(&self) -> Result<Vec<ExecutionId>, ExecutionError> {
+        let mut statement = self.connection().prepare(
+            "SELECT id FROM executions WHERE pending_reply IS NOT NULL ORDER BY sequence",
+        )?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|id| -> Result<ExecutionId, ExecutionError> {
+                id?.parse().map_err(ExecutionError::Corrupt)
+            })
+            .collect::<Result<Vec<ExecutionId>, ExecutionError>>()?;
+        Ok(ids)
+    }
+
     /// Records the owner's decision for an uncertain run. The run's session is
     /// free again afterwards. No response is queued, because the outcome is the
     /// owner's assertion, not an observation.
@@ -352,6 +381,17 @@ fn settle_in(
         ) {
             Ok(queued) => Ok(Some(queued)),
             Err(EnqueueError::Sqlite(error)) => return Err(error.into()),
+            // A full queue may clear, so the reply is kept for a retry. A reply that is
+            // too large never fits, so it is only reported and not stored.
+            Err(
+                refused @ (EnqueueError::QueueFull { .. } | EnqueueError::PendingBytesFull { .. }),
+            ) => {
+                tx.execute(
+                    "UPDATE executions SET pending_reply = ?1 WHERE id = ?2",
+                    params![content.as_str(), id.to_string()],
+                )?;
+                Err(refused)
+            }
             Err(refused) => Err(refused),
         },
     };
@@ -359,6 +399,40 @@ fn settle_in(
         state: next,
         response,
     })
+}
+
+fn retry_pending_in(
+    tx: &Transaction<'_>,
+    id: &ExecutionId,
+    now_ms: i64,
+) -> Result<NotificationId, ExecutionError> {
+    let row = load(tx, id)?;
+    let pending: Option<String> = tx.query_row(
+        "SELECT pending_reply FROM executions WHERE id = ?1",
+        [id.to_string()],
+        |row| row.get(0),
+    )?;
+    let content = pending.ok_or(ExecutionError::NoPendingReply)?;
+    let content = Markdown::new(content).map_err(ExecutionError::Corrupt)?;
+    let queued = outbox::enqueue_solicited_in(
+        tx,
+        &NewNotification {
+            session: &row.session,
+            instance: &row.instance,
+            conversation: &row.conversation,
+            content: &content,
+        },
+        now_ms,
+    )
+    .map_err(|error| match error {
+        EnqueueError::Sqlite(error) => ExecutionError::Sqlite(error),
+        other => ExecutionError::Outbox(other),
+    })?;
+    tx.execute(
+        "UPDATE executions SET pending_reply = NULL WHERE id = ?1",
+        [id.to_string()],
+    )?;
+    Ok(queued)
 }
 
 /// Reads a run and checks that `next` is a valid move from its current state.
@@ -625,6 +699,56 @@ mod tests {
         ));
         assert_eq!(state_of(&db, &id), "completed");
         assert_eq!(count(&db, "SELECT count(*) FROM outbox"), 0);
+        assert!(db.pending_replies().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_reply_refused_for_a_full_queue_is_kept_and_queued_once_there_is_room() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+        let instance = ProviderInstanceId::new("telegram:test#1").unwrap();
+        let conversation = ConversationId::new("42").unwrap();
+        let filler = Markdown::new("filler").unwrap();
+        for _ in 0..500 {
+            db.enqueue(
+                &NewNotification {
+                    session: &session,
+                    instance: &instance,
+                    conversation: &conversation,
+                    content: &filler,
+                },
+                NOW,
+            )
+            .unwrap();
+        }
+
+        let reply = Markdown::new("the answer").unwrap();
+        let settled = db
+            .settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+
+        assert!(matches!(settled.response, Err(EnqueueError::QueueFull { .. })));
+        assert_eq!(state_of(&db, &id), "completed");
+        assert_eq!(db.pending_replies().unwrap(), vec![id]);
+
+        db.connection()
+            .execute("UPDATE outbox SET state = 'delivered'", [])
+            .unwrap();
+        db.retry_pending_reply(&id, NOW).unwrap();
+
+        let sql = format!(
+            "SELECT count(*) FROM outbox WHERE kind = 'solicited' AND state = 'queued' \
+             AND content = 'the answer' AND conversation_id = '42' AND session_id = \
+             (SELECT session_id FROM executions WHERE id = '{id}')"
+        );
+        assert_eq!(count(&db, &sql), 1);
+        assert!(db.pending_replies().unwrap().is_empty());
+        assert!(matches!(
+            db.retry_pending_reply(&id, NOW),
+            Err(ExecutionError::NoPendingReply)
+        ));
     }
 
     #[test]

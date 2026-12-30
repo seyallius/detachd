@@ -131,6 +131,7 @@ Checkpoint 1 notes (persistence as implemented):
 - Migration 0004 drops the never-written `executions` table and recreates it. A table that holds rows stops the migration, since those rows cannot be given origin data.
 - Persistence operations exist but no daemon path calls them yet. Their modules are marked `allow(dead_code)` until checkpoints 2 and 3 wire them.
 - A reply the queue refuses is reported to the caller. The execution outcome is still recorded, so a refused reply does not change the run's state.
+- A reply refused for a full queue or full pending bytes is kept on its execution (migration 0006) until `retry_pending_reply` queues it to the original destination. A reply too large for the outbox can never fit, so it is only reported; the caller must send a notice in its place.
 - Migration 0005 rebuilds `inbound_updates` keyed by an autoincrement row id, with a non-unique index on provider instance and update id. Its guard refuses the rebuild if the table holds rows.
 - Resolving an uncertain run queues no response, because the owner's decision is not an observed outcome.
 - Creating a session for a new prompt is not implemented yet. It is a checkpoint 2 operation.
