@@ -1070,7 +1070,13 @@ mod tests {
 
         let mut shown = observer.published().state;
         for _ in 0..1000 {
-            if matches!(shown, SenderState::Connecting { reason: Some(_), .. }) {
+            if matches!(
+                shown,
+                SenderState::Connecting {
+                    reason: Some(_),
+                    ..
+                }
+            ) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1093,7 +1099,10 @@ mod tests {
         assert!(
             !matches!(
                 observer.published().state,
-                SenderState::Connecting { reason: Some(_), .. }
+                SenderState::Connecting {
+                    reason: Some(_),
+                    ..
+                }
             ),
             "a connected sender must not show a failed attempt's reason"
         );
