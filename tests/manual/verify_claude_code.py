@@ -272,7 +272,7 @@ class Lab:
         self.log = self.root / "daemon.log"
         self.daemon = None
         self.stopped = None  # how the daemon stopped, set by stop_daemon
-        self.completion_session = None  # Detachd's id for the completion, set by a scenario
+        self.completion_native = None  # Claude's session id for the completion, set by a scenario
         url = f"http://127.0.0.1:{port}"
         # Built from nothing, so no setting, proxy or credential of yours leaks in.
         self.env = {
@@ -356,13 +356,15 @@ class Lab:
     def stop_daemon(self, grace=10, kill_wait=5):
         """Stops the scratch daemon this script started. SIGTERM first, so the daemon can
         shut down cleanly; SIGKILL only if it has not exited within `grace` seconds.
-        Returns "graceful", "killed" or "not running". Only `self.daemon` is touched."""
+        Returns "graceful" (exit status 0 after SIGTERM), "killed", "exited with N" or
+        "not running". Only `self.daemon` is touched. Anything but the first and last is
+        a failure, which the caller records."""
         if not self.daemon or self.daemon.poll() is not None:
             return "not running"
         self.daemon.terminate()
         try:
-            self.daemon.wait(timeout=grace)
-            return "graceful"
+            status = self.daemon.wait(timeout=grace)
+            return "graceful" if status == 0 else f"exited with {status}"
         except subprocess.TimeoutExpired:
             self.daemon.kill()
         try:
@@ -652,7 +654,7 @@ def require_sender(lab, tg, skipped):
     Halt, naming the skipped checks, unless the sender is connected."""
     print("\n-- sender readiness")
     ready = wait_until(lambda: delivery_line(lab).startswith("Delivery: connected;"))
-    check("the sender connected to the mock bot and chat", ready, delivery_line(lab))
+    check("the sender connected to the bot and chat", ready, delivery_line(lab))
     if not ready:
         diagnose(lab, tg)
         raise Halt(f"the sender never connected; {skipped} skipped")
@@ -849,11 +851,9 @@ def real_scenario(lab):
     check("notify test sent one test message and reported success",
           lab.detach("notify", "test").returncode == 0)
     require_sender(lab, None, "the completion was")
-    turn_full(lab, "a completion to the real chat", "hello", lab.app)
-    rows = lab.sessions()
-    check("the completion is recorded in exactly one session", len(rows) == 1, rows)
-    if len(rows) == 1:
-        lab.completion_session = rows[0][0]  # Detachd's session id, not Claude's
+    lab.completion_native, _, _ = turn_full(lab, "a completion to the real chat", "hello",
+                                            lab.app)
+    check("the completion is recorded in exactly one session", len(lab.sessions()) == 1)
     drained = wait_until(lambda: "connected; 0 pending, 0 held, 0 failed" in delivery_line(lab),
                          timeout=120)
     check("the completion left the queue with nothing failed", drained, delivery_line(lab))
@@ -866,7 +866,7 @@ def completion_acknowledged(lab):
     print("\n-- the provider acknowledged the completion")
     check("the daemon stopped gracefully, so its database can be read", lab.stopped == "graceful",
           lab.stopped)
-    if lab.stopped != "graceful" or lab.completion_session is None:
+    if lab.stopped != "graceful" or lab.completion_native is None:
         return
     inspect = lab.root / "inspect"
     inspect.mkdir()
@@ -876,6 +876,16 @@ def completion_acknowledged(lab):
             shutil.copyfile(f"{source}{suffix}", inspect / f"detachd.db{suffix}")
     connection = sqlite3.connect(f"file:{inspect / 'detachd.db'}?mode=ro", uri=True)
     try:
+        # The session is the one Claude reported for this turn, not one found by listing.
+        found = connection.execute(
+            "SELECT id FROM sessions WHERE agent = 'claude' AND native_session_id = ?",
+            (lab.completion_native,),
+        ).fetchall()
+        check("the completion's session is the one Claude reported", len(found) == 1,
+              len(found))
+        if len(found) != 1:
+            return
+        session = found[0][0]
         rows = connection.execute("SELECT sequence, session_id, state FROM outbox").fetchall()
         mapped = connection.execute(
             "SELECT count(*) FROM delivered_parts d "
@@ -883,18 +893,18 @@ def completion_acknowledged(lab):
             "JOIN message_mappings m ON m.provider_instance = d.provider_instance "
             "  AND m.conversation_id = d.conversation_id AND m.message_id = d.message_id "
             "WHERE o.session_id = ? AND m.session_id = ? AND o.state = 'delivered'",
-            (lab.completion_session, lab.completion_session),
+            (session, session),
         ).fetchone()[0]
     finally:
         connection.close()
     # Session ids and states only: no content, chat id or message id is printed.
     check("the outbox holds exactly one row, for the completion", len(rows) == 1,
           [(s, st) for _, s, st in rows])
-    own = [row for row in rows if row[1] == lab.completion_session]
+    own = [row for row in rows if row[1] == session]
     check("the completion's outbox row is delivered",
           len(own) == 1 and own[0][2] == "delivered", [(s, st) for _, s, st in rows])
-    check("its provider message is mapped to its session and recorded as delivered",
-          mapped >= 1, mapped)
+    check("its one provider message is mapped to its session",
+          mapped == 1, mapped)
 
 
 def real_provider(options, detachd, claude, port):
@@ -926,8 +936,10 @@ by this script, and none of their contents is printed.
               after_stop=completion_acknowledged, real_provider=True)
     finally:
         server.shutdown()
-    check("the supplied configuration and token files are unchanged",
-          tree_state(config_dir) == before)
+        # In finally: a run that ends with an exception still shows whether the
+        # configuration was touched.
+        check("the supplied configuration and token files are unchanged",
+              tree_state(config_dir) == before)
 
 
 def skip_first_run(lab):
@@ -980,6 +992,14 @@ def user_settings():
     return found
 
 
+def mock_real_path(lab, tg):
+    """The real-provider scenario, run against the loopback mock. It exercises the same
+    code, including the acknowledgment check, before any real message is ever sent."""
+    real_scenario(lab)
+    check("the mock received exactly the two messages", len(tg.accepted()) == 2,
+          len(tg.accepted()))
+
+
 def phase(title, options, daemon, hooks, claude, port, body, prepare=None, after_stop=None,
           real_provider=False):
     """Runs one scratch Detachd, with its own databases, through `body`, then cleans up.
@@ -998,13 +1018,20 @@ def phase(title, options, daemon, hooks, claude, port, body, prepare=None, after
         except Halt as halt:
             print(f"\nstopped: {halt}")
             failures.append(str(halt))
-        lab.teardown_hooks()
+        try:
+            lab.teardown_hooks()
+        except Exception as error:
+            print(f"\nhooks: {error}")
+            failures.append("hooks: your Claude settings were not restored")
         finished = True
     finally:
         # Cleanup runs even after a failure, and its own errors are recorded without
         # replacing the original exception or the failures already counted.
         try:
             lab.stopped = lab.stop_daemon()
+            if lab.stopped not in ("graceful", "not running"):
+                print(f"\ncleanup: the scratch daemon stopped as: {lab.stopped}")
+                failures.append(f"cleanup: the scratch daemon stopped as: {lab.stopped}")
         except Exception as error:
             lab.stopped = "failed"
             print(f"\ncleanup: {error}")
@@ -1036,6 +1063,17 @@ def mock_phases(options, detachd, claude, port):
         phase("[mock-provider] notifications through the daemon", options, detachd, detachd,
               claude, port, lambda lab: notification_scenarios(lab, tg),
               prepare=lambda lab: lab.configure_telegram(tg))
+    finally:
+        tg.shutdown()
+        tg.server_close()
+
+    tg = TelegramMock()
+    threading.Thread(target=tg.serve_forever, daemon=True).start()
+    try:
+        phase("[mock-provider] the real-provider path, against the mock", options, detachd,
+              detachd, claude, port, lambda lab: mock_real_path(lab, tg),
+              prepare=lambda lab: lab.configure_telegram(tg),
+              after_stop=completion_acknowledged)
     finally:
         tg.shutdown()
         tg.server_close()

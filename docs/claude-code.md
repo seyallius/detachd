@@ -135,13 +135,16 @@ messages: one `notify test` message and one completion from a mock session.
   it belongs to the completion's session and is `delivered`, and that its provider
   message is mapped to that session.
 
-Real runs set no proxy variables. Detachd applies `no_proxy()` only to `http://`
+The same scenario also runs in the automated mock-provider checks, against the loopback
+mock, so the acknowledgment path is exercised before any real run. Real runs set no proxy
+variables. Detachd applies `no_proxy()` only to `http://`
 endpoints, so a dead proxy would break every `https://` provider. Automated runs keep
 the dead proxy.
 
-The daemon gets SIGTERM and 10 seconds to exit. If it has not exited, it gets SIGKILL,
-and the script reports that. Only the daemon this script started is stopped. A cleanup
-failure is reported and counted, but it never replaces the result of the run.
+The daemon gets SIGTERM and 10 seconds to exit with status 0. If it has not exited, it
+gets SIGKILL. Any other outcome is a recorded failure, and so is a daemon that exits with
+another status. Only the daemon this script started is stopped. A cleanup failure is
+reported and counted, but it never replaces the result of the run.
 
 Every scratch directory is owner-only. A failed run keeps its directory, with a warning:
 it can hold your chat id, message text and the daemon log. Delete it when you have
