@@ -93,9 +93,9 @@ impl Database {
         self.immediate(|tx| accept_in(tx, prompt, now_ms))
     }
 
-    /// Records an examined update that starts no work. Returns `false`, and changes
-    /// nothing, if this update was already recorded. Only the id and the reason are
-    /// stored, never the update's contents.
+    /// Records an examined update that starts no work. Only the id and the reason are
+    /// stored, never the update's contents. A redelivered update is recorded again:
+    /// the record is an audit trail, and it creates no work either way.
     pub(crate) fn record_update(
         &mut self,
         instance: &ProviderInstanceId,
@@ -103,13 +103,10 @@ impl Database {
         skip: Skip,
         reason: &str,
         now_ms: i64,
-    ) -> Result<bool, ExecutionError> {
-        self.immediate(|tx| -> Result<bool, ExecutionError> {
-            if already_recorded(tx, instance, update_id)? {
-                return Ok(false);
-            }
+    ) -> Result<(), ExecutionError> {
+        self.immediate(|tx| -> Result<(), ExecutionError> {
             insert_update(tx, instance, update_id, skip.as_str(), Some(reason), None, now_ms)?;
-            Ok(true)
+            Ok(())
         })
     }
 }
@@ -124,10 +121,8 @@ fn accept_in(
     let message = prompt.message.as_str();
     let session = prompt.session.to_string();
 
-    if already_recorded(tx, prompt.instance, prompt.update_id)? {
-        return Ok(Accepted::Duplicate);
-    }
-
+    // Identity is the message, not the update id: a provider may reuse an update id
+    // for a new message, and that message must still be accepted.
     let existing: Option<String> = tx
         .query_row(
             "SELECT id FROM executions \
@@ -221,19 +216,6 @@ fn accept_in(
         now_ms,
     )?;
     Ok(Accepted::Queued(id))
-}
-
-fn already_recorded(
-    tx: &Transaction<'_>,
-    instance: &ProviderInstanceId,
-    update_id: i64,
-) -> rusqlite::Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM inbound_updates \
-         WHERE provider_instance = ?1 AND update_id = ?2)",
-        params![instance.as_str(), update_id],
-        |row| row.get(0),
-    )
 }
 
 fn insert_update(
@@ -354,7 +336,7 @@ mod tests {
 
         assert_eq!(again, Accepted::Duplicate);
         assert_eq!(count(&db, "SELECT count(*) FROM executions"), 1);
-        assert_eq!(count(&db, "SELECT count(*) FROM inbound_updates"), 1);
+        assert_eq!(count(&db, "SELECT count(*) FROM inbound_updates"), 2);
     }
 
     #[test]
@@ -369,6 +351,29 @@ mod tests {
         let (disposition, _, execution) = update_row(&db, 2);
         assert_eq!(disposition, "duplicate");
         assert!(execution.is_some());
+    }
+
+    #[test]
+    fn a_reused_update_id_does_not_discard_a_new_prompt() {
+        let (_dir, mut db, _, session) = database();
+        accept(&mut db, 1, "telegram:a#1", "m1", &session).unwrap();
+
+        let next = accept(&mut db, 1, "telegram:a#1", "m2", &session).unwrap();
+
+        assert!(matches!(next, Accepted::Queued(_)));
+        assert_eq!(count(&db, "SELECT count(*) FROM executions"), 2);
+        assert_eq!(count(&db, "SELECT count(*) FROM message_mappings"), 2);
+    }
+
+    #[test]
+    fn a_reused_update_id_after_an_examined_update_does_not_discard_a_new_prompt() {
+        let (_dir, mut db, _, session) = database();
+        let instance = ProviderInstanceId::new("telegram:test#1").unwrap();
+        db.record_update(&instance, 9, Skip::Ignored, "edited_message", NOW).unwrap();
+
+        let next = accept(&mut db, 9, "telegram:test#1", "m3", &session).unwrap();
+
+        assert!(matches!(next, Accepted::Queued(_)));
     }
 
     #[test]
@@ -443,19 +448,13 @@ mod tests {
     }
 
     #[test]
-    fn an_examined_update_that_starts_no_work_is_recorded_once_without_content() {
+    fn an_examined_update_that_starts_no_work_is_recorded_without_content() {
         let (_dir, mut db, _, _) = database();
         let instance = ProviderInstanceId::new("telegram:a#1").unwrap();
 
-        let first = db
-            .record_update(&instance, 7, Skip::Ignored, "edited_message", NOW)
-            .unwrap();
-        let second = db
-            .record_update(&instance, 7, Skip::Ignored, "edited_message", NOW)
+        db.record_update(&instance, 7, Skip::Ignored, "edited_message", NOW)
             .unwrap();
 
-        assert!(first);
-        assert!(!second);
         assert_eq!(update_row(&db, 7), ("ignored".to_owned(), Some("edited_message".to_owned()), None));
         assert_eq!(count(&db, "SELECT count(*) FROM executions"), 0);
     }

@@ -111,7 +111,7 @@ Approved design, recorded before implementation. Checkpoint 1 provides its persi
 - **Uncertainty.** An interrupted execution is marked `uncertain` and is never replayed. It blocks its session until the owner resolves it.
 - **Containment.** Each execution has its own process group, the daemon is a child subreaper, and descendants are tracked by identity. The systemd service cgroup adds whole-service containment. Foreground mode has weaker guarantees: a descendant that clears its environment can survive a daemon crash.
 - **Needs-you notifications** are deferred.
-- **Inbound polling.** Updates are read with offset 0. Each batch is durably accepted before it is confirmed with the highest id it contained plus one. Duplicates are recognised by provider instance and update id, and prompts by their scoped message identity. Update ids are not assumed to increase or be globally unique.
+- **Inbound polling.** Updates are read with offset 0. Each batch is durably accepted before it is confirmed with the highest id it contained plus one. Prompts are deduplicated by their scoped message identity (provider instance, conversation, message). Update ids are an audit key only: they are not assumed to increase, to be globally unique, or to stay unused, so a reused update id never discards a new prompt.
 
 Execution states (migration 0004; the domain enum in `domain/execution.rs`):
 
@@ -131,6 +131,7 @@ Checkpoint 1 notes (persistence as implemented):
 - Migration 0004 drops the never-written `executions` table and recreates it. A table that holds rows stops the migration, since those rows cannot be given origin data.
 - Persistence operations exist but no daemon path calls them yet. Their modules are marked `allow(dead_code)` until checkpoints 2 and 3 wire them.
 - A reply the queue refuses is reported to the caller. The execution outcome is still recorded, so a refused reply does not change the run's state.
+- Migration 0005 rebuilds `inbound_updates` keyed by an autoincrement row id, with a non-unique index on provider instance and update id. Its guard refuses the rebuild if the table holds rows.
 - Resolving an uncertain run queues no response, because the owner's decision is not an observed outcome.
 - Creating a session for a new prompt is not implemented yet. It is a checkpoint 2 operation.
 - Nothing in this checkpoint is verified by a built binary. The owner runs build, clippy and tests locally.

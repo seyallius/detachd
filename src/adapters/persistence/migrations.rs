@@ -28,6 +28,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 4,
         sql: include_str!("../../../migrations/0004_remote_execution.sql"),
     },
+    Migration {
+        version: 5,
+        sql: include_str!("../../../migrations/0005_inbound_update_keys.sql"),
+    },
 ];
 
 /// Brings the database up to the latest schema.
