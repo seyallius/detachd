@@ -69,7 +69,7 @@ Exit: authorized local Claude responses reach the owner's phone; muting works an
 
 ## Milestone 5 — Bidirectional messaging
 
-Checkpoint 1 (design and persistence) is implemented on `feat/milestone-5-bidirectional-messaging`: migration 0004, the execution and inbound persistence operations, and their tests. The design and its checkpoint notes are in [Architecture §4.1](ARCHITECTURE.md). The owner's local build, clippy and test run has not happened yet. None of the items below is verified, so none is checked.
+Checkpoint 1 (design and persistence) is implemented on `feat/milestone-5-bidirectional-messaging`: migration 0004, the execution and inbound persistence operations, and their tests. The design and its checkpoint notes are in [Architecture §4.1](ARCHITECTURE.md). The owner's local run passed build, formatting and clippy. Its nextest run had two failures, in the execution schema fixtures, which are fixed; the owner must repeat the run. Update-id reuse and refused-reply recovery are fixed with regression tests. None of the items below is verified, so none is checked.
 
 - [ ] Before enabling remote execution, settle native-session activity detection and unattended execution permissions.
 - [ ] Poll incoming updates with authentication and durable acceptance/deduplication.
