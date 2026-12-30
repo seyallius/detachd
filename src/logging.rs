@@ -1,7 +1,6 @@
 //! Structured logging setup. Only the binary installs the global subscriber.
 
-use std::error::Error;
-use std::str::FromStr;
+use std::{error::Error, str::FromStr};
 
 use serde::Deserialize;
 use tracing::level_filters::LevelFilter;

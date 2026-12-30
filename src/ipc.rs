@@ -5,21 +5,30 @@
 //! The server side lives in [`crate::daemon`]. The client here is synchronous so
 //! that commands (and later agent hooks) need no async runtime.
 
-use std::ffi::OsString;
-use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::time::Duration;
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    time::Duration,
+};
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Bumped when an existing message changes shape or meaning. New commands and
 /// replies are additive: a daemon that lacks one rejects it as malformed.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Largest accepted JSON payload, checked before anything is allocated.
+/// Largest JSON payload of a response, and of an ordinary request. Checked before
+/// anything is allocated. Replies stay this size because older clients accept no
+/// larger one.
 pub const MAX_FRAME: usize = 64 * 1024;
+
+/// Largest request payload. Only a completed turn needs more than `MAX_FRAME`,
+/// because its reply text may be up to the notification limit and JSON escapes
+/// it. A daemon reads a request above `MAX_FRAME` only while holding one of its
+/// large-request permits; see the daemon's `exchange`.
+pub const MAX_REQUEST_FRAME: usize = 4 * 1024 * 1024;
 
 /// What a client may ask the daemon to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +41,56 @@ pub enum Command {
     TurnCompleted(CompletedTurn),
     /// List recorded sessions.
     Sessions,
+    /// What the daemon supports. Answered without the database, so it stays quick
+    /// even when the database is busy. Clients ask before sending a newer request.
+    Capabilities,
+    /// A completed turn with its reply. The daemon records the session and queues
+    /// the notification in one transaction. Only sent to a daemon whose
+    /// capabilities say `completions`.
+    Completion(Completion),
+    /// Turns notifications on or off for every project. Off discards what waits.
+    SetNotifications {
+        enabled: bool,
+    },
+    /// Turns notifications on or off for one project. Off discards what waits for it.
+    SetProjectNotifications {
+        name: String,
+        enabled: bool,
+    },
+}
+
+/// A completed turn and its reply, as the hook sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Completion {
+    pub turn: CompletedTurn,
+    /// How many background tasks the agent reports as in flight. Only the count
+    /// travels, never their descriptions.
+    pub background_tasks: u32,
+    pub reply: ReplyText,
+}
+
+/// The reply text of a completed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReplyText {
+    /// The agent gave no reply text, or it was not a string.
+    Absent,
+    Text {
+        text: String,
+    },
+    /// Not sent, because it is too large to transmit even after JSON escaping.
+    /// `bytes` is the length the agent produced. The daemon queues a notice in its
+    /// place, so the owner learns that the reply exists.
+    Omitted {
+        bytes: u64,
+        reason: OmissionReason,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmissionReason {
+    TooLargeToTransmit,
 }
 
 /// A finished agent turn, stripped of the agent's own payload shape. The daemon
@@ -99,6 +158,11 @@ pub struct ProjectInfo {
     pub enabled: bool,
     /// The directory answered in time, is readable and resolves to itself.
     pub available: bool,
+    /// The project's own notification preference, read by the listing that
+    /// produced this entry. `None` where a reply does not read it, and from an
+    /// older daemon, which omits the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +194,70 @@ pub enum Reply {
         newest: Vec<SessionInfo>,
         total: u64,
     },
+    Capabilities(Capabilities),
+    /// What became of a completed turn.
+    Completed(CompletionReport),
+    /// The global preference, after a change.
+    Notifications {
+        enabled: bool,
+    },
+    /// A project's preference after a change, with the global one, so that a
+    /// project turned on under a global mute can say so.
+    ProjectNotifications(ProjectNotifications),
     Error(String),
+}
+
+/// One project's notification preference, and the global preference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectNotifications {
+    pub name: String,
+    pub enabled: bool,
+    pub global: bool,
+}
+
+/// What the daemon did with a completed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionReport {
+    /// Whether the session was recorded. It is not for a project that is disabled
+    /// or not registered, which is ordinary.
+    pub recorded: bool,
+    pub notification: NotificationOutcome,
+}
+
+/// The fate of a completed turn's notification. Nothing here includes content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationOutcome {
+    Queued,
+    /// Queued as a notice in place of `bytes` of reply text that was left out.
+    QueuedOmitted {
+        bytes: u64,
+    },
+    Skipped(SkipReason),
+    /// Refused by the queue's limits, with the reason. The session is recorded.
+    Refused(String),
+}
+
+/// Why a notification was not queued, when that is expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The turn is outside an enabled project.
+    NotAuthorized,
+    /// Muted globally or for the project.
+    Muted,
+    /// Messaging is not configured.
+    NotConfigured,
+    /// Messaging is configured, but its token is missing or invalid.
+    CredentialsUnavailable,
+}
+
+/// What the running daemon supports. A field a daemon does not know is absent,
+/// so a missing capability reads as unsupported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// Accepts a completed turn with its reply text.
+    pub completions: bool,
 }
 
 /// What the running daemon reports about itself.
@@ -142,12 +269,64 @@ pub struct Status {
     pub schema_version: i64,
     /// For display and comparison only; lossy for non-UTF-8 paths.
     pub data_dir: String,
+    /// The global notification preference. Absent from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<bool>,
+    /// The sender and its queue. Absent from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryStatus>,
+}
+
+/// What the sender is doing. Carries no token, notification content or provider
+/// error text: every reason is a fixed text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeliveryState {
+    /// No destination is configured, so nothing is sent.
+    Unconfigured,
+    /// The token file cannot be read or holds no valid token. Retried.
+    CredentialsUnavailable,
+    /// Verifying the bot and chat; `attempts` have failed so far. `reason` is the
+    /// fixed status text of the last failed attempt, when there was one.
+    Connecting {
+        attempts: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Connected, and no send has failed since the last accepted message.
+    Ready,
+    /// Connected, but sends keep failing: `failures` in a row.
+    Backoff { failures: u32 },
+    /// The bot refused a send. Shown until a message is accepted.
+    Paused,
+    /// Stopped by itself. A restart resumes sending.
+    Failed { reason: String },
+}
+
+/// The sender's state, with its queue when the database answered in time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryStatus {
+    pub state: DeliveryState,
+    /// Counted for the destination the sender uses. Absent when the database did
+    /// not answer in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueStatus>,
+}
+
+/// Waiting notifications, by how they are held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStatus {
+    /// Waiting for the destination the sender uses.
+    pub pending: i64,
+    /// Waiting for another destination, or for any destination when none is usable.
+    pub held: i64,
+    pub failed: i64,
 }
 
 /// A frame that cannot be produced or understood.
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
-    #[error("message of {0} bytes is outside the accepted 1 to {max} bytes", max = MAX_FRAME)]
+    #[error("message of {0} bytes is outside the accepted size")]
     Length(usize),
     #[error("protocol version {0} is not the supported version {v}", v = PROTOCOL_VERSION)]
     Version(u32),
@@ -171,22 +350,61 @@ pub enum CallError {
     Io(#[source] io::Error),
 }
 
-/// Serializes `message` into a complete frame, length prefix included.
+/// Serializes a response, or any message of at most `MAX_FRAME`, into a frame.
 pub fn encode(message: &impl Serialize) -> Result<Vec<u8>, ProtocolError> {
+    encode_within(message, MAX_FRAME)
+}
+
+/// Serializes a request into a frame. Requests may be larger than responses, up to
+/// `MAX_REQUEST_FRAME`.
+pub fn encode_request(message: &impl Serialize) -> Result<Vec<u8>, ProtocolError> {
+    encode_within(message, MAX_REQUEST_FRAME)
+}
+
+fn encode_within(message: &impl Serialize, max: usize) -> Result<Vec<u8>, ProtocolError> {
     let payload = serde_json::to_vec(message)?;
     let header = u32::try_from(payload.len())
         .ok()
-        .filter(|_| payload.len() <= MAX_FRAME)
+        .filter(|_| payload.len() <= max)
         .ok_or(ProtocolError::Length(payload.len()))?;
     let mut frame = header.to_be_bytes().to_vec();
     frame.extend_from_slice(&payload);
     Ok(frame)
 }
 
-/// Validates a received length prefix.
+/// The payload size a request for `command` would have, if it fits the request
+/// limit. Measured without framing, so a client can shrink a request it cannot
+/// send before it connects.
+pub fn request_size(command: &Command) -> Result<usize, ProtocolError> {
+    #[derive(Serialize)]
+    struct Borrowed<'a> {
+        version: u32,
+        command: &'a Command,
+    }
+    let payload = serde_json::to_vec(&Borrowed {
+        version: PROTOCOL_VERSION,
+        command,
+    })?;
+    checked_len(
+        u32::try_from(payload.len()).unwrap_or(u32::MAX),
+        MAX_REQUEST_FRAME,
+    )
+}
+
+/// Validates the length prefix of a response.
 pub fn payload_len(header: u32) -> Result<usize, ProtocolError> {
+    checked_len(header, MAX_FRAME)
+}
+
+/// Validates the length prefix of a request. The caller decides whether it may
+/// read a request this large; see `MAX_REQUEST_FRAME`.
+pub fn request_len(header: u32) -> Result<usize, ProtocolError> {
+    checked_len(header, MAX_REQUEST_FRAME)
+}
+
+fn checked_len(header: u32, max: usize) -> Result<usize, ProtocolError> {
     let len = usize::try_from(header).unwrap_or(usize::MAX);
-    if len == 0 || len > MAX_FRAME {
+    if len == 0 || len > max {
         return Err(ProtocolError::Length(len));
     }
     Ok(len)
@@ -217,7 +435,7 @@ pub fn call(socket: &Path, command: Command, timeout: Duration) -> Result<Reply,
         io::ErrorKind::PermissionDenied => CallError::PermissionDenied,
         _ => CallError::Io(err),
     })?;
-    let request = encode(&Request {
+    let request = encode_request(&Request {
         version: PROTOCOL_VERSION,
         command,
     })?;
@@ -301,6 +519,28 @@ mod tests {
             let result = decode::<Request>(payload);
             assert!(matches!(result, Err(ProtocolError::Json(_))));
         }
+    }
+
+    #[test]
+    fn requests_may_exceed_responses_up_to_the_request_limit() {
+        assert!(request_len(MAX_FRAME as u32 + 1).is_ok());
+        assert!(request_len(MAX_REQUEST_FRAME as u32).is_ok());
+        assert!(request_len(MAX_REQUEST_FRAME as u32 + 1).is_err());
+        assert!(payload_len(MAX_FRAME as u32 + 1).is_err());
+
+        let large = "x".repeat(MAX_FRAME + 1);
+        assert!(encode(&large).is_err(), "responses keep the small limit");
+        assert!(encode_request(&large).is_ok());
+    }
+
+    #[test]
+    fn a_capability_reply_round_trips() {
+        let reply = Response {
+            version: PROTOCOL_VERSION,
+            reply: Reply::Capabilities(Capabilities { completions: true }),
+        };
+        let frame = encode(&reply).unwrap();
+        assert_eq!(decode::<Response>(&frame[4..]).unwrap(), reply);
     }
 
     #[test]

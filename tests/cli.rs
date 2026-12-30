@@ -2,10 +2,12 @@
 //! environment and a throwaway `HOME`, so the real user's files are never read
 //! or written.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Output},
+};
 
 fn detachd(home: Option<&Path>, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_detachd"));
@@ -105,4 +107,32 @@ fn without_a_home_directory_it_explains_what_to_set() {
 
     assert!(!output.status.success());
     assert!(stderr(&output).contains("HOME"));
+}
+
+#[test]
+fn notify_test_says_what_to_add_when_messaging_is_not_configured() {
+    let home = tempfile::tempdir().unwrap();
+
+    let output = detachd(Some(home.path()), &["notify", "test"]);
+
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(message.contains("[telegram]"), "{message}");
+    assert!(message.contains("telegram.token"), "{message}");
+}
+
+#[test]
+fn notify_test_reports_an_invalid_config_as_invalid() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[telegram]\napi_url = \"https://rasagram.example\"\nchat_id = 0\n",
+    );
+
+    let output = detachd(Some(home.path()), &["notify", "test"]);
+
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(message.contains("invalid config file"), "{message}");
+    assert!(!message.contains("not configured"), "{message}");
 }

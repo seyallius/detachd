@@ -14,8 +14,8 @@ mod session;
 
 pub use execution::{Execution, ExecutionState};
 pub use id::{
-    ConversationId, ExecutionId, MessageId, NativeSessionId, ProjectId, ProviderInstanceId,
-    SessionId,
+    ConversationId, ExecutionId, MessageId, NativeSessionId, NotificationId, ProjectId,
+    ProviderInstanceId, SessionId,
 };
 pub use message::{MessageKey, MessageMapping};
 pub use path::AbsolutePath;

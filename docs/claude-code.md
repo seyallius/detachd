@@ -15,12 +15,18 @@ real model is not covered. Other versions are covered only as far as
   The marker is how `hooks remove` finds it. Other settings are preserved, in
   their order; the file is reformatted with two-space indentation.
 - After each turn the hook sends the daemon the session id, the directory the
-  session started in (`CLAUDE_PROJECT_DIR`) and the current one (`cwd`). No
-  reply text is read yet.
+  session started in (`CLAUDE_PROJECT_DIR`) and the current one (`cwd`). It also
+  sends the reply text from `last_assistant_message` and the number of
+  `background_tasks` when they are present. A value of another shape is left
+  out, and the session is still recorded.
 - The session is recorded if it started in an enabled project and is not working
   inside a disabled one. Detachd keeps its own id beside Claude's.
 - The hook prints nothing on standard output, never exits 2, and waits at most
-  3 s per step for the daemon. With no daemon it does nothing.
+  3 s per step for the daemon. A normal skip, such as a muted or unauthorized
+  project, is silent with exit 0. With no daemon it is silent unless
+  notifications are configured. Then it prints one sanitized line on standard
+  error and exits 1, so the loss is visible in Claude Code's hook output. An
+  unconfigured install stays quiet.
 - Both directories are resolved on disk. If either cannot be, for instance
   because the agent deleted the one it was in, nothing is recorded and Claude
   Code shows a hook error (exit 1).
@@ -54,12 +60,105 @@ python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd
 python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd --interactive
 ```
 
-It runs the installed `claude` against a mock API with a dummy key, in a scratch
-`/tmp` directory holding its own Claude config and Detachd state, and compares
-your Claude settings before and after. Run it as a normal user. It passed with
-2.1.207 and 2.1.358; the interactive form was tried with 2.1.207 only. On
-2026-12-28 both forms also passed on a second Linux machine with 2.1.207,
-including an interactive resume with several turns.
+Every line of output is tagged with what it verifies:
+
+- `[mock-model]`: the installed `claude`, against a mock Anthropic API with a dummy
+  key. Covers the hook, sessions and, with `--old-detachd`, older-daemon checks.
+- `[mock-provider]`: the real Detachd, against a loopback mock Telegram Bot API.
+  Covers delivery, session identity, preferences, authorization, downtime, queue
+  recovery across a crash, sender health and oversized replies.
+- `[real-provider]`: the real Detachd, against a Telegram-compatible service you
+  choose. Opt-in, described below. Not automated.
+
+Real-model verification (the real Anthropic API) is deferred to Milestone 6. The
+checks here never consume Anthropic credits.
+
+Every scratch instance runs in its own `/tmp` directory with its own Claude config,
+Detachd databases and runtime directory, and your Claude settings are compared
+before and after. Run it as a normal user.
+
+Negative notification checks (nothing is sent for a muted, disabled or lost
+completion) end with a control completion in an enabled project, and they check
+that only the control was sent. Claude runs its turns one after another, and each
+hook exits only after the daemon has answered it, so the control's delivery shows
+the earlier requests were processed.
+
+Every notification scenario first waits for the sender to report `connected` to the
+mock bot and chat. If it does not, the harness prints the sender status, the methods
+it received and the tail of the daemon log (token redacted), and skips the scenarios
+that depend on delivery. A "nothing was sent" result means nothing without that
+connection. Claude's stdout goes to a file in the scratch directory; a line that is
+not valid JSON is reported with its position, and the raw output is kept there.
+
+Milestone 3's checks passed with 2.1.207 and 2.1.358 on an earlier harness; the
+interactive form was tried with 2.1.207 only.
+
+Checkpoint 7 ran the notification and older-daemon scenarios. The owner's full
+automated harness passed, and the older-daemon checks against `6a0523c` passed in
+both directions. The real-provider run against Rasagram used Claude Code 2.1.207 and
+the mock Anthropic API. Official Telegram was not reachable for that run. Real-model
+verification remains Milestone 6.
+
+### Older-daemon compatibility
+
+Build the pre-checkpoint-6 baseline in its own worktree, which leaves your current
+branch alone:
+
+```sh
+git worktree add /tmp/detachd-pre6 6a0523c
+(cd /tmp/detachd-pre6 && cargo build --release)
+python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd \
+    --old-detachd /tmp/detachd-pre6/target/release/detachd
+```
+
+It checks both directions: the new hook against the old daemon (record-only, with a
+diagnostic when messaging is configured), and the old hook against the new daemon
+(the session is recorded and nothing is sent). Each side has its own databases, and
+the older binary never opens a database the new one migrated.
+
+### Real providers
+
+```sh
+python3 -I tests/manual/verify_claude_code.py --detachd target/release/detachd \
+    --real-provider ~/detachd-test/detachd --label official
+```
+
+The directory must be named `detachd` and hold `config.toml` and `telegram.token`,
+a dedicated test bot and chat. Preflight checks only names and entry types, with
+`lstat`. A symbolic link for either file is refused, and no file is opened. The script
+then never copies or changes those files and never prints a token. Detachd reads the
+directory in place, through `XDG_CONFIG_HOME`, and writes nothing to it. The
+directory's entries (inode, size, times, mode) are compared before and after.
+
+The script needs a terminal and asks you to type `SEND`. It then sends exactly two
+messages: one `notify test` message and one completion from a mock session.
+
+- The `notify test` exit status must be 0.
+- The completion must reach `connected; 0 pending, 0 held, 0 failed`.
+- After the daemon has stopped, the script reads a copy of its database, with the
+  write-ahead log, read-only. It checks that the outbox holds exactly one row, that
+  it belongs to the completion's session and is `delivered`, and that its provider
+  message is mapped to that session.
+
+The same scenario also runs in the automated mock-provider checks, against the loopback
+mock, so the acknowledgment path is exercised before any real run. Real runs set no proxy
+variables. Detachd applies `no_proxy()` only to `http://`
+endpoints, so a dead proxy would break every `https://` provider. Automated runs keep
+the dead proxy.
+
+The daemon gets SIGTERM and 10 seconds to exit with status 0. If it has not exited, it
+gets SIGKILL. Any other outcome is a recorded failure, and so is a daemon that exits with
+another status. Only the daemon this script started is stopped. A cleanup failure is
+reported and counted, but it never replaces the result of the run.
+
+Every scratch directory is owner-only. A failed run keeps its directory, with a warning:
+it can hold your chat id, message text and the daemon log. Delete it when you have
+finished, with the exact `rm -rf` command the script prints. The script never deletes
+by wildcard.
+
+Checkpoint 7 used this mode against Rasagram. The official endpoint was unreachable
+from the owner's network, so it was not run there. Confirm the two messages in the chat
+yourself. Run it only on your own machine.
 
 Interactive first-run onboarding quits unless `api.anthropic.com` is reachable,
 even with another base URL, so the check marks its scratch config as onboarded.
@@ -91,9 +190,12 @@ The first two must be settled before remote execution is enabled.
 - **Unattended permissions.** Which tools a remote run may use (`--allowedTools`,
   permission mode) is a Milestone 5 decision. Detachd changes nothing today.
 - **Real model.** Everything here was run against a mock API.
-- **Lost events.** A turn that ends while the daemon is down, or whose hook times
-  out, is not buffered. The next turn records the session; Milestone 4 must
-  decide whether a lost completion can be tolerated.
+- **Lost events.** Decided in Milestone 4: completions are not buffered in an
+  offline spool. A turn that ends while the daemon is down, or whose hook cannot
+  reach it in time, is not queued, and the hook reports it as described above.
+  The next turn that reaches the daemon records the session again. A spool would
+  need its own durability, replay and deduplication rules, which the outbox does
+  not provide for events that are not yet authorized.
 - **Interactive payloads** were observed less than headless ones, and the
   fixtures are headless only (see `tests/fixtures/claude/README.md`).
 - **Daemon and `claude`.** `status` and `hooks install` look for `claude` on the

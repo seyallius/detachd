@@ -1,7 +1,9 @@
 //! Storage of registered projects.
 
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::{
+    ffi::OsString,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+};
 
 use rusqlite::{Connection, OptionalExtension, Params, Row, TransactionBehavior, params};
 
@@ -27,12 +29,18 @@ pub(crate) enum StoreError {
 
 const SELECT: &str = "SELECT id, name, path, enabled FROM projects";
 
+/// All projects, ordered by name, read on `conn`. Within a transaction this is the
+/// snapshot that authorization decides on.
+pub(crate) fn projects_in(conn: &Connection) -> Result<Vec<Project>, StoreError> {
+    let mut statement = conn.prepare(&format!("{SELECT} ORDER BY name"))?;
+    let rows = statement.query_map([], columns)?;
+    rows.map(|row| parse(row?)).collect()
+}
+
 impl Database {
     /// All projects, ordered by name.
     pub(crate) fn projects(&self) -> Result<Vec<Project>, StoreError> {
-        let mut statement = self.conn.prepare(&format!("{SELECT} ORDER BY name"))?;
-        let rows = statement.query_map([], columns)?;
-        rows.map(|row| parse(row?)).collect()
+        projects_in(&self.conn)
     }
 
     /// The project called `name`, ignoring ASCII case.
@@ -104,6 +112,11 @@ impl Database {
             "UPDATE projects SET enabled = ?1 WHERE id = ?2",
             params![enabled, project.id.to_string()],
         )?;
+        if !enabled {
+            // Disabling stops the remaining notifications in the same transaction, so
+            // no message for the project can be sent after the change is saved.
+            super::outbox::discard_for_project(&tx, &project.id)?;
+        }
         tx.commit()?;
         project.enabled = enabled;
         Ok(project)
@@ -159,7 +172,7 @@ fn find(
         .transpose()
 }
 
-fn by_name(conn: &Connection, name: &ProjectName) -> Result<Project, StoreError> {
+pub(super) fn by_name(conn: &Connection, name: &ProjectName) -> Result<Project, StoreError> {
     // The column's collation makes this comparison ignore case.
     find(conn, "name = ?1", [name.as_str()])?.ok_or_else(|| StoreError::NotFound(name.clone()))
 }

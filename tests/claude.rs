@@ -2,12 +2,14 @@
 //! Code runs it, and installing it. Everything lives in throwaway directories;
 //! the real `claude` and its settings are never touched.
 
-use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::net::UnixListener,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 const STOP: &str = include_str!("fixtures/claude/stop.json");
@@ -139,6 +141,21 @@ fn a_hook_is_silent_when_the_daemon_is_not_running() {
 }
 
 #[test]
+fn a_configured_hook_with_no_daemon_says_the_completion_was_not_sent() {
+    let (_dir, root) = root();
+    write_telegram_config(&root);
+
+    let (code, stdout, stderr) = hook(&root, &root, &stop_in(&root));
+
+    // Messaging is wanted, so the lost completion is reported: one line, exit 1.
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.starts_with("detachd hook: "), "{stderr}");
+    assert!(stderr.contains("was not sent"), "{stderr}");
+    assert!(stderr.contains("`detachd start`"), "{stderr}");
+}
+
+#[test]
 fn a_hook_that_cannot_use_its_input_fails_without_blocking_claude() {
     let (_dir, root) = root();
     let oversized = vec![b' '; 9 * 1024 * 1024];
@@ -153,29 +170,65 @@ fn a_hook_that_cannot_use_its_input_fails_without_blocking_claude() {
     }
 }
 
+/// An older daemon in the test's runtime directory. It refuses the capability probe
+/// as malformed, then records the turn it is sent, as an older daemon did. The
+/// thread ends after both requests are answered.
+fn older_daemon(root: &Path) -> std::thread::JoinHandle<()> {
+    fs::create_dir_all(root.join("detachd")).unwrap();
+    let listener = UnixListener::bind(root.join("detachd/daemon.sock")).unwrap();
+    let replies: [&[u8]; 2] = [
+        br#"{"version":1,"reply":{"error":"malformed message"}}"#,
+        br#"{"version":1,"reply":{"noted":{"recorded":true}}}"#,
+    ];
+    std::thread::spawn(move || {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut request = vec![0; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut request).unwrap();
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(reply).unwrap();
+        }
+    })
+}
+
+/// Configures Telegram in the test's home, so notifications are wanted. Only the
+/// parsed fields matter: no token is read and nothing is contacted.
+fn write_telegram_config(home: &Path) {
+    let dir = home.join(".config/detachd");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        "[telegram]\napi_url = \"https://api.telegram.org\"\nchat_id = 42\n",
+    )
+    .unwrap();
+}
+
 #[test]
 fn a_hook_meeting_an_older_daemon_says_how_to_replace_it() {
     let (_dir, root) = root();
-    fs::create_dir(root.join("detachd")).unwrap();
-    let listener = UnixListener::bind(root.join("detachd/daemon.sock")).unwrap();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut header = [0; 4];
-        stream.read_exact(&mut header).unwrap();
-        let mut request = vec![0; u32::from_be_bytes(header) as usize];
-        stream.read_exact(&mut request).unwrap();
-        let reply = br#"{"version":1,"reply":{"error":"malformed message"}}"#;
-        stream
-            .write_all(&(reply.len() as u32).to_be_bytes())
-            .unwrap();
-        stream.write_all(reply).unwrap();
-    });
+    write_telegram_config(&root);
+    let server = older_daemon(&root);
 
     let (code, stdout, stderr) = hook(&root, &root, &stop_in(&root));
 
     server.join().unwrap();
     assert_eq!((code, stdout.as_str()), (Some(1), ""));
     assert!(stderr.contains("`detachd restart`"), "{stderr}");
+}
+
+#[test]
+fn an_unconfigured_hook_meeting_an_older_daemon_stays_quiet() {
+    let (_dir, root) = root();
+    let server = older_daemon(&root);
+
+    let (code, stdout, stderr) = hook(&root, &root, &stop_in(&root));
+
+    server.join().unwrap();
+    assert_eq!((code, stdout.as_str(), stderr.as_str()), (Some(0), "", ""));
 }
 
 #[test]

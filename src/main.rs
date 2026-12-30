@@ -1,14 +1,15 @@
-use std::io;
-use std::process::ExitCode;
+use std::{io, process::ExitCode};
 
 use clap::Parser;
-use detachd::adapters::systemd::Systemd;
-use detachd::cli::{self, Cli, Command, ServiceCommand};
-use detachd::config::Config;
-use detachd::daemon::{self, DaemonError};
-use detachd::logging;
-use detachd::paths::Paths;
-use detachd::service::{self, Health};
+use detachd::{
+    adapters::systemd::Systemd,
+    cli::{self, Cli, Command, NotifyCommand, ServiceCommand},
+    config::Config,
+    daemon::{self, DaemonError},
+    logging, notify,
+    paths::Paths,
+    service::{self, Health},
+};
 
 fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
@@ -28,7 +29,7 @@ fn main() -> anyhow::Result<ExitCode> {
     let systemd = Systemd::new(paths.config_home());
     match cli.command {
         Command::Init => cli::init(&paths, out)?,
-        Command::Run => match daemon::run(&paths) {
+        Command::Run => match daemon::run(&paths, config.telegram.as_ref()) {
             Err(error @ DaemonError::AlreadyRunning) => {
                 eprintln!("Error: {error}");
                 return Ok(ExitCode::from(daemon::ALREADY_RUNNING_EXIT));
@@ -55,6 +56,18 @@ fn main() -> anyhow::Result<ExitCode> {
         Command::Service(ServiceCommand::Remove) => service::remove(&systemd, out)?,
         Command::Project(command) => cli::project(&paths, command, out)?,
         Command::Session(command) => cli::sessions(&paths, command, out)?,
+        Command::Notify(NotifyCommand::On { project }) => {
+            cli::notify_preference(&paths, true, project, out)?
+        }
+        Command::Notify(NotifyCommand::Off { project }) => {
+            cli::notify_preference(&paths, false, project, out)?
+        }
+        Command::Notify(NotifyCommand::Test) => notify::test(
+            config.telegram.as_ref(),
+            &paths.config_file(),
+            &paths.telegram_token_file(),
+            out,
+        )?,
         Command::Hooks(command) => {
             let executable = service::current_executable()?;
             cli::hooks(command, |name| std::env::var_os(name), &executable, out)?;

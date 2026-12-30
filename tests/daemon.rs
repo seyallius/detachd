@@ -1,9 +1,11 @@
 //! The daemon as a real process: signals, exclusivity and crash recovery. Each
 //! test uses throwaway XDG directories and never touches systemd.
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
 
 use detachd::ipc::{self, Reply};
 
@@ -165,7 +167,10 @@ fn a_relative_path_is_resolved_where_the_command_runs() {
 
     project(&app, &["disable", "APP"]);
     let listed = project(&app, &["list"]);
-    assert_eq!(listed, format!("app  disabled  {}\n", app.display()));
+    assert_eq!(
+        listed,
+        format!("app  disabled, notifications on  {}\n", app.display())
+    );
 
     project(&app, &["remove", "app"]);
     assert!(project(&app, &["list"]).starts_with("No projects."));

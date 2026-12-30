@@ -1,18 +1,24 @@
 //! The daemon lifecycle commands: `status`, `start`, `stop`, `restart` and
 //! `service install`/`service remove`.
 
-use std::error::Error;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::{
+    error::Error,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
-use crate::adapters::systemd::{Registration, ServiceError, Systemd, UnitSpec};
-use crate::config::Config;
-use crate::ipc::{self, CallError, Command, Reply, Status};
-use crate::paths::{Paths, PathsError};
+use crate::{
+    adapters::systemd::{Registration, ServiceError, Systemd, UnitSpec},
+    config::Config,
+    ipc::{self, CallError, Command, Reply, Status},
+    paths::{Paths, PathsError},
+};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+// Must exceed the daemon's worst-case shutdown: the 10 s notification grace plus
+// the abort that follows it. Otherwise a clean stop is reported as a failure.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(100);
 const LOGS_HINT: &str = "see `journalctl --user -u detachd`";
 
@@ -53,6 +59,54 @@ pub enum Health {
     Broken,
 }
 
+/// Reports the notification preference and the sender. A line a daemon does not
+/// send is left out rather than shown as a guess.
+fn report_delivery(status: &Status, out: &mut impl Write) -> io::Result<()> {
+    if let Some(enabled) = status.notifications {
+        writeln!(out, "Notify:   {}", if enabled { "on" } else { "off" })?;
+    }
+    if let Some(delivery) = &status.delivery {
+        let queue = match &delivery.queue {
+            Some(queue) => format!(
+                "{} pending, {} held, {} failed",
+                queue.pending, queue.held, queue.failed
+            ),
+            None => "queue unavailable: the database did not answer".to_owned(),
+        };
+        writeln!(out, "Delivery: {}; {queue}", describe(&delivery.state))?;
+    }
+    Ok(())
+}
+
+fn describe(state: &ipc::DeliveryState) -> String {
+    match state {
+        ipc::DeliveryState::Unconfigured => "not configured; nothing is sent".to_owned(),
+        ipc::DeliveryState::CredentialsUnavailable => {
+            "token unavailable; retrying, check the token file".to_owned()
+        }
+        ipc::DeliveryState::Connecting {
+            attempts: 0,
+            reason: None,
+        } => "connecting to the bot".to_owned(),
+        ipc::DeliveryState::Connecting {
+            attempts,
+            reason: None,
+        } => format!("connecting; {attempts} attempt(s) failed"),
+        ipc::DeliveryState::Connecting {
+            attempts,
+            reason: Some(reason),
+        } => format!("connecting; {attempts} attempt(s) failed (last: {reason})"),
+        ipc::DeliveryState::Ready => "connected".to_owned(),
+        ipc::DeliveryState::Paused => "the bot refused a send; reconnecting".to_owned(),
+        ipc::DeliveryState::Backoff { failures } => {
+            format!("connected, but {failures} send(s) failed in a row; retrying")
+        }
+        ipc::DeliveryState::Failed { reason } => {
+            format!("stopped: {reason}; restart the daemon to resume")
+        }
+    }
+}
+
 /// Reports on the daemon, its service and its files, with a hint for each
 /// problem found. Never changes anything.
 pub fn status(
@@ -84,6 +138,7 @@ pub fn status(
                     status.data_dir
                 )?;
             }
+            report_delivery(&status, out)?;
             Health::Running
         }
         Err(LifecycleError::Daemon(CallError::NotRunning { stale_socket })) => {
@@ -306,9 +361,7 @@ fn wait_for<T>(mut probe: impl FnMut() -> Option<T>) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    use std::io::Read;
-    use std::os::unix::net::UnixListener;
+    use std::{ffi::OsString, io::Read, os::unix::net::UnixListener};
 
     use super::*;
     use crate::adapters::systemd::tests::fake;
@@ -327,6 +380,23 @@ mod tests {
     }
 
     #[test]
+    fn connecting_says_why_the_last_attempt_failed() {
+        let failed = ipc::DeliveryState::Connecting {
+            attempts: 2,
+            reason: Some("the bot is unreachable".to_owned()),
+        };
+        assert_eq!(
+            describe(&failed),
+            "connecting; 2 attempt(s) failed (last: the bot is unreachable)"
+        );
+        let counted = ipc::DeliveryState::Connecting {
+            attempts: 2,
+            reason: None,
+        };
+        assert_eq!(describe(&counted), "connecting; 2 attempt(s) failed");
+    }
+
+    #[test]
     fn status_without_a_daemon_or_service_says_what_to_do() {
         let dir = tempfile::tempdir().unwrap();
         let (systemd, calls) = fake(dir.path(), "inactive");
@@ -340,6 +410,34 @@ mod tests {
         assert!(
             !dir.path().join("detachd").exists(),
             "status changes nothing"
+        );
+    }
+
+    #[test]
+    fn delivery_lines_say_what_is_sent_and_what_waits() {
+        let status = Status {
+            pid: 1,
+            version: "0".to_owned(),
+            uptime_secs: 0,
+            schema_version: 4,
+            data_dir: String::new(),
+            notifications: Some(false),
+            delivery: Some(ipc::DeliveryStatus {
+                state: ipc::DeliveryState::Ready,
+                queue: Some(ipc::QueueStatus {
+                    pending: 2,
+                    held: 1,
+                    failed: 0,
+                }),
+            }),
+        };
+        let mut out = Vec::new();
+
+        report_delivery(&status, &mut out).unwrap();
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Notify:   off\nDelivery: connected; 2 pending, 1 held, 0 failed\n"
         );
     }
 

@@ -1,21 +1,33 @@
 //! Command-line interface: argument definitions and command implementations.
 
-use std::ffi::OsString;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use clap::{Parser, Subcommand};
 
-use crate::adapters::claude::discovery;
-use crate::adapters::claude::hook::{PayloadError, completed_turn};
-use crate::adapters::claude::settings::{self, HookState, SettingsError};
-use crate::adapters::persistence::{Database, DatabaseError};
-use crate::domain::{AgentKind, ProjectName};
-use crate::ipc::{self, CallError, ProjectInfo, ProjectRequest, Reply, SessionInfo};
-use crate::logging::LogLevel;
-use crate::paths::{Paths, PathsError, own_uid};
-use crate::service::with_causes;
+use crate::{
+    adapters::{
+        claude::{
+            discovery,
+            hook::{PayloadError, stop_report},
+            settings::{self, HookState, SettingsError},
+        },
+        persistence::{Database, DatabaseError},
+    },
+    config::Config,
+    domain::{AgentKind, ProjectName},
+    ipc::{
+        self, CallError, Completion, NotificationOutcome, OmissionReason, ProjectInfo,
+        ProjectNotifications, ProjectRequest, Reply, ReplyText, SessionInfo, SkipReason,
+    },
+    logging::LogLevel,
+    paths::{Paths, PathsError, own_uid},
+    service::with_causes,
+};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest an agent is kept waiting for the daemon.
@@ -57,6 +69,9 @@ pub enum Command {
     /// Show the agent sessions Detachd has discovered (needs the daemon).
     #[command(subcommand)]
     Session(SessionCommand),
+    /// Check messaging, send a test message, or turn notifications on or off.
+    #[command(subcommand)]
+    Notify(NotifyCommand),
     /// Manage the Claude Code hook that reports sessions.
     #[command(subcommand)]
     Hooks(HooksCommand),
@@ -69,6 +84,22 @@ pub enum Command {
 pub enum SessionCommand {
     /// List the most recently discovered sessions.
     List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotifyCommand {
+    /// Verify the bot and your private chat, then send one test message. Not retried.
+    Test,
+    /// Turn notifications on for every project, or for one (needs the daemon).
+    On {
+        /// Defaults to every project: the global preference.
+        project: Option<ProjectName>,
+    },
+    /// Turn notifications off; waiting ones are discarded (needs the daemon).
+    Off {
+        /// Defaults to every project: the global preference.
+        project: Option<ProjectName>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -123,7 +154,10 @@ impl Command {
     /// Whether an invalid configuration file must stop the command. Commands
     /// that diagnose or shut down have to work regardless.
     pub fn requires_config(&self) -> bool {
-        matches!(self, Self::Init | Self::Run)
+        matches!(
+            self,
+            Self::Init | Self::Run | Self::Notify(NotifyCommand::Test)
+        )
     }
 
     /// Whether the command installs or starts the service. As root these are
@@ -231,6 +265,57 @@ pub fn project(
     }
 }
 
+/// Turns notifications on or off, globally or for one project. The daemon
+/// discards waiting notifications in the same step as an off, so this needs it.
+pub fn notify_preference(
+    paths: &Paths,
+    enabled: bool,
+    project: Option<ProjectName>,
+    out: &mut impl Write,
+) -> Result<(), RequestError> {
+    let request = match project {
+        Some(name) => ipc::Command::SetProjectNotifications {
+            name: name.as_str().to_owned(),
+            enabled,
+        },
+        None => ipc::Command::SetNotifications { enabled },
+    };
+    match ask(paths, request, CALL_TIMEOUT)? {
+        Reply::Notifications { enabled } => Ok(report_global(enabled, out)?),
+        Reply::ProjectNotifications(project) => Ok(report_project(&project, out)?),
+        _ => Err(unexpected_reply()),
+    }
+}
+
+fn report_global(enabled: bool, out: &mut impl Write) -> io::Result<()> {
+    if enabled {
+        writeln!(out, "Notifications are on for every project.")
+    } else {
+        writeln!(
+            out,
+            "Notifications are off for every project. Waiting notifications were discarded."
+        )
+    }
+}
+
+fn report_project(project: &ProjectNotifications, out: &mut impl Write) -> io::Result<()> {
+    let name = &project.name;
+    if !project.enabled {
+        writeln!(
+            out,
+            "Notifications are off for project {name}. Waiting notifications for it were discarded."
+        )
+    } else if project.global {
+        writeln!(out, "Notifications are on for project {name}.")
+    } else {
+        writeln!(
+            out,
+            "Notifications are on for project {name}, but notifications are off for \
+             every project, so none are sent until that is turned on."
+        )
+    }
+}
+
 /// Prints the most recently discovered sessions.
 pub fn sessions(
     paths: &Paths,
@@ -269,35 +354,138 @@ fn report_sessions(newest: &[SessionInfo], total: u64, out: &mut impl Write) -> 
     Ok(())
 }
 
-/// Failure of `detachd hook`.
+/// Failure of `detachd hook`. Its message is one line, which the agent shows to
+/// the user. It never contains the reply text or the token.
 #[derive(Debug, thiserror::Error)]
 pub enum HookError {
     #[error(transparent)]
     Payload(#[from] PayloadError),
     #[error(transparent)]
     Request(#[from] RequestError),
+    /// A notification that was not queued, or was queued in part, and why.
+    #[error("{0}")]
+    Notification(String),
 }
 
 /// Passes an agent's hook event, read from `input`, on to the daemon.
 ///
-/// Writes nothing on standard output, which the agent would interpret. A daemon
-/// that is not running is not an error: the next turn reports the session again.
+/// Writes nothing on standard output, which the agent would interpret. A turn
+/// whose notification is not wanted is quiet: an unconfigured installation, a
+/// muted project, or a turn outside an enabled project. A failure that the owner
+/// would miss is reported on standard error and exits 1. Nothing blocks the
+/// agent, and no event is spooled for a later daemon.
 pub fn hook(
     paths: &Paths,
     agent: AgentKind,
     input: impl Read,
     project_dir: Option<OsString>,
 ) -> Result<(), HookError> {
-    let turn = match agent {
-        AgentKind::Claude => completed_turn(input, project_dir)?,
+    let report = match agent {
+        AgentKind::Claude => stop_report(input, project_dir)?,
     };
-    let Some(turn) = turn else {
+    let Some(completion) = report else {
         return Ok(());
     };
-    match ask(paths, ipc::Command::TurnCompleted(turn), HOOK_TIMEOUT) {
-        Ok(_) | Err(RequestError::NotRunning) => Ok(()),
-        Err(error) => Err(error.into()),
+    // An unreadable configuration counts as configured, so that the problem is not
+    // hidden behind quiet success.
+    let configured = match Config::load(&paths.config_file()) {
+        Ok(config) => config.telegram.is_some(),
+        Err(_) => true,
+    };
+
+    let completions = match ask(paths, ipc::Command::Capabilities, HOOK_TIMEOUT) {
+        Ok(Reply::Capabilities(capabilities)) => capabilities.completions,
+        // A daemon from before the probe refuses it. Such a daemon only records turns.
+        Ok(_) | Err(RequestError::Refused(_)) => false,
+        Err(RequestError::NotRunning) => return daemon_down(configured),
+        Err(error) => return Err(error.into()),
+    };
+    if !completions {
+        return match ask(
+            paths,
+            ipc::Command::TurnCompleted(completion.turn),
+            HOOK_TIMEOUT,
+        ) {
+            Ok(_) if configured => Err(HookError::Notification(
+                "the running daemon predates notifications; restart it with `detachd restart` \
+                 so that completions are sent"
+                    .to_owned(),
+            )),
+            Ok(_) => Ok(()),
+            Err(RequestError::NotRunning) => daemon_down(configured),
+            Err(error) => Err(error.into()),
+        };
     }
+
+    let report = match ask(paths, fitted(completion), HOOK_TIMEOUT) {
+        Ok(Reply::Completed(report)) => report,
+        Ok(_) => return Err(unexpected_reply().into()),
+        Err(RequestError::NotRunning) => return daemon_down(configured),
+        Err(error) => return Err(error.into()),
+    };
+    notification(report.notification)
+}
+
+/// The completion as one request. A reply the request cannot carry, even after
+/// JSON escaping, is replaced by its size, so the daemon can still record the
+/// session and say what was left out. Checked before anything is sent.
+fn fitted(completion: Completion) -> ipc::Command {
+    let bytes = match &completion.reply {
+        ReplyText::Text { text } => text.len() as u64,
+        ReplyText::Omitted { bytes, .. } => *bytes,
+        ReplyText::Absent => 0,
+    };
+    let omitted = ipc::Command::Completion(Completion {
+        turn: completion.turn.clone(),
+        background_tasks: completion.background_tasks,
+        reply: ReplyText::Omitted {
+            bytes,
+            reason: OmissionReason::TooLargeToTransmit,
+        },
+    });
+    let command = ipc::Command::Completion(completion);
+    if ipc::request_size(&command).is_ok() {
+        command
+    } else {
+        omitted
+    }
+}
+
+/// A daemon that is not running. Expected when messaging is off; otherwise the
+/// completion is lost, so the owner is told.
+fn daemon_down(configured: bool) -> Result<(), HookError> {
+    if configured {
+        Err(HookError::Notification(
+            "the daemon is not running, so this completion was not sent; start it with \
+             `detachd start`"
+                .to_owned(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Turns the fate of a notification into the hook's result.
+fn notification(outcome: NotificationOutcome) -> Result<(), HookError> {
+    let message = match outcome {
+        NotificationOutcome::Queued => return Ok(()),
+        NotificationOutcome::Skipped(
+            SkipReason::NotAuthorized | SkipReason::Muted | SkipReason::NotConfigured,
+        ) => return Ok(()),
+        NotificationOutcome::QueuedOmitted { bytes } => format!(
+            "the reply of {bytes} bytes was too large to send in full; a notice was queued in \
+             its place"
+        ),
+        NotificationOutcome::Skipped(SkipReason::CredentialsUnavailable) => {
+            "the bot token is missing or invalid, so the completion was not queued; check it \
+             with `detachd notify test`"
+                .to_owned()
+        }
+        NotificationOutcome::Refused(reason) => {
+            format!("the completion was not queued: {reason}")
+        }
+    };
+    Err(HookError::Notification(message))
 }
 
 /// Failure of a `detachd hooks` command.
@@ -430,10 +618,21 @@ fn report(action: &Action, projects: &[ProjectInfo], out: &mut impl Write) -> io
         } else {
             ", unavailable"
         };
+        let notify = match project.notifications {
+            Some(true) => ", notifications on",
+            Some(false) => ", notifications off",
+            None => "",
+        };
         match action {
             Action::Added => writeln!(out, "Added project {name}: {path}")?,
-            Action::List => writeln!(out, "{name}  {state}{missing}  {path}")?,
-            Action::Info => writeln!(out, "Name:  {name}\nPath:  {path}\nState: {state}{missing}")?,
+            Action::List => writeln!(out, "{name}  {state}{missing}{notify}  {path}")?,
+            Action::Info => {
+                writeln!(out, "Name:  {name}\nPath:  {path}\nState: {state}{missing}")?;
+                if let Some(on) = project.notifications {
+                    let on = if on { "on" } else { "off" };
+                    writeln!(out, "Notify: {on}")?;
+                }
+            }
             Action::Which(dir) => writeln!(
                 out,
                 "{} belongs to project {name} ({state}{missing}): {path}",
@@ -489,10 +688,7 @@ pub fn init(paths: &Paths, out: &mut impl Write) -> Result<(), InitError> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    use std::io::Read;
-    use std::os::unix::net::UnixListener;
-    use std::path::Path;
+    use std::{ffi::OsString, io::Read, os::unix::net::UnixListener, path::Path};
 
     use super::*;
 
@@ -594,10 +790,15 @@ mod tests {
     }
 
     #[test]
-    fn only_init_and_run_depend_on_a_valid_config() {
+    fn only_commands_that_read_the_config_depend_on_it_being_valid() {
         let requires = |args: &[&str]| parse(args).unwrap().command.requires_config();
         assert!(requires(&["detachd", "init"]));
         assert!(requires(&["detachd", "run"]));
+        // Reported as invalid, rather than silently treated as absent.
+        assert!(requires(&["detachd", "notify", "test"]));
+        // Turning notifications on or off needs the daemon, not a valid config.
+        assert!(!requires(&["detachd", "notify", "on"]));
+        assert!(!requires(&["detachd", "notify", "off", "app"]));
         for args in [
             &["detachd", "status"][..],
             &["detachd", "stop"],
@@ -669,5 +870,92 @@ mod tests {
 
         assert!(matches!(result, Err(InitError::DataDir { .. })));
         assert!(out.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use crate::ipc::CompletedTurn;
+
+    fn completion(reply: ReplyText) -> Completion {
+        Completion {
+            turn: CompletedTurn {
+                agent: "claude".to_owned(),
+                session_id: "n1".to_owned(),
+                start_dir: "/w/app".into(),
+                current_dir: "/w/app".into(),
+            },
+            background_tasks: 0,
+            reply,
+        }
+    }
+
+    fn is_completion(command: &ipc::Command) -> &Completion {
+        match command {
+            ipc::Command::Completion(completion) => completion,
+            other => panic!("expected a completion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reply_that_fits_is_sent_as_it_is() {
+        let text = "x".repeat(100 * 1024);
+
+        let command = fitted(completion(ReplyText::Text { text: text.clone() }));
+
+        assert_eq!(is_completion(&command).reply, ReplyText::Text { text });
+    }
+
+    #[test]
+    fn a_reply_that_escapes_past_the_request_limit_is_replaced_by_its_size() {
+        // Every quote becomes two bytes in JSON, so this text is about 6 MiB on
+        // the wire, although it is only 3 MiB as produced.
+        let text = "\"".repeat(3 * 1024 * 1024);
+        assert!(
+            ipc::request_size(&ipc::Command::Completion(completion(ReplyText::Text {
+                text: text.clone()
+            })))
+            .is_err()
+        );
+
+        let command = fitted(completion(ReplyText::Text { text }));
+
+        assert_eq!(
+            is_completion(&command).reply,
+            ReplyText::Omitted {
+                bytes: 3 * 1024 * 1024,
+                reason: OmissionReason::TooLargeToTransmit,
+            }
+        );
+        assert!(ipc::request_size(&command).is_ok());
+        // The turn itself is kept, so the session is still recorded.
+        assert_eq!(is_completion(&command).turn.session_id, "n1");
+    }
+
+    #[test]
+    fn quiet_outcomes_are_silent_and_a_missing_token_is_named() {
+        for quiet in [
+            NotificationOutcome::Queued,
+            NotificationOutcome::Skipped(SkipReason::Muted),
+            NotificationOutcome::Skipped(SkipReason::NotAuthorized),
+            NotificationOutcome::Skipped(SkipReason::NotConfigured),
+        ] {
+            assert!(notification(quiet.clone()).is_ok(), "{quiet:?}");
+        }
+
+        let error = notification(NotificationOutcome::Skipped(
+            SkipReason::CredentialsUnavailable,
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("token"), "{error}");
+    }
+
+    #[test]
+    fn a_reply_too_large_to_queue_is_reported_with_its_size() {
+        let error =
+            notification(NotificationOutcome::QueuedOmitted { bytes: 9_000_000 }).unwrap_err();
+
+        assert!(error.to_string().contains("9000000 bytes"), "{error}");
     }
 }

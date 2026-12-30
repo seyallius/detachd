@@ -1,24 +1,36 @@
 //! The foreground daemon: single-instance enforcement, the IPC socket and
 //! graceful shutdown.
 
-use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
-use std::future::Future;
-use std::io;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    fs::{self, File, OpenOptions, Permissions, TryLockError},
+    future::Future,
+    io,
+    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::task::JoinSet;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    signal::unix::{SignalKind, signal},
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+};
 
-use crate::adapters::persistence::{Database, DatabaseError, Worker};
-use crate::ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response};
-use crate::paths::{Paths, PathsError, create_private_dir, own_uid};
-use crate::projects::{self, Directories};
-use crate::sessions;
+use crate::{
+    adapters::{
+        persistence::{Database, DatabaseError, Worker},
+        telegram::{TelegramProvider, credentials::load_bot_token, settings::TelegramSettings},
+    },
+    domain::ConversationId,
+    ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response},
+    outbox::{self, ConnectFailure, Delivery, Observer, SenderState, Timing},
+    paths::{Paths, PathsError, create_private_dir, own_uid},
+    projects::{self, Directories},
+    sessions,
+};
 
 /// Process exit code for "another daemon is running". The service unit does not
 /// restart on it.
@@ -27,7 +39,20 @@ pub const ALREADY_RUNNING_EXIT: u8 = 75;
 const MAX_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an in-flight notification may finish after shutdown starts. Past this,
+/// it is abandoned and recovered as possibly ambiguous on the next start.
+const DELIVERY_GRACE: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// Large requests (above `ipc::MAX_FRAME`) that may be read at once. Each can hold
+/// up to `ipc::MAX_REQUEST_FRAME` bytes while it is read and decoded, so this
+/// bounds that memory. See the estimate in `docs/ARCHITECTURE.md`.
+const MAX_LARGE_REQUESTS: usize = 2;
+/// How long a large request waits for a permit before it is refused as busy. The
+/// wait is inside the connection's `IO_TIMEOUT`, so it must end first: a busy reply
+/// is written only if the header arrived promptly and the wait ran out in time.
+/// A client that sends its header slowly, or stalls, gets no reply at all.
+const LARGE_WAIT: Duration = Duration::from_secs(1);
+const _: () = assert!(LARGE_WAIT.as_nanos() < IO_TIMEOUT.as_nanos());
 
 /// Failure to start or run the daemon.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +79,8 @@ pub enum DaemonError {
     Runtime(#[source] io::Error),
     #[error("cannot start the database thread")]
     DatabaseThread(#[source] io::Error),
+    #[error("cannot recover the notification queue: {0}")]
+    Queue(String),
 }
 
 fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> DaemonError {
@@ -83,13 +110,13 @@ fn refuse_root(uid: u32) -> Result<(), DaemonError> {
 }
 
 /// Runs the daemon until SIGTERM, SIGINT or a stop request. Refuses root before
-/// touching anything.
-pub fn run(paths: &Paths) -> Result<(), DaemonError> {
-    run_as(current_uid()?, paths)
+/// touching anything. With `telegram` settings, also sends queued notifications.
+pub fn run(paths: &Paths, telegram: Option<&TelegramSettings>) -> Result<(), DaemonError> {
+    run_as(current_uid()?, paths, telegram)
 }
 
 /// [`run`] with the user id injected, so that refusing root can be tested.
-fn run_as(uid: u32, paths: &Paths) -> Result<(), DaemonError> {
+fn run_as(uid: u32, paths: &Paths, telegram: Option<&TelegramSettings>) -> Result<(), DaemonError> {
     refuse_root(uid)?;
     block_on_then_abandon(async {
         // Before binding, so a signal can never kill a daemon that owns a socket.
@@ -101,9 +128,70 @@ fn run_as(uid: u32, paths: &Paths) -> Result<(), DaemonError> {
                 _ = interrupt.recv() => {}
             }
         };
-        Daemon::bind(paths)?.serve(shutdown).await;
-        Ok::<(), DaemonError>(())
+        run_daemon(paths, telegram, shutdown).await
     })?
+}
+
+/// Binds, starts delivery when it is configured, and serves until `shutdown`.
+/// Split from `run_as` so that tests can drive the same wiring with their own
+/// shutdown signal.
+async fn run_daemon(
+    paths: &Paths,
+    telegram: Option<&TelegramSettings>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), DaemonError> {
+    let daemon = Daemon::bind(paths, telegram)?;
+    let delivery = telegram.map(|settings| {
+        start_telegram(
+            settings,
+            &paths.telegram_token_file(),
+            Arc::clone(&daemon.context.database),
+        )
+    });
+    if let Some(delivery) = &delivery {
+        // Set once, before serving, so status can read the sender. A second set
+        // is impossible here, so its refusal carries no information.
+        let _ = daemon.context.sender.set(delivery.observer());
+    }
+    daemon.serve(shutdown, delivery).await;
+    Ok(())
+}
+
+/// Starts sending queued notifications to the configured bot. Nothing is sent until
+/// a connection attempt verifies the bot and chat. Each attempt re-reads the token
+/// file, and failed attempts are retried with backoff, so the queue is kept and the
+/// daemon keeps serving.
+fn start_telegram(
+    settings: &TelegramSettings,
+    token_file: &Path,
+    database: Arc<Worker>,
+) -> Delivery {
+    let settings = settings.clone();
+    let token_file = token_file.to_path_buf();
+    Delivery::spawn(
+        move || connect_telegram(settings.clone(), token_file.clone()),
+        database,
+        Timing::DEFAULT,
+    )
+}
+
+/// One connection attempt. Its error text is logged, so it names what failed and
+/// never contains the token.
+async fn connect_telegram(
+    settings: TelegramSettings,
+    token_file: PathBuf,
+) -> Result<(TelegramProvider, ConversationId), ConnectFailure> {
+    let token = load_bot_token(&token_file).map_err(|error| {
+        ConnectFailure::Credentials(format!("the bot token cannot be read: {error}"))
+    })?;
+    let provider = TelegramProvider::connect(&settings, token)
+        .await
+        .map_err(|error| ConnectFailure::Unverified {
+            detail: format!("the bot or chat could not be verified: {error}"),
+            status: error.status_reason(),
+        })?;
+    let conversation = provider.conversation().clone();
+    Ok((provider, conversation))
 }
 
 /// Runs `future` on a single-threaded runtime, then leaves without waiting for
@@ -117,6 +205,25 @@ fn block_on_then_abandon<T>(future: impl Future<Output = T>) -> Result<T, Daemon
     let output = runtime.block_on(future);
     runtime.shutdown_background();
     Ok(output)
+}
+
+/// The wire form of the sender's state. Every reason is a fixed text.
+fn wire_state(state: &SenderState) -> ipc::DeliveryState {
+    match state {
+        SenderState::Connecting { attempts, reason } => ipc::DeliveryState::Connecting {
+            attempts: *attempts,
+            reason: reason.clone(),
+        },
+        SenderState::CredentialsUnavailable => ipc::DeliveryState::CredentialsUnavailable,
+        SenderState::Ready => ipc::DeliveryState::Ready,
+        SenderState::Backoff { failures } => ipc::DeliveryState::Backoff {
+            failures: *failures,
+        },
+        SenderState::Paused => ipc::DeliveryState::Paused,
+        SenderState::Failed { reason } => ipc::DeliveryState::Failed {
+            reason: (*reason).to_owned(),
+        },
+    }
 }
 
 /// A daemon that owns its socket but is not yet serving.
@@ -136,15 +243,24 @@ struct Context {
     started: Instant,
     schema_version: i64,
     data_dir: String,
-    /// Closes the database when the last reference goes, before the locks do.
-    database: Worker,
+    /// Closes the database when the last reference goes, before the locks do. The
+    /// notification sender holds a reference too, and is finished before serving ends.
+    database: Arc<Worker>,
     directories: Directories,
+    large: Arc<Semaphore>,
+    /// The configured messaging, if any, and the token file that completes a
+    /// destination. Read per completion, so a rotated token takes effect.
+    telegram: Option<TelegramSettings>,
+    token_file: PathBuf,
+    /// The sender's published state, for status. Unset when no destination is
+    /// configured, and set once when delivery starts.
+    sender: OnceLock<Observer>,
 }
 
 impl Daemon {
     /// Takes the instance locks, opens the database and binds the socket. Must
     /// be called inside a Tokio runtime.
-    fn bind(paths: &Paths) -> Result<Self, DaemonError> {
+    fn bind(paths: &Paths, telegram: Option<&TelegramSettings>) -> Result<Self, DaemonError> {
         let socket = paths.socket_file()?;
         let runtime_dir = paths.runtime_dir()?;
         create_private_dir(runtime_dir).map_err(io_error("create", runtime_dir))?;
@@ -162,7 +278,18 @@ impl Daemon {
 
         let database = Database::open(&paths.database_file())?;
         let schema_version = database.schema_version()?;
-        let database = Worker::spawn(database).map_err(DaemonError::DatabaseThread)?;
+        // Recovery is safe only under the instance locks taken above. It must not move
+        // into `Database::open`, which `detachd init` also calls without them.
+        let interrupted = database
+            .reclaim_in_flight()
+            .map_err(|error| DaemonError::Queue(error.to_string()))?;
+        if interrupted > 0 {
+            tracing::warn!(
+                count = interrupted,
+                "notifications were interrupted while sending; they will be sent again and may arrive twice"
+            );
+        }
+        let database = Arc::new(Worker::spawn(database).map_err(DaemonError::DatabaseThread)?);
 
         remove_stale_socket(&socket)?;
         let listener = UnixListener::bind(&socket).map_err(io_error("bind", &socket))?;
@@ -180,6 +307,10 @@ impl Daemon {
                 data_dir: paths.data_dir().display().to_string(),
                 database,
                 directories: Directories::default(),
+                large: Arc::new(Semaphore::new(MAX_LARGE_REQUESTS)),
+                telegram: telegram.cloned(),
+                token_file: paths.telegram_token_file(),
+                sender: OnceLock::new(),
             }),
             io_timeout: IO_TIMEOUT,
             drain_timeout: DRAIN_TIMEOUT,
@@ -189,7 +320,7 @@ impl Daemon {
 
     /// Serves until `shutdown` resolves or a client asks to stop, then gives
     /// in-flight connections a bounded time to finish.
-    async fn serve(self, shutdown: impl Future<Output = ()>) {
+    async fn serve(self, shutdown: impl Future<Output = ()>, delivery: Option<Delivery>) {
         tracing::info!(socket = %self.socket.display(), "daemon listening");
         // Each task returns whether its client asked the daemon to stop.
         let mut tasks = JoinSet::new();
@@ -218,14 +349,28 @@ impl Daemon {
             }
         }
         tracing::info!("daemon shutting down");
-        let drain = async { while tasks.join_next().await.is_some() {} };
-        if tokio::time::timeout(self.drain_timeout, drain)
-            .await
-            .is_err()
-        {
-            tracing::warn!("abandoning connections that did not finish in time");
-            tasks.shutdown().await;
+        if let Some(delivery) = &delivery {
+            // Claim nothing new while connections drain.
+            delivery.request_stop();
         }
+        // Both are bounded, so they run together: the stop waits for the longer one.
+        // Both finish before `self` is dropped, so the database closes only afterwards.
+        let drain = async {
+            let drained = tokio::time::timeout(self.drain_timeout, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if drained.is_err() {
+                tracing::warn!("abandoning connections that did not finish in time");
+                tasks.shutdown().await;
+            }
+        };
+        let finish_delivery = async {
+            if let Some(delivery) = delivery {
+                delivery.finish(DELIVERY_GRACE).await;
+            }
+        };
+        tokio::join!(drain, finish_delivery);
     }
 }
 
@@ -303,15 +448,59 @@ async fn handle(mut stream: UnixStream, context: Arc<Context>, io_timeout: Durat
 
 async fn exchange(stream: &mut UnixStream, context: &Context) -> io::Result<bool> {
     let header = stream.read_u32().await?;
-    let request = match ipc::payload_len(header) {
-        Ok(len) => {
-            let mut payload = vec![0; len];
-            stream.read_exact(&mut payload).await?;
-            ipc::decode::<Request>(&payload)
-        }
-        Err(error) => Err(error),
+    let len = match ipc::request_len(header) {
+        Ok(len) => len,
+        // The body is not read, so the client is refused without sending it.
+        Err(error) => return answer(stream, Err(error), context, None).await,
     };
-    let (reply, stop) = respond(request, context).await;
+    // A large request takes its permit before reading any of its body, and keeps it
+    // until it is answered. A stalled body holds the permit only until the
+    // connection's I/O timeout ends the handler, which drops it.
+    let permit = if len > ipc::MAX_FRAME {
+        match acquire_large(context).await {
+            Some(permit) => Some(permit),
+            None => {
+                let busy = "the daemon is busy with other large requests; try again";
+                write_reply(stream, Reply::Error(busy.to_owned())).await?;
+                // Drain the body into nothing before closing. Closing with it unread
+                // can reset the connection before the client reads the reply.
+                let mut body = AsyncReadExt::take(&mut *stream, len as u64);
+                tokio::io::copy(&mut body, &mut tokio::io::sink()).await?;
+                return Ok(false);
+            }
+        }
+    } else {
+        None
+    };
+    let mut payload = Vec::new();
+    let read = AsyncReadExt::take(&mut *stream, len as u64)
+        .read_to_end(&mut payload)
+        .await?;
+    if read != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let request = ipc::decode::<Request>(&payload);
+    drop(payload);
+    answer(stream, request, context, permit).await
+}
+
+/// Waits a bounded time for one of the large-request permits.
+async fn acquire_large(context: &Context) -> Option<OwnedSemaphorePermit> {
+    tokio::time::timeout(LARGE_WAIT, Arc::clone(&context.large).acquire_owned())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Runs a request and sends its reply. `permit` travels with the request: a
+/// completion hands it to the database job, which releases it when the job ends.
+async fn answer(
+    stream: &mut UnixStream,
+    request: Result<Request, ProtocolError>,
+    context: &Context,
+    permit: Option<OwnedSemaphorePermit>,
+) -> io::Result<bool> {
+    let (reply, stop) = respond(request, context, permit).await;
     let frame = response_frame(reply).map_err(io::Error::other)?;
     let written = stream.write_all(&frame).await;
     // An accepted stop request stands even if the client has already gone.
@@ -319,6 +508,11 @@ async fn exchange(stream: &mut UnixStream, context: &Context) -> io::Result<bool
         return Ok(true);
     }
     written.map(|()| false)
+}
+
+async fn write_reply(stream: &mut UnixStream, reply: Reply) -> io::Result<()> {
+    let frame = response_frame(reply).map_err(io::Error::other)?;
+    stream.write_all(&frame).await
 }
 
 /// Encodes a reply. One too large to send is replaced by an explanation, so the
@@ -340,15 +534,36 @@ fn response_frame(reply: Reply) -> Result<Vec<u8>, ProtocolError> {
     }
 }
 
-async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> (Reply, bool) {
+async fn respond(
+    request: Result<Request, ProtocolError>,
+    context: &Context,
+    permit: Option<OwnedSemaphorePermit>,
+) -> (Reply, bool) {
     match request.map(|request| request.command) {
         Ok(Command::Status) => {
+            // Each read is bounded, so a busy database leaves the rest of status intact.
+            let (state, destination) = match context.sender.get() {
+                Some(observer) => {
+                    let published = observer.published();
+                    (wire_state(&published.state), published.destination)
+                }
+                None => (ipc::DeliveryState::Unconfigured, None),
+            };
+            let queue = outbox::queue_counts(&context.database, destination)
+                .await
+                .map(|stats| ipc::QueueStatus {
+                    pending: stats.active,
+                    held: stats.held,
+                    failed: stats.failed,
+                });
             let status = ipc::Status {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 uptime_secs: context.started.elapsed().as_secs(),
                 schema_version: context.schema_version,
                 data_dir: context.data_dir.clone(),
+                notifications: outbox::notifications_enabled(&context.database).await,
+                delivery: Some(ipc::DeliveryStatus { state, queue }),
             };
             (Reply::Status(status), false)
         }
@@ -362,6 +577,33 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
             (reply, false)
         }
         Ok(Command::Sessions) => (sessions::list(&context.database).await, false),
+        Ok(Command::Capabilities) => (
+            Reply::Capabilities(ipc::Capabilities { completions: true }),
+            false,
+        ),
+        Ok(Command::SetNotifications { enabled }) => (
+            projects::set_notifications(&context.database, enabled).await,
+            false,
+        ),
+        Ok(Command::SetProjectNotifications { name, enabled }) => (
+            projects::set_project_notifications(&context.database, name, enabled).await,
+            false,
+        ),
+        Ok(Command::Completion(completion)) => {
+            let messaging = sessions::Messaging {
+                settings: context.telegram.as_ref(),
+                token_file: &context.token_file,
+            };
+            let reply = sessions::complete(
+                &context.database,
+                &context.directories,
+                messaging,
+                completion,
+                permit,
+            )
+            .await;
+            (reply, false)
+        }
         Err(error) => {
             tracing::debug!(%error, "rejected a request");
             (Reply::Error(error.to_string()), false)
@@ -370,17 +612,33 @@ async fn respond(request: Result<Request, ProtocolError>, context: &Context) -> 
 }
 
 #[cfg(test)]
+mod telegram_delivery;
+
+#[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    use std::io::{Read, Write};
     use std::os::unix::net::UnixStream as ClientStream;
     use std::thread::JoinHandle;
+    use std::{
+        ffi::OsString,
+        io::{Read, Write},
+    };
 
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::domain::{AbsolutePath, Project, ProjectId, ProjectName};
-    use crate::ipc::{CallError, CompletedTurn, ProjectRequest};
+    use crate::{
+        adapters::persistence::{Claim, NewNotification},
+        domain::{
+            AbsolutePath, AgentKind, ConversationId, NativeSession, NativeSessionId,
+            NotificationId, Project, ProjectId, ProjectName, ProviderInstanceId, Session,
+            SessionId,
+        },
+        ipc::{
+            CallError, CompletedTurn, Completion, CompletionReport, NotificationOutcome,
+            ProjectRequest, ReplyText, SkipReason,
+        },
+        messaging::Markdown,
+    };
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -391,6 +649,98 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Seeds one queued notification and claims it, as a sender would before a crash.
+    fn seed_in_flight(paths: &Paths) -> NotificationId {
+        let mut db = Database::open(&paths.database_file()).unwrap();
+        let project = Project {
+            id: ProjectId::random(),
+            name: ProjectName::new("app").unwrap(),
+            path: AbsolutePath::new("/w/app").unwrap(),
+            enabled: true,
+        };
+        db.add_project(&project).unwrap();
+        let session = Session {
+            id: SessionId::random(),
+            project_id: project.id,
+            native: NativeSession {
+                agent: AgentKind::Claude,
+                id: NativeSessionId::new("n1").unwrap(),
+            },
+            working_dir: AbsolutePath::new("/w/app").unwrap(),
+        };
+        db.record_session(&session).unwrap();
+        let instance = ProviderInstanceId::new("telegram:a#1").unwrap();
+        let conversation = ConversationId::new("-100").unwrap();
+        let content = Markdown::new("in flight").unwrap();
+        let id = db
+            .enqueue(
+                &NewNotification {
+                    session: &session.id,
+                    instance: &instance,
+                    conversation: &conversation,
+                    content: &content,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            db.claim_next(&instance, &conversation, 0).unwrap(),
+            Claim::Due(_)
+        ));
+        id
+    }
+
+    /// The state and ambiguity count of one notification, read on a fresh connection.
+    fn outbox_row(paths: &Paths, id: &NotificationId) -> (String, i64) {
+        let db = Database::open(&paths.database_file()).unwrap();
+        db.connection()
+            .query_row(
+                "SELECT state, ambiguous_count FROM outbox WHERE id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn an_interrupted_send_is_requeued_by_the_next_daemon_as_possibly_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let id = seed_in_flight(&paths);
+
+        block_on_then_abandon(async {
+            let _daemon = Daemon::bind(&paths, None).unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(outbox_row(&paths, &id), ("queued".to_owned(), 1));
+    }
+
+    #[test]
+    fn a_second_daemon_cannot_recover_a_send_the_first_still_owns() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let id = seed_in_flight(&paths);
+
+        block_on_then_abandon(async {
+            let _first = Daemon::bind(&paths, None).unwrap();
+            // The first daemon's own recovery has run. Now a send is in flight again.
+            let mut db = Database::open(&paths.database_file()).unwrap();
+            let instance = ProviderInstanceId::new("telegram:a#1").unwrap();
+            let conversation = ConversationId::new("-100").unwrap();
+            assert!(matches!(
+                db.claim_next(&instance, &conversation, i64::MAX).unwrap(),
+                Claim::Due(_)
+            ));
+            assert!(Daemon::bind(&paths, None).is_err());
+        })
+        .unwrap();
+
+        assert_eq!(outbox_row(&paths, &id), ("sending".to_owned(), 1));
     }
 
     struct Running {
@@ -407,14 +757,17 @@ mod tests {
         let (ready, is_ready) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             block_on_then_abandon(async {
-                let mut daemon = Daemon::bind(&paths).unwrap();
+                let mut daemon = Daemon::bind(&paths, None).unwrap();
                 daemon.io_timeout = io_timeout;
                 daemon.drain_timeout = Duration::from_millis(200);
                 ready.send(()).unwrap();
                 daemon
-                    .serve(async {
-                        let _ = stopped.await;
-                    })
+                    .serve(
+                        async {
+                            let _ = stopped.await;
+                        },
+                        None,
+                    )
                     .await;
             })
             .unwrap();
@@ -469,6 +822,161 @@ mod tests {
         drop(release);
     }
 
+    /// A request above the ordinary frame limit. Its path is absolute, so the daemon
+    /// reads it and answers.
+    fn large_command() -> Command {
+        Command::Project(ProjectRequest::Which {
+            path: OsString::from(format!("/{}", "x".repeat(ipc::MAX_FRAME))),
+        })
+    }
+
+    /// A connection that announces a large request and then sends nothing more.
+    fn stalled_large(socket: &Path) -> ClientStream {
+        let mut stream = ClientStream::connect(socket).unwrap();
+        stream
+            .write_all(&((ipc::MAX_FRAME + 1) as u32).to_be_bytes())
+            .unwrap();
+        stream
+    }
+
+    #[test]
+    fn a_large_request_is_read_and_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let running = start(&paths, IO_TIMEOUT);
+
+        let reply = running.call(large_command());
+
+        assert!(
+            matches!(reply, Ok(Reply::Error(_) | Reply::Projects(_))),
+            "{reply:?}"
+        );
+        running.stop();
+    }
+
+    #[test]
+    fn a_large_request_is_refused_as_busy_while_every_permit_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let running = start(&paths, IO_TIMEOUT);
+        let held: Vec<_> = (0..MAX_LARGE_REQUESTS)
+            .map(|_| stalled_large(&running.socket))
+            .collect();
+        // The daemon takes each permit only after it accepts the stalled header, which
+        // is asynchronous. Probe until it refuses one as busy, within a deadline. A
+        // probe that gets a permit is answered and releases it, so probing cannot
+        // disturb the state being waited for.
+        let deadline = Instant::now() + WAIT;
+        let reply = loop {
+            let reply = running.call(large_command());
+            let busy = matches!(&reply, Ok(Reply::Error(message)) if message.contains("busy"));
+            if busy || Instant::now() >= deadline {
+                break reply;
+            }
+        };
+
+        assert!(
+            matches!(&reply, Ok(Reply::Error(message)) if message.contains("busy")),
+            "{reply:?}"
+        );
+        drop(held);
+        running.stop();
+    }
+
+    #[test]
+    fn a_stalled_large_request_releases_its_permit_when_its_connection_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let running = start(&paths, Duration::from_millis(300));
+        let mut held: Vec<_> = (0..MAX_LARGE_REQUESTS)
+            .map(|_| stalled_large(&running.socket))
+            .collect();
+
+        // The daemon ends each stalled connection when its I/O timeout expires, and
+        // that drops the connection's permit. Reading to end of stream observes the
+        // release exactly, instead of sleeping and hoping.
+        for stream in &mut held {
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut byte = [0; 1];
+            assert_eq!(
+                stream.read(&mut byte).unwrap(),
+                0,
+                "the daemon closes a stalled connection"
+            );
+        }
+
+        let reply = running.call(large_command());
+
+        assert!(
+            matches!(&reply, Ok(Reply::Error(_) | Reply::Projects(_))),
+            "{reply:?}"
+        );
+        assert!(
+            !matches!(&reply, Ok(Reply::Error(message)) if message.contains("busy")),
+            "a released permit must be granted, not refused: {reply:?}"
+        );
+        drop(held);
+        running.stop();
+    }
+
+    #[test]
+    fn a_completion_is_recorded_over_the_socket_and_reports_messaging_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let app = dir.path().join("app");
+        fs::create_dir(&app).unwrap();
+        let app = app.canonicalize().unwrap();
+        let running = start(&paths, IO_TIMEOUT);
+        running
+            .call(Command::Project(ProjectRequest::Add {
+                path: app.clone().into_os_string(),
+                name: None,
+            }))
+            .unwrap();
+
+        let reply = running.call(Command::Completion(Completion {
+            turn: CompletedTurn {
+                agent: "claude".to_owned(),
+                session_id: "n1".to_owned(),
+                start_dir: app.clone().into_os_string(),
+                current_dir: app.into_os_string(),
+            },
+            background_tasks: 0,
+            reply: ReplyText::Text {
+                text: "done".to_owned(),
+            },
+        }));
+
+        assert_eq!(
+            reply.unwrap(),
+            Reply::Completed(CompletionReport {
+                recorded: true,
+                notification: NotificationOutcome::Skipped(SkipReason::NotConfigured),
+            })
+        );
+        running.stop();
+    }
+
+    #[test]
+    fn a_capability_probe_is_answered_without_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        paths.create_data_dir().unwrap();
+        let running = start(&paths, IO_TIMEOUT);
+
+        let reply = running.call(Command::Capabilities);
+
+        assert_eq!(
+            reply.unwrap(),
+            Reply::Capabilities(ipc::Capabilities { completions: true })
+        );
+        running.stop();
+    }
+
     #[test]
     fn only_root_is_refused() {
         assert!(matches!(refuse_root(0), Err(DaemonError::Root)));
@@ -481,7 +989,7 @@ mod tests {
         // No XDG_RUNTIME_DIR, as under sudo: the root error must still win.
         let paths = Paths::resolve(|name| (name == "HOME").then(|| dir.path().into())).unwrap();
 
-        assert!(matches!(run_as(0, &paths), Err(DaemonError::Root)));
+        assert!(matches!(run_as(0, &paths, None), Err(DaemonError::Root)));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -521,7 +1029,10 @@ mod tests {
         let paths = paths_in(dir.path());
         let daemon = start(&paths, WAIT);
 
-        assert!(matches!(run(&paths), Err(DaemonError::AlreadyRunning)));
+        assert!(matches!(
+            run(&paths, None),
+            Err(DaemonError::AlreadyRunning)
+        ));
 
         assert!(daemon.call(Command::Status).is_ok());
         daemon.stop();
@@ -538,7 +1049,10 @@ mod tests {
         })
         .unwrap();
 
-        assert!(matches!(run(&second), Err(DaemonError::AlreadyRunning)));
+        assert!(matches!(
+            run(&second, None),
+            Err(DaemonError::AlreadyRunning)
+        ));
         daemon.stop();
     }
 
@@ -564,7 +1078,7 @@ mod tests {
         let socket = paths.socket_file().unwrap();
         fs::write(&socket, "precious").unwrap();
 
-        assert!(matches!(run(&paths), Err(DaemonError::NotASocket(_))));
+        assert!(matches!(run(&paths, None), Err(DaemonError::NotASocket(_))));
         assert_eq!(fs::read_to_string(socket).unwrap(), "precious");
     }
 
@@ -589,6 +1103,76 @@ mod tests {
             panic!("expected projects, got {listed:?}");
         };
         assert_eq!(projects[0].path, work.into_os_string());
+        daemon.stop();
+    }
+
+    #[test]
+    fn status_reports_the_preference_and_an_unconfigured_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let daemon = start(&paths, WAIT);
+
+        let Reply::Status(status) = daemon.call(Command::Status).unwrap() else {
+            panic!("expected a status reply");
+        };
+
+        assert_eq!(status.notifications, Some(true));
+        assert_eq!(
+            status.delivery,
+            Some(ipc::DeliveryStatus {
+                state: ipc::DeliveryState::Unconfigured,
+                queue: Some(ipc::QueueStatus {
+                    pending: 0,
+                    held: 0,
+                    failed: 0,
+                }),
+            })
+        );
+        daemon.stop();
+    }
+
+    #[test]
+    fn notification_preferences_are_changed_over_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let work = dir.path().canonicalize().unwrap().join("work");
+        fs::create_dir(&work).unwrap();
+        let daemon = start(&paths, WAIT);
+        daemon
+            .call(Command::Project(ProjectRequest::Add {
+                path: work.into(),
+                name: None,
+            }))
+            .unwrap();
+
+        let project = daemon.call(Command::SetProjectNotifications {
+            name: "work".to_owned(),
+            enabled: false,
+        });
+        assert!(matches!(
+            project,
+            Ok(Reply::ProjectNotifications(ref state))
+                if state.name == "work" && !state.enabled && state.global
+        ));
+        let info = daemon.call(Command::Project(ProjectRequest::Info {
+            name: "work".to_owned(),
+        }));
+        assert!(
+            matches!(&info, Ok(Reply::Projects(listed))
+                if listed[0].notifications == Some(false)),
+            "{info:?}"
+        );
+        let global = daemon.call(Command::SetNotifications { enabled: false });
+        assert!(matches!(
+            global,
+            Ok(Reply::Notifications { enabled: false })
+        ));
+        // A project that was never registered is refused, not created.
+        let missing = daemon.call(Command::SetProjectNotifications {
+            name: "nope".to_owned(),
+            enabled: true,
+        });
+        assert!(matches!(missing, Ok(Reply::Error(_))));
         daemon.stop();
     }
 

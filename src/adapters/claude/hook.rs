@@ -1,12 +1,17 @@
 //! The hook payload Detachd reads, reduced to the agent-neutral event.
 
-use std::ffi::OsString;
-use std::io::{self, Read};
+use std::{
+    ffi::OsString,
+    io::{self, Read},
+};
 
 use serde::Deserialize;
+use serde_json::Value;
 
-use crate::domain::AgentKind;
-use crate::ipc::CompletedTurn;
+use crate::{
+    domain::AgentKind,
+    ipc::{CompletedTurn, Completion, ReplyText},
+};
 
 /// Largest payload read. A `Stop` payload carries the whole final reply.
 const MAX_PAYLOAD: u64 = 8 * 1024 * 1024;
@@ -29,10 +34,16 @@ struct Event {
     hook_event_name: String,
 }
 
+/// The fields of a `Stop` payload. The newer fields are read as raw values, so
+/// that an unexpected type cannot stop the session from being recorded.
 #[derive(Deserialize)]
 struct Stop {
     session_id: String,
     cwd: String,
+    #[serde(default)]
+    last_assistant_message: Value,
+    #[serde(default)]
+    background_tasks: Value,
 }
 
 /// Reads one payload. `None` for events Detachd has no use for.
@@ -43,6 +54,15 @@ pub fn completed_turn(
     input: impl Read,
     project_dir: Option<OsString>,
 ) -> Result<Option<CompletedTurn>, PayloadError> {
+    Ok(stop_report(input, project_dir)?.map(|completion| completion.turn))
+}
+
+/// Reads a `Stop` payload as the completion it reports, with the reply text as
+/// the agent gave it. The reply is never read from the transcript.
+pub fn stop_report(
+    input: impl Read,
+    project_dir: Option<OsString>,
+) -> Result<Option<Completion>, PayloadError> {
     let mut payload = Vec::new();
     input.take(MAX_PAYLOAD + 1).read_to_end(&mut payload)?;
     if payload.len() as u64 > MAX_PAYLOAD {
@@ -56,12 +76,32 @@ pub fn completed_turn(
     let start_dir = project_dir
         .filter(|dir| !dir.is_empty())
         .ok_or(PayloadError::NoProjectDir)?;
-    Ok(Some(CompletedTurn {
-        agent: AgentKind::Claude.as_str().to_owned(),
-        session_id: stop.session_id,
-        start_dir,
-        current_dir: stop.cwd.into(),
+    Ok(Some(Completion {
+        turn: CompletedTurn {
+            agent: AgentKind::Claude.as_str().to_owned(),
+            session_id: stop.session_id,
+            start_dir,
+            current_dir: stop.cwd.into(),
+        },
+        background_tasks: background_count(&stop.background_tasks),
+        reply: reply_text(stop.last_assistant_message),
     }))
+}
+
+/// Only a string is reply text. Absent, null or any other type means no text.
+fn reply_text(message: Value) -> ReplyText {
+    match message {
+        Value::String(text) => ReplyText::Text { text },
+        _ => ReplyText::Absent,
+    }
+}
+
+/// The number of background tasks the agent reports. Their descriptions are
+/// never read.
+fn background_count(tasks: &Value) -> u32 {
+    tasks
+        .as_array()
+        .map_or(0, |tasks| u32::try_from(tasks.len()).unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]
@@ -114,6 +154,47 @@ mod tests {
                 "{payload}"
             );
         }
+    }
+
+    #[test]
+    fn the_reply_text_and_background_tasks_are_read_when_present() {
+        let payload = r#"{"hook_event_name":"Stop","session_id":"s","cwd":"/w",
+            "last_assistant_message":"Done.","background_tasks":[{"id":"a"},{"id":"b"}]}"#;
+
+        let report = stop_report(payload.as_bytes(), Some("/w".into()))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            report.reply,
+            ReplyText::Text {
+                text: "Done.".to_owned()
+            }
+        );
+        assert_eq!(report.background_tasks, 2);
+    }
+
+    #[test]
+    fn a_missing_or_odd_reply_is_absent_and_never_breaks_the_session() {
+        for message in ["null", "42", r#"["x"]"#, "{}"] {
+            let payload = format!(
+                r#"{{"hook_event_name":"Stop","session_id":"s","cwd":"/w",
+                    "last_assistant_message":{message},"background_tasks":"many"}}"#
+            );
+
+            let report = stop_report(payload.as_bytes(), Some("/w".into()))
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(report.reply, ReplyText::Absent, "{message}");
+            assert_eq!(report.background_tasks, 0, "{message}");
+            assert_eq!(report.turn.session_id, "s");
+        }
+        let missing = r#"{"hook_event_name":"Stop","session_id":"s","cwd":"/w"}"#;
+        let report = stop_report(missing.as_bytes(), Some("/w".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.reply, ReplyText::Absent);
     }
 
     #[test]

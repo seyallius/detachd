@@ -27,6 +27,7 @@ Do not redesign the product or work ahead of the current milestone. Resolve unkn
 
 - Stable toolchain, latest edition. MSRV is not selected; do not raise requirements casually.
 - `cargo fmt` defaults and `clippy` defaults; no custom `rustfmt.toml`/`clippy.toml` without a concrete reason. Fix warnings, do not `#[allow]` without a one-line justification.
+- Imports that share a root are grouped into one nested `use` tree, for example `use std::{io::{self, Write}, path::{Path, PathBuf}};`. Keep `#[cfg]` attributes, aliases, glob imports and differing visibility on their own lines, and do not merge across blank-line groups or unrelated scopes. This is manual: stable rustfmt does not merge imports, and nightly-only import settings are not used.
 - Library code: typed errors with `thiserror`, propagate with `?`, add context at boundaries. `anyhow` only in `main`/top-level reporting. No `unwrap`/`expect`/`panic!` outside tests, except for proven invariants with an explanatory message.
 - No `unsafe` unless unavoidable, isolated and documented with a `// SAFETY:` comment.
 - Parse, don't validate: use newtypes and enums to make invalid states unrepresentable (IDs, canonical paths, states). Prefer `&str`/`&Path`/slices in parameters; avoid needless clones and `Arc<Mutex<_>>`.
@@ -62,10 +63,10 @@ Once `Cargo.toml` exists, a change is done only when these pass (state which you
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
+cargo nextest run --all-features
 ```
 
-Run the tests as a non-root user: the daemon refuses root, so its tests fail there.
+Prefer `cargo nextest run --all-features` for tests. Fall back to `cargo test --all-features` when Nextest fails to run or does not cover what is required, such as doctests, and say which runner was used. Run the tests as a non-root user: the daemon refuses root, so its tests fail there.
 
 - Search with `rg`, not `grep -r`.
 - Read the real code before editing; keep roadmap checkboxes and docs in sync with verified reality.

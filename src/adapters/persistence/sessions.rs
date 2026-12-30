@@ -1,9 +1,11 @@
 //! Storage of agent sessions.
 
-use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::{
+    ffi::OsString,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+};
 
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{Connection, params};
 
 use super::{Database, StoreError};
 use crate::domain::{
@@ -23,27 +25,16 @@ impl Database {
     /// Records `session`. A session already known by its agent and native id
     /// keeps its internal id and moves to the given project and directory.
     /// Returns true if it was new.
+    #[cfg(test)]
     pub(crate) fn record_session(&mut self, session: &Session) -> Result<bool, StoreError> {
+        use rusqlite::TransactionBehavior;
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id: String = tx.query_row(
-            "INSERT INTO sessions (id, project_id, agent, native_session_id, working_dir) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT (agent, native_session_id) DO UPDATE \
-             SET project_id = excluded.project_id, working_dir = excluded.working_dir \
-             RETURNING id",
-            params![
-                session.id.to_string(),
-                session.project_id.to_string(),
-                session.native.agent.as_str(),
-                session.native.id.as_str(),
-                session.working_dir.as_path().as_os_str().as_bytes()
-            ],
-            |row| row.get(0),
-        )?;
+        let (_, new) = upsert_session(&tx, session)?;
         tx.commit()?;
-        Ok(id == session.id.to_string())
+        Ok(new)
     }
 
     /// The `limit` most recently discovered sessions, newest first, and how
@@ -90,6 +81,36 @@ impl Database {
     }
 }
 
+/// Records `session` inside the caller's transaction. A session already known by
+/// its agent and native id keeps its stored id and moves to the given project and
+/// directory. Returns the id the session is stored under, and whether it is new.
+///
+/// The stored id is what later rows must refer to: a fresh id for a known session
+/// has no row behind it.
+pub(crate) fn upsert_session(
+    conn: &Connection,
+    session: &Session,
+) -> Result<(SessionId, bool), StoreError> {
+    let stored: String = conn.query_row(
+        "INSERT INTO sessions (id, project_id, agent, native_session_id, working_dir) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (agent, native_session_id) DO UPDATE \
+         SET project_id = excluded.project_id, working_dir = excluded.working_dir \
+         RETURNING id",
+        params![
+            session.id.to_string(),
+            session.project_id.to_string(),
+            session.native.agent.as_str(),
+            session.native.id.as_str(),
+            session.working_dir.as_path().as_os_str().as_bytes()
+        ],
+        |row| row.get(0),
+    )?;
+    let stored: SessionId = stored.parse().map_err(StoreError::Corrupt)?;
+    let new = stored == session.id;
+    Ok((stored, new))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +155,20 @@ mod tests {
         assert_eq!(stored[0].id, first.id);
         assert_eq!(stored[0].working_dir, again.working_dir);
         assert_eq!(stored[0].project, project.name);
+    }
+
+    #[test]
+    fn a_known_session_reports_the_id_it_is_stored_under() {
+        let (_dir, mut database, project) = database();
+        let first = session(&project, "n1", "/w/app");
+        let again = session(&project, "n1", "/w/app/sub");
+
+        let (stored, new) = database.immediate(|tx| upsert_session(tx, &first)).unwrap();
+        assert_eq!((stored, new), (first.id, true));
+
+        // A fresh random id must not be what a later notification refers to.
+        let (stored, new) = database.immediate(|tx| upsert_session(tx, &again)).unwrap();
+        assert_eq!((stored, new), (first.id, false));
     }
 
     #[test]

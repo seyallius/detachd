@@ -63,7 +63,7 @@ Implemented in Milestone 3:
 - Project directories are checked on Tokio's blocking pool, never on the database thread, at most 16 at a time and with a 2 s wait per round. A check cannot be cancelled: after the wait the request carries on (the project reads as unavailable, or `add` and `which` fail having changed nothing) while the thread stays busy until the kernel returns. Sixteen stuck checks, from repeated requests or one `list` with that many projects on a dead mount, use up the limit: until it answers, healthy projects can read as unavailable and `add` and `which` fail even for healthy directories. Database work is unaffected.
 - The daemon leaves its runtime without waiting for such checks. This does not make shutdown bounded: the database thread is still joined without a limit, and a thread in uninterruptible kernel I/O can delay process exit.
 - A directory is owned by its deepest registered ancestor, matched by path component. A disabled owner does not fall back to an enabled parent.
-- The IPC additions are the `project`, `turn_completed` and `sessions` requests with their replies; the protocol version is unchanged. A reply that exceeds one frame is reported as an error.
+- The Milestone 3 IPC additions are the `project`, `turn_completed` and `sessions` requests with their replies. Milestone 4 adds `completion`, `capabilities` and the notification preference requests, and extends `status`. The changes are additive, so the protocol version is unchanged. The delivery state's `connecting` form gained an optional `reason`, which older readers ignore. A reply that exceeds one frame is reported as an error.
 - `detachd hook claude` turns a `Stop` payload into an agent-neutral completed turn; only `adapters/claude/` knows Claude's shapes. The daemon authorizes the session's starting directory, ignores it while the agent is in a disabled project, and records it in one database job. Details and evidence: [Claude Code integration](claude-code.md).
 
 Implemented in Milestone 2:
@@ -72,6 +72,13 @@ Implemented in Milestone 2:
 - The socket is `$XDG_RUNTIME_DIR/detachd/daemon.sock` (directory `0700`, socket `0600`); `XDG_RUNTIME_DIR` is required, with no fallback; it must already be a directory owned by the user, and is never created. A dead socket is replaced; anything else at that path is left alone. Peers must have the daemon's UID.
 - One request and one response per connection, each a big-endian `u32` length plus at most 64 KiB of JSON carrying a protocol version. Requests were `status` and `stop` (Milestone 3 adds those listed above). At most 32 connections, each bounded to 5 s.
 - SIGTERM, SIGINT or a `stop` request stops accepting, drains connections for up to 5 s, then removes the socket. The CLI client is synchronous.
+
+Implemented in Milestone 4:
+
+- A request may be larger than a reply: up to 4 MiB of JSON (`MAX_REQUEST_FRAME`), while replies stay at 64 KiB. JSON escaping of reply text counts toward the limit. A reply too large to send is replaced by its size and a notice, never truncated.
+- At most two large requests are read at once. Each takes a permit before its body is read and holds it until its reply is composed. A permit that is not free within 1 s gets a busy reply, and the body is drained so the client sees the reply. A stalled body holds its permit only until its connection times out. The permit wait and the header read share the connection's 5 s I/O budget, so the 1 s wait must end inside it (a compile-time check enforces this). A busy reply is therefore not guaranteed: a client that sends its header slowly, or stalls, may be cut off before any reply.
+- Memory ceiling (an estimate, not measured): two permits, each with a 4 MiB raw frame, 4 MiB of decoded text and 2 MiB of composed Markdown, about 20 MiB, plus up to 32 small connections of 64 KiB, about 2 MiB.
+- Completion flow: the hook sends the reply text and the background-task count. The daemon authorizes the session, upserts it, checks preferences and enqueues the notification in one database transaction, with its destination bound from the validated settings and the token's bot id, without network access. Expected refusals commit the session. A hook talking to an older daemon falls back to the record-only `turn_completed`.
 - `detachd service install|remove` manages `$XDG_CONFIG_HOME/systemd/user/detachd.service`, pinning the installing shell's XDG config and data directories. Only a unit carrying Detachd's marker is replaced or removed. `start` and `restart` confirm readiness over IPC; `stop` also stops a foreground daemon. Lingering is explained, never changed.
 - The daemon refuses to run with effective UID 0, before touching anything, and so do `service install`, `start` and `restart`. The root check does not block `status`, `stop` or `service remove`, though `status` and `stop` still need a runtime directory owned by the caller. There is no override.
 
@@ -110,9 +117,11 @@ Neither `AgentAdapter` nor `ServiceManager` is a trait yet. `adapters/claude/` i
 |---|---|
 | SQLite | Projects, sessions, message mappings, execution queues/status, delivery records, polling offsets, mutable preferences. |
 | TOML | Application settings, integration configuration and operational defaults. |
-| Protected credentials | Messaging tokens and other secrets; exact storage mechanism pending. |
+| Protected credentials | Messaging bot token in `$XDG_CONFIG_HOME/detachd/telegram.token`, owner-only (see below); other secrets pending. |
 
 Use rusqlite with a dedicated blocking database worker, WAL mode and transactions. No large connection pool. Version schema through migrations. Proposed transaction boundaries: persist incoming update identity, prompt, mapping and applicable polling progress together; persist execution outcome and pending delivery together. A durable delivery queue separates external messaging failure from agent execution. External send success followed by a crash may still cause duplicate delivery; do not claim exactly-once semantics. Retain enough state to diagnose uncertainty. Define retention, migration rollback and backup policy during implementation.
+
+The Telegram bot token is read from `telegram.token` beside the configuration. The file must be a regular file owned by the user, with no group or other access, and is opened without following links. Its contents never appear in errors, and `Debug` output is redacted. `detachd notify test` uses it to verify the bot and send one test message. The daemon does not send messages yet.
 
 Implemented so far (Milestone 1):
 
@@ -121,6 +130,14 @@ Implemented so far (Milestone 1):
 - Migration `0001` creates the four ER entities and enforces identity invariants in the schema: native session ids unique per agent, one session per `(provider instance, conversation, message)`, at most one `running` execution per session, FIFO `sequence`, case-insensitive unique project names, `RESTRICT` foreign keys, and paths stored as `BLOB` so non-UTF-8 paths are preserved. Removal of projects with sessions was left to Milestone 3 (below).
 - Connections enable WAL (verified after setting it), foreign keys and a busy timeout; `synchronous` keeps SQLite's default (`FULL`) so a committed acceptance survives power loss.
 - The daemon opens and migrates the database before serving. Since Milestone 3 it then hands it to one dedicated thread that runs queued database jobs in order, and nothing that touches project directories. Removing a project that has sessions is refused; disabling it remains available.
+- The outbox (migration 0002) is the durable notification queue. One sender per daemon delivers to one bound destination (provider instance and conversation), strictly first-in first-out. Its head-of-line blocking is accepted for v1: a head waiting on a retry holds back the notifications behind it. Destinations are bound at enqueue and never rebound; rows for another destination stay queued and are reported as held.
+- Each attempt is claimed in one transaction, sent outside the database, and its outcome is settled in one transaction with the message mapping and any delivered part. A settlement is idempotent per attempt number, so a failed commit is retried with the same outcome and never re-sends. A restart returns in-flight rows to the queue as possibly ambiguous, and only under the instance locks, never in `Database::open`.
+- Duplicate-delivery window: a send that completes but is not recorded before a crash is sent again on restart. An ambiguous transport outcome is retried and may also reach the owner twice. This is at-least-once delivery, not exactly-once.
+- Admission (queue policy, not provider limits): 2 MiB of canonical Markdown per notification, 500 non-terminal notifications and 16 MiB pending globally, counting rows for all destinations. Refusals change nothing else. Canonical content is cleared after delivery. Failed content is kept within a 16 MiB budget, oldest evicted first; metadata, delivered parts and mappings are kept. Retention of metadata and long-term database maintenance are future work.
+- Disabling a project discards its remaining notifications; an in-flight row is marked discarded at once, and the outcome of a send already under way is still recorded when it arrives.
+- Notification preferences (migration 0003): one global flag and one flag per project, both enabled by default. They are independent of execution authorization. Turning one off discards the waiting rows it covers, for all destinations, in the same transaction. Turning it back on resurrects nothing, and delivered parts and mappings are kept. The global flag overrides a project's.
+- Each row stores the project that authorized it (`outbox.project_id`), backfilled by the migration and required by a trigger. Cancellation follows that stored project, so a session that moved to another project cannot cancel notifications another project authorized.
+- Status reads the sender's published state, which never waits on the sender. The queue counts and the global flag are read in database jobs bounded to 1 s each. A database that does not answer leaves the daemon and sender lines in status, with the queue marked unavailable. Waiting rows count as pending only for a connected destination. Otherwise they count as held. While connecting after a failed attempt, status shows that attempt's fixed reason, such as the bot being unreachable or the token belonging to another bot. It never shows a token, URL, bot or chat id, or provider reply text; those stay in the daemon log.
 
 ## 7. Project layout
 
@@ -156,9 +173,11 @@ Illustrative layout; create modules when needed, not empty scaffolding. Follow e
 |---|---|
 | clap | CLI parsing |
 | tokio, tokio-util | Runtime, IPC, subprocesses, cancellation |
-| reqwest | HTTP APIs |
+| reqwest | HTTP APIs; Telegram client with Rustls and no default features |
 | serde, serde_json | Serialization, agent events and IPC |
 | toml | Configuration |
+| url | Messaging API address validation and normalization |
+| libc | Open flags for the bot token file (`O_NOFOLLOW`, `O_NONBLOCK`) |
 | rusqlite | Embedded persistence |
 | pulldown-cmark | Markdown parsing |
 | tracing, tracing-subscriber | Structured logs |

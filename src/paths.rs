@@ -1,10 +1,12 @@
 //! Linux XDG base-directory resolution for Detachd's files.
 
-use std::ffi::OsString;
-use std::fs::{self, DirBuilder, Permissions};
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsString,
+    fs::{self, DirBuilder, Permissions},
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
 const APP_DIR: &str = "detachd";
 
@@ -72,6 +74,11 @@ impl Paths {
     /// The optional TOML configuration file.
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
+    }
+
+    /// The Telegram bot token, a secret kept apart from the configuration.
+    pub fn telegram_token_file(&self) -> PathBuf {
+        self.config_dir.join("telegram.token")
     }
 
     /// The XDG configuration base directory (the parent of Detachd's own).
