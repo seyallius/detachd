@@ -421,8 +421,19 @@ class Lab:
         text = self.settings.read_text()
         check("the existing hook is preserved and Detachd's added once",
               "observer.py" in text and text.count("# detachd-managed") == 1, text)
+        # The hook embeds the path of the binary that installed it, and status reports the
+        # hook "out of date" to any other binary (settings.rs, HookState::Outdated). So
+        # each binary is checked against that contract. Nothing is reinstalled, so a
+        # mixed-binary run keeps the hook the other binary wrote.
+        own = self.run([self.hooks_bin, "status"]).stdout
+        check("status from the binary that installed the hook shows it installed",
+              "Hooks:    installed" in own, own)
         status = self.detach("status").stdout
-        check("status shows the hook installed", "Hooks:    installed" in status, status)
+        if Path(self.hooks_bin).resolve() == Path(self.detachd).resolve():
+            check("status shows the hook installed", "Hooks:    installed" in status, status)
+        else:
+            check("status from the other binary reports the hook out of date",
+                  "Hooks:    out of date" in status, status)
 
     def teardown_hooks(self):
         self.hooks("remove")
