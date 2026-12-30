@@ -99,6 +99,33 @@ stateDiagram-v2
 
 Execution state and notification delivery state are separate. Persist accepted prompts and their mapping atomically where applicable. Claim queued work without allowing two active managed executions for one session. After an uncertain crash do not automatically replay the running prompt. Proposed safety rule: hold subsequent work for that session until it is safe to resume; define reconciliation and owner controls during implementation. Cancellation is not rollback of agent side effects. Native CLI concurrency detection is unresolved: nothing locks a session, and the one activity signal found is not yet proven ([findings](claude-code.md#unresolved)). Settle it, and unattended permissions, before enabling remote execution.
 
+### 4.1 Milestone 5 remote execution design
+
+Approved design, recorded before implementation. Checkpoint 1 provides its persistence. Execution, containment and polling are implemented in later checkpoints.
+
+- **Permission profiles.** `read-only` (`Read`, `Glob`, `Grep`), `edit` (adds `Write` and `Edit`; the default) and `full` (adds `Bash`; explicit opt-in). Each run sets `--tools` as the ceiling, `--allowedTools` as the allow set, and `--permission-prompts none`. Permission bypass modes are never used. Normal Claude configuration, authentication, instructions, skills and existing deny rules are kept: no isolated configuration directory and no `--restricted` or `--bare`. Tool profiles are tool policy, not filesystem sandboxing.
+- **Serialization.** One managed execution per session, in FIFO order. Independent sessions run concurrently, including within one project.
+- **Native activity.** A remote run is held while an independent native instance owns its session, including an idle one. If activity cannot be determined, the run is held (fail closed). The startup race between a native start and the check is residual and documented.
+- **Project disabling.** Queued executions of the project are cancelled. Running work finishes. Solicited responses stay deliverable.
+- **Destination.** A response is bound to the destination of the prompt that caused it.
+- **Uncertainty.** An interrupted execution is marked `uncertain` and is never replayed. It blocks its session until the owner resolves it.
+- **Containment.** Each execution has its own process group, the daemon is a child subreaper, and descendants are tracked by identity. The systemd service cgroup adds whole-service containment. Foreground mode has weaker guarantees: a descendant that clears its environment can survive a daemon crash.
+- **Needs-you notifications** are deferred.
+- **Inbound polling.** Updates are read with offset 0. Each batch is durably accepted before it is confirmed with the highest id it contained plus one. Duplicates are recognised by provider instance and update id, and prompts by their scoped message identity. Update ids are not assumed to increase or be globally unique.
+
+Execution states (migration 0004; the domain enum in `domain/execution.rs`):
+
+```text
+queued → claimed → running → completed | failed | cancelled | uncertain
+queued → cancelled
+claimed → failed | cancelled | uncertain
+uncertain → completed | failed        (owner resolution only)
+```
+
+`claimed` records that a run has been reserved but its process identity is not yet known. A crash in that window makes the run uncertain. A row carries the child's pid, start time and boot id once it is running.
+
+Notifications have a kind. An `unsolicited` notification (a completed turn) is subject to the global and project flags and is discarded on mute or disable. A `solicited` response to a prompt is exempt from both and remains deliverable after its project is disabled. Admission limits apply to both.
+
 ## 5. Integration ports
 
 | Port | Responsibilities |

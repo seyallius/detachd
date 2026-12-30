@@ -69,6 +69,8 @@ Exit: authorized local Claude responses reach the owner's phone; muting works an
 
 ## Milestone 5 — Bidirectional messaging
 
+Checkpoint 1 (design and persistence) is in progress on `feat/milestone-5-bidirectional-messaging`. The design is recorded in [Architecture §4.1](ARCHITECTURE.md). None of the items below is verified yet, so none is checked.
+
 - [ ] Before enabling remote execution, settle native-session activity detection and unattended execution permissions.
 - [ ] Poll incoming updates with authentication and durable acceptance/deduplication.
 - [ ] Resolve replies to agent responses, user prompts and response chunks.
