@@ -357,13 +357,7 @@ fn settle_in(
     let changed = tx.execute(
         "UPDATE executions SET state = ?1, reason = ?2, finished_ms = ?3 \
          WHERE id = ?4 AND state = ?5",
-        params![
-            next.as_str(),
-            reason,
-            now_ms,
-            id.to_string(),
-            from.as_str()
-        ],
+        params![next.as_str(), reason, now_ms, id.to_string(), from.as_str()],
     )?;
     stale_unless(changed == 1)?;
 
@@ -572,7 +566,9 @@ mod tests {
     }
 
     fn count(db: &Database, sql: &str) -> i64 {
-        db.connection().query_row(sql, [], |row| row.get(0)).unwrap()
+        db.connection()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
     }
 
     #[test]
@@ -676,7 +672,10 @@ mod tests {
 
         assert!(matches!(settled.response, Ok(Some(_))));
         assert_eq!(
-            count(&db, "SELECT count(*) FROM outbox WHERE kind = 'solicited' AND state = 'queued'"),
+            count(
+                &db,
+                "SELECT count(*) FROM outbox WHERE kind = 'solicited' AND state = 'queued'"
+            ),
             1
         );
     }
@@ -729,7 +728,10 @@ mod tests {
             .settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
             .unwrap();
 
-        assert!(matches!(settled.response, Err(EnqueueError::QueueFull { .. })));
+        assert!(matches!(
+            settled.response,
+            Err(EnqueueError::QueueFull { .. })
+        ));
         assert_eq!(state_of(&db, &id), "completed");
         assert_eq!(db.pending_replies().unwrap(), vec![id]);
 
@@ -786,7 +788,10 @@ mod tests {
         assert!(db.request_cancel(&b).unwrap());
         assert_eq!(state_of(&db, &b), "claimed");
         assert_eq!(
-            count(&db, "SELECT count(*) FROM executions WHERE cancel_requested = 1"),
+            count(
+                &db,
+                "SELECT count(*) FROM executions WHERE cancel_requested = 1"
+            ),
             1
         );
     }
@@ -827,9 +832,13 @@ mod tests {
 
         assert_eq!(db.recover_interrupted(NOW).unwrap(), 1);
         assert_eq!(state_of(&db, &a), "uncertain");
-        assert_eq!(claim(&mut db, &session), ClaimOutcome::Held(Hold::Uncertain));
+        assert_eq!(
+            claim(&mut db, &session),
+            ClaimOutcome::Held(Hold::Uncertain)
+        );
 
-        db.resolve_uncertain(&a, Resolution::Completed, NOW).unwrap();
+        db.resolve_uncertain(&a, Resolution::Completed, NOW)
+            .unwrap();
         assert_eq!(state_of(&db, &a), "completed");
         assert_eq!(claimed_id(&mut db, &session), b);
     }

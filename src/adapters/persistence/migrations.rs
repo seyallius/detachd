@@ -190,7 +190,9 @@ mod tests {
         migrate(&mut conn).unwrap();
 
         let kind: String = conn
-            .query_row("SELECT kind FROM outbox WHERE id = 'o'", [], |row| row.get(0))
+            .query_row("SELECT kind FROM outbox WHERE id = 'o'", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(kind, "unsolicited");
         assert_eq!(schema_version(&conn).unwrap(), latest());
@@ -216,7 +218,11 @@ mod tests {
             Err(DatabaseError::Migration { version: 4, .. })
         ));
         assert_eq!(schema_version(&conn).unwrap(), 3);
-        assert!(!table_names(&conn).iter().any(|name| name == "inbound_updates"));
+        assert!(
+            !table_names(&conn)
+                .iter()
+                .any(|name| name == "inbound_updates")
+        );
     }
 
     #[test]

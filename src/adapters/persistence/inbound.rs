@@ -105,7 +105,15 @@ impl Database {
         now_ms: i64,
     ) -> Result<(), ExecutionError> {
         self.immediate(|tx| -> Result<(), ExecutionError> {
-            insert_update(tx, instance, update_id, skip.as_str(), Some(reason), None, now_ms)?;
+            insert_update(
+                tx,
+                instance,
+                update_id,
+                skip.as_str(),
+                Some(reason),
+                None,
+                now_ms,
+            )?;
             Ok(())
         })
     }
@@ -157,13 +165,12 @@ fn accept_in(
         Some((_, 0)) => Some(Refusal::ProjectDisabled),
         Some(_) => None,
     };
-    let mapped: bool = tx
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM message_mappings \
+    let mapped: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM message_mappings \
              WHERE provider_instance = ?1 AND conversation_id = ?2 AND message_id = ?3)",
-            params![instance, conversation, message],
-            |row| row.get(0),
-        )?;
+        params![instance, conversation, message],
+        |row| row.get(0),
+    )?;
     let refusal = refusal.or(mapped.then_some(Refusal::MessageAlreadyMapped));
     if let Some(refusal) = refusal {
         insert_update(
@@ -231,7 +238,14 @@ fn insert_update(
         "INSERT INTO inbound_updates \
          (provider_instance, update_id, disposition, reason, execution_id, received_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![instance.as_str(), update_id, disposition, reason, execution, now_ms],
+        params![
+            instance.as_str(),
+            update_id,
+            disposition,
+            reason,
+            execution,
+            now_ms
+        ],
     )?;
     Ok(())
 }
@@ -296,7 +310,9 @@ mod tests {
     }
 
     fn count(db: &Database, sql: &str) -> i64 {
-        db.connection().query_row(sql, [], |row| row.get(0)).unwrap()
+        db.connection()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
     }
 
     fn update_row(db: &Database, update: i64) -> (String, Option<String>, Option<String>) {
@@ -317,9 +333,18 @@ mod tests {
         let outcome = accept(&mut db, 1, "telegram:a#1", "m1", &session).unwrap();
 
         assert!(matches!(outcome, Accepted::Queued(_)));
-        assert_eq!(count(&db, "SELECT count(*) FROM executions WHERE state = 'queued'"), 1);
         assert_eq!(
-            count(&db, "SELECT count(*) FROM message_mappings WHERE message_id = 'm1'"),
+            count(
+                &db,
+                "SELECT count(*) FROM executions WHERE state = 'queued'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM message_mappings WHERE message_id = 'm1'"
+            ),
             1
         );
         let (disposition, reason, execution) = update_row(&db, 1);
@@ -369,7 +394,8 @@ mod tests {
     fn a_reused_update_id_after_an_examined_update_does_not_discard_a_new_prompt() {
         let (_dir, mut db, _, session) = database();
         let instance = ProviderInstanceId::new("telegram:test#1").unwrap();
-        db.record_update(&instance, 9, Skip::Ignored, "edited_message", NOW).unwrap();
+        db.record_update(&instance, 9, Skip::Ignored, "edited_message", NOW)
+            .unwrap();
 
         let next = accept(&mut db, 9, "telegram:test#1", "m3", &session).unwrap();
 
@@ -412,9 +438,7 @@ mod tests {
         assert_eq!(
             count(
                 &db,
-                &format!(
-                    "SELECT count(*) FROM message_mappings WHERE session_id = '{other}'"
-                )
+                &format!("SELECT count(*) FROM message_mappings WHERE session_id = '{other}'")
             ),
             1
         );
@@ -455,7 +479,14 @@ mod tests {
         db.record_update(&instance, 7, Skip::Ignored, "edited_message", NOW)
             .unwrap();
 
-        assert_eq!(update_row(&db, 7), ("ignored".to_owned(), Some("edited_message".to_owned()), None));
+        assert_eq!(
+            update_row(&db, 7),
+            (
+                "ignored".to_owned(),
+                Some("edited_message".to_owned()),
+                None
+            )
+        );
         assert_eq!(count(&db, "SELECT count(*) FROM executions"), 0);
     }
 
