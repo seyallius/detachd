@@ -24,6 +24,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 3,
         sql: include_str!("../../../migrations/0003_notification_preferences.sql"),
     },
+    Migration {
+        version: 4,
+        sql: include_str!("../../../migrations/0004_remote_execution.sql"),
+    },
 ];
 
 /// Brings the database up to the latest schema.
@@ -100,6 +104,7 @@ mod tests {
         let expected = [
             "delivered_parts",
             "executions",
+            "inbound_updates",
             "message_mappings",
             "notification_settings",
             "outbox",
@@ -158,6 +163,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(muted_by_default, 1);
+    }
+
+    #[test]
+    fn upgrading_marks_existing_notifications_unsolicited() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, &MIGRATIONS[..3]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, path) VALUES ('p', 'demo', x'2f61');
+             INSERT INTO sessions (id, project_id, agent, native_session_id, working_dir)
+                 VALUES ('s', 'p', 'claude', 'n', x'2f61');
+             INSERT INTO outbox (id, session_id, project_id, provider_instance,
+                                 conversation_id, bytes, content, created_ms)
+                 VALUES ('o', 's', 'p', 'i', 'c', 1, 'x', 0);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let kind: String = conn
+            .query_row("SELECT kind FROM outbox WHERE id = 'o'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kind, "unsolicited");
+        assert_eq!(schema_version(&conn).unwrap(), latest());
+    }
+
+    #[test]
+    fn refuses_an_executions_table_that_holds_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, &MIGRATIONS[..3]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, path) VALUES ('p', 'demo', x'2f61');
+             INSERT INTO sessions (id, project_id, agent, native_session_id, working_dir)
+                 VALUES ('s', 'p', 'claude', 'n', x'2f61');
+             INSERT INTO executions (id, session_id, prompt, state)
+                 VALUES ('e', 's', 'hello', 'queued');",
+        )
+        .unwrap();
+
+        let result = migrate(&mut conn);
+
+        assert!(matches!(
+            result,
+            Err(DatabaseError::Migration { version: 4, .. })
+        ));
+        assert_eq!(schema_version(&conn).unwrap(), 3);
+        assert!(!table_names(&conn).iter().any(|name| name == "inbound_updates"));
     }
 
     #[test]
