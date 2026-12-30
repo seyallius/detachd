@@ -48,17 +48,39 @@ fn insert_session(
     (id, result)
 }
 
+/// Inserts an execution that satisfies migration 0004: its project comes from the
+/// session, its prompt message is unique, and a running row carries process identity
+/// while a finished row carries its finish time.
 fn insert_execution(
     conn: &Connection,
     session: SessionId,
     prompt: &str,
     state: &str,
 ) -> rusqlite::Result<usize> {
-    let id = ExecutionId::random().to_string();
-    let session = session.to_string();
+    let running = state == "running";
+    let finished = matches!(state, "completed" | "failed" | "cancelled" | "uncertain");
+    let pid = running.then_some(4242_i64);
+    let start_ticks = running.then_some(1_i64);
+    let boot_id = running.then_some("boot");
+    let finished_ms = finished.then_some(1_i64);
     conn.execute(
-        "INSERT INTO executions (id, session_id, prompt, state) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![id, session, prompt, state],
+        "INSERT INTO executions (id, session_id, project_id, provider_instance, \
+         conversation_id, prompt_message_id, prompt, nonce, state, child_pid, \
+         child_start_ticks, boot_id, created_ms, finished_ms) \
+         VALUES (?1, ?2, (SELECT project_id FROM sessions WHERE id = ?2), 'tg', '100', \
+                 ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
+        rusqlite::params![
+            ExecutionId::random().to_string(),
+            session.to_string(),
+            ExecutionId::random().to_string(),
+            prompt,
+            ExecutionId::random().to_string(),
+            state,
+            pid,
+            start_ticks,
+            boot_id,
+            finished_ms,
+        ],
     )
 }
 
@@ -181,18 +203,25 @@ fn every_domain_execution_state_is_storable_and_others_are_not() {
 }
 
 #[test]
-fn a_session_never_has_two_running_executions() {
-    let (_dir, db) = open();
-    let conn = db.connection();
-    let busy = session_fixture(conn, "busy", "n1");
-    let other = session_fixture(conn, "other", "n2");
+fn a_session_never_has_two_active_executions() {
+    // Claimed, running and uncertain all count as active. Any one of them excludes
+    // every other active state in its session, but not the queue or other sessions.
+    for active in ["claimed", "running", "uncertain"] {
+        let (_dir, db) = open();
+        let conn = db.connection();
+        let busy = session_fixture(conn, "busy", "n1");
+        let other = session_fixture(conn, "other", "n2");
 
-    insert_execution(conn, busy, "a", "running").unwrap();
+        insert_execution(conn, busy, "a", active).unwrap();
 
-    let second_running = insert_execution(conn, busy, "b", "running");
-    assert!(violates_constraint(second_running));
-    insert_execution(conn, busy, "c", "queued").unwrap();
-    insert_execution(conn, other, "d", "running").unwrap();
+        for next in ["claimed", "running", "uncertain"] {
+            let second = insert_execution(conn, busy, "b", next);
+            assert!(violates_constraint(second), "{active} then {next}");
+        }
+        insert_execution(conn, busy, "c", "queued").unwrap();
+        insert_execution(conn, busy, "d", "completed").unwrap();
+        insert_execution(conn, other, "e", active).unwrap();
+    }
 }
 
 #[test]
