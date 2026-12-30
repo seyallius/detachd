@@ -126,6 +126,15 @@ uncertain → completed | failed        (owner resolution only)
 
 Notifications have a kind. An `unsolicited` notification (a completed turn) is subject to the global and project flags and is discarded on mute or disable. A `solicited` response to a prompt is exempt from both and remains deliverable after its project is disabled. Admission limits apply to both.
 
+Checkpoint 1 notes (persistence as implemented):
+
+- Migration 0004 drops the never-written `executions` table and recreates it. A table that holds rows stops the migration, since those rows cannot be given origin data.
+- Persistence operations exist but no daemon path calls them yet. Their modules are marked `allow(dead_code)` until checkpoints 2 and 3 wire them.
+- A reply the queue refuses is reported to the caller. The execution outcome is still recorded, so a refused reply does not change the run's state.
+- Resolving an uncertain run queues no response, because the owner's decision is not an observed outcome.
+- Creating a session for a new prompt is not implemented yet. It is a checkpoint 2 operation.
+- Nothing in this checkpoint is verified by a built binary. The owner runs build, clippy and tests locally.
+
 ## 5. Integration ports
 
 | Port | Responsibilities |
