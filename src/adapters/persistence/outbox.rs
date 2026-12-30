@@ -539,11 +539,13 @@ pub(crate) fn enqueue_in(
     Ok(id)
 }
 
-/// The shared part of every discard: notifications that are waiting or in flight
-/// become discarded, and their content is cleared. A notification in flight still
-/// has its outcome recorded when it arrives. Delivered parts and mappings are kept.
+/// The shared part of every discard: unsolicited notifications that are waiting or
+/// in flight become discarded, and their content is cleared. A notification in
+/// flight still has its outcome recorded when it arrives. Delivered parts and
+/// mappings are kept. Solicited responses are never matched: they answer a prompt
+/// the owner sent, so muting and disabling do not discard them.
 const DISCARD: &str = "UPDATE outbox SET state = 'discarded', content = NULL \
-                       WHERE state IN ('queued', 'sending')";
+                       WHERE state IN ('queued', 'sending') AND kind = 'unsolicited'";
 
 /// Discards the remaining notifications of a project, inside the caller's
 /// transaction.
@@ -559,9 +561,8 @@ pub(crate) fn discard_for_project(
     )
 }
 
-/// Discards every remaining notification, for every destination. Used when
-/// notifications are muted globally. Every queued row is unsolicited until remote
-/// replies are queued.
+/// Discards every remaining unsolicited notification, for every destination. Used
+/// when notifications are muted globally. Solicited responses are kept.
 pub(crate) fn discard_all(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute(DISCARD, [])
 }
@@ -1434,6 +1435,42 @@ mod tests {
         );
         assert_eq!(count(&db, "SELECT count(*) FROM delivered_parts"), 1);
         assert_eq!(count(&db, "SELECT count(*) FROM message_mappings"), 1);
+    }
+
+    #[test]
+    fn muting_and_disabling_discard_unsolicited_rows_and_keep_solicited_ones() {
+        let (_dir, mut db, project, session) = database();
+        let to = instance("telegram:a#1");
+        queue(&mut db, &session, &to, "unsolicited");
+        db.connection()
+            .execute(
+                "INSERT INTO outbox (id, session_id, project_id, provider_instance, \
+                 conversation_id, bytes, content, created_ms, kind) \
+                 VALUES ('reply', ?1, ?2, 'telegram:a#1', '42', 5, 'reply', ?3, 'solicited')",
+                params![session.to_string(), project.to_string(), NOW],
+            )
+            .unwrap();
+
+        let tx = db.conn.transaction().unwrap();
+        let disabled = discard_for_project(&tx, &project).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(disabled, 1);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM outbox WHERE id = 'reply' AND state = 'queued'"
+            ),
+            1
+        );
+
+        let tx = db.conn.transaction().unwrap();
+        let muted = discard_all(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(muted, 0);
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox WHERE state = 'queued'"),
+            1
+        );
     }
 
     #[test]
