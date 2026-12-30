@@ -588,6 +588,26 @@ mod tests {
     }
 
     #[test]
+    fn a_muted_destination_still_receives_the_reply_to_a_prompt() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+        db.set_notifications_enabled(false).unwrap();
+
+        let reply = Markdown::new("still here").unwrap();
+        let settled = db
+            .settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+
+        assert!(matches!(settled.response, Ok(Some(_))));
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox WHERE kind = 'solicited' AND state = 'queued'"),
+            1
+        );
+    }
+
+    #[test]
     fn a_refused_reply_is_reported_and_the_outcome_is_still_recorded() {
         let (_dir, mut db, _, session) = database();
         let id = accept(&mut db, &session, "m1", 1);
