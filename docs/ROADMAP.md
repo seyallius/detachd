@@ -39,11 +39,31 @@ Verified against the real Claude Code with a mock model API, not the Anthropic A
 - [x] Implement Markdown rendering and lossless chunking.
 - [x] Persist message associations for every delivered chunk.
 - [x] Implement global and per-project notification controls.
-- [ ] Validate provider limits and conversation structure.
+- [ ] Validate provider limits and conversation structure. Open: official rich-message limits are not independently verified (see outstanding verification).
 
-Verified on the official Telegram Bot API and Rasagram: [Telegram compatibility](telegram.md).
+Milestone 4 is complete. The owner approved closing it before official Telegram was reachable, so the outstanding verification below is retained, not waived. Closing it does not claim that Rasagram behaves identically to the official Bot API.
 
-Checkpoint 5 (durable outbox, migration 0002) is verified by build, rustfmt, `clippy -D warnings` and 350 Nextest tests run as a non-root user. Mock-provider integration covers, through the real daemon wiring against a loopback mock Telegram API: startup with a dummy token, session-bound delivery with its mapping and progress recorded together, recovery from a transient failure, restart without resending what was sent, a changed destination holding its rows until reverted, and clean shutdown with pending or in-flight delivery. Not yet verified: real-provider end-to-end delivery through the queue to Telegram or Rasagram. Checkpoint 6 (notification controls and the Claude completion path) is verified at commit 73935b7 by build, rustfmt, `clippy -D warnings` and 401 Nextest tests run as a non-root user. It covers global and per-project preferences with muting that discards pending rows, the hook's completion path over the daemon, sender health in status, and end-to-end tests against the loopback mock Telegram API. The buffering decision is recorded: no offline spool, with the hook reporting lost completions visibly ([Claude Code integration](claude-code.md), Lost events). Still unverified: real Claude Code Stop hooks producing notifications end to end, real-provider delivery of completions to Telegram or Rasagram, and older-daemon compatibility against a build from before checkpoint 6. Checkpoint 7 (final milestone 4 verification) remains; the milestone's provider-limits item stays unchecked until then.
+Verified on the official Telegram Bot API (direct delivery and all four formatting modes, checkpoint 4) and on Rasagram (end to end, checkpoint 7): [Telegram compatibility](telegram.md).
+
+Exit criteria: responses reach the owner's phone (Rasagram end to end at checkpoint 7; official direct delivery at checkpoint 4, with the official completion retest outstanding); muting and routing metadata across restart are covered by the mock-provider tests and the automated harness.
+
+Checkpoint 5 (durable outbox, migration 0002) is verified by build, rustfmt, `clippy -D warnings` and 350 Nextest tests run as a non-root user. Mock-provider integration covers, through the real daemon wiring against a loopback mock Telegram API: startup with a dummy token, session-bound delivery with its mapping and progress recorded together, recovery from a transient failure, restart without resending what was sent, a changed destination holding its rows until reverted, and clean shutdown with pending or in-flight delivery. Not yet verified: real-provider end-to-end delivery through the queue to Telegram or Rasagram. Checkpoint 6 (notification controls and the Claude completion path) is verified at commit 73935b7 by build, rustfmt, `clippy -D warnings` and 401 Nextest tests run as a non-root user. It covers global and per-project preferences with muting that discards pending rows, the hook's completion path over the daemon, sender health in status, and end-to-end tests against the loopback mock Telegram API. The buffering decision is recorded: no offline spool, with the hook reporting lost completions visibly ([Claude Code integration](claude-code.md), Lost events). At checkpoint 6 these were still unverified: real Claude Code Stop hooks producing notifications end to end, real-provider delivery of completions, and older-daemon compatibility against a build from before checkpoint 6. Checkpoint 7 covers them, as recorded below.
+
+Checkpoint 7 (final milestone 4 verification) is verified by the owner's local runs at branch head `74ea8e2`: build, rustfmt, `clippy -D warnings` and 406 Nextest tests passed; the full automated harness passed, including the mock-provider run of the real-provider path; older-daemon compatibility against baseline `6a0523c` passed in both directions, after the mixed-binary status assertions were corrected to the hook-embedding contract; and a real-provider run against Rasagram passed with Claude Code 2.1.207 and the mock Anthropic API. There the formatting test message and a real completion were both visually confirmed in the client. An official Telegram end-to-end run was attempted but blocked: requests from the owner's network timed out, with and without proxies, while Rasagram stayed reachable. The owner closed milestone 4 without it.
+
+Outstanding verification, retained:
+
+- Official Telegram full end-to-end retest (a completion through the hook, daemon and outbox to the official Bot API, in real-provider mode) when connectivity is restored.
+- Official Telegram rich-message limits. The 32,768-byte and 500-object stand-ins are not independently verified (see [Telegram compatibility](telegram.md)).
+- Real-model verification against the Anthropic API, in Milestone 6.
+
+Deferred decisions and known limitations, carried forward:
+
+- At-least-once delivery. A send that completes but is not recorded before a crash is sent again on restart, and an ambiguous transport outcome may reach the owner twice. Delivery is not exactly-once.
+- No offline completion spool. A completion that arrives while the daemon is down or unresponsive is reported by the hook, not queued.
+- Queue admission: 2 MiB of Markdown per notification, 500 non-terminal notifications and 16 MiB pending globally. A notification that is refused, or a reply that is too large, is reported by the hook with its reason and is never truncated. An oversized reply is replaced by its size and a notice.
+- FIFO delivery and destination isolation. One sender delivers in order to one bound destination, so a head waiting on a retry holds back the rows behind it. Rows for another destination are held and never sent there.
+- Milestone 5 decisions, before any remote execution: native-session activity detection, unattended execution permissions, and whether and when to notify that a session needs the owner. Milestone 4 sends completions only and decides none of these.
 
 Exit: authorized local Claude responses reach the owner's phone; muting works and routing metadata survives restart.
 

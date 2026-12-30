@@ -21,6 +21,18 @@ The formatting was checked by eye on both endpoints. The sample is one message i
 every format. Automated checks: 297 Nextest tests passed on the same commit
 (build, rustfmt and Clippy clean).
 
+## Checkpoint 7: Rasagram end to end
+
+Run by the owner at branch head `74ea8e2`, with Claude Code 2.1.207 and the mock
+Anthropic API, through the real-provider mode of the verification harness. The
+formatting test message and a real completion both reached Rasagram and were
+visually confirmed in the client.
+
+Official Telegram was not reachable from the owner's network at the time: requests
+timed out with and without proxies. So no official end-to-end run was made at
+checkpoint 7. The direct delivery in the table above is the official evidence.
+Rasagram compatibility does not establish identical behaviour on the official API.
+
 ## Rasagram probe results
 
 Observed on the test bot. These describe Rasagram, not the official API.
@@ -52,9 +64,12 @@ Observed on the test bot. These describe Rasagram, not the official API.
 
 ## Not verified
 
+- Official Telegram end-to-end retest: a completion through the Claude hook,
+  daemon and outbox to the official Bot API. Outstanding until connectivity is
+  restored.
 - Behaviour of official Telegram for a message whose every part is the `(empty)`
   placeholder. Not tested live.
 - Rich message limits beyond the 32,768-byte and 500-object stand-ins used by
-  Detachd. The object limit is conservative and unproven.
+  Detachd. The object limit is conservative and unproven. Outstanding.
 - Rate limiting on official Telegram. Only the `retry_after` handling is covered
   by mock tests.

@@ -91,8 +91,13 @@ connection. Claude's stdout goes to a file in the scratch directory; a line that
 not valid JSON is reported with its position, and the raw output is kept there.
 
 Milestone 3's checks passed with 2.1.207 and 2.1.358 on an earlier harness; the
-interactive form was tried with 2.1.207 only. The notification and older-daemon
-scenarios have not yet been run.
+interactive form was tried with 2.1.207 only.
+
+Checkpoint 7 ran the notification and older-daemon scenarios. The owner's full
+automated harness passed, and the older-daemon checks against `6a0523c` passed in
+both directions. The real-provider run against Rasagram used Claude Code 2.1.207 and
+the mock Anthropic API. Official Telegram was not reachable for that run. Real-model
+verification remains Milestone 6.
 
 ### Older-daemon compatibility
 
@@ -151,7 +156,9 @@ it can hold your chat id, message text and the daemon log. Delete it when you ha
 finished, with the exact `rm -rf` command the script prints. The script never deletes
 by wildcard.
 
-Confirm the two messages in the chat yourself. Run it only on your own machine.
+Checkpoint 7 used this mode against Rasagram. The official endpoint was unreachable
+from the owner's network, so it was not run there. Confirm the two messages in the chat
+yourself. Run it only on your own machine.
 
 Interactive first-run onboarding quits unless `api.anthropic.com` is reachable,
 even with another base URL, so the check marks its scratch config as onboarded.
