@@ -17,4 +17,5 @@ mod outbox;
 pub mod paths;
 mod projects;
 pub mod service;
+mod scheduler;
 mod sessions;

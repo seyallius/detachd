@@ -277,6 +277,11 @@ Environment=\"XDG_DATA_HOME={data_home}\"
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus={ALREADY_RUNNING_EXIT}
+# SIGTERM goes to the daemon, which stops runs itself (SHUTDOWN_GRACE, 20 s), then
+# delivery (10 s) and connections (5 s). The unit may take longer than that, and any
+# process left in the service cgroup is killed only after the daemon has exited.
+KillMode=mixed
+TimeoutStopSec=60
 
 [Install]
 WantedBy=default.target

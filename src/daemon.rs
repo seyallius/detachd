@@ -24,12 +24,14 @@ use crate::{
         persistence::{Database, DatabaseError, Worker},
         telegram::{TelegramProvider, credentials::load_bot_token, settings::TelegramSettings},
     },
+    config::Config,
     domain::ConversationId,
     inbound::Poller,
     ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response},
     outbox::{self, ConnectFailure, Delivery, Observer, SenderState, Timing},
     paths::{Paths, PathsError, create_private_dir, own_uid},
     projects::{self, Directories},
+    scheduler,
     sessions,
 };
 
@@ -82,6 +84,8 @@ pub enum DaemonError {
     DatabaseThread(#[source] io::Error),
     #[error("cannot recover the notification queue: {0}")]
     Queue(String),
+    #[error("the configuration cannot be used: {0}")]
+    Configuration(String),
 }
 
 fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> DaemonError {
@@ -141,6 +145,12 @@ async fn run_daemon(
     telegram: Option<&TelegramSettings>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), DaemonError> {
+    // Read before binding, so a bad file stops the daemon without leaving a socket.
+    let execution = scheduler_settings(
+        &Config::load(&paths.config_file())
+            .map_err(|error| DaemonError::Configuration(error.to_string()))?
+            .execution,
+    )?;
     let daemon = Daemon::bind(paths, telegram)?;
     let delivery = telegram.map(|settings| {
         start_telegram(
@@ -163,8 +173,31 @@ async fn run_daemon(
             Arc::clone(&daemon.context.database),
         )
     });
-    daemon.serve(shutdown, delivery, poller).await;
+    let scheduler = scheduler::spawn(Arc::clone(&daemon.context.database), execution);
+    daemon.serve(shutdown, delivery, poller, scheduler).await;
     Ok(())
+}
+
+/// The scheduler's settings from the `[execution]` table. A configured executable
+/// must be absolute, so that the daemon never resolves `claude` through a directory
+/// the owner did not name.
+fn scheduler_settings(
+    execution: &crate::config::ExecutionConfig,
+) -> Result<scheduler::Settings, DaemonError> {
+    let binary = match &execution.claude {
+        Some(path) if !path.is_absolute() => {
+            return Err(DaemonError::Configuration(
+                "execution.claude must be an absolute path".to_owned(),
+            ));
+        }
+        Some(path) => path.clone(),
+        None => PathBuf::from("claude"),
+    };
+    Ok(scheduler::Settings {
+        binary,
+        profile: execution.profile,
+        concurrency: execution.concurrency.get(),
+    })
 }
 
 /// Starts polling for the owner's messages on the configured bot. It connects and
@@ -299,7 +332,7 @@ impl Daemon {
         // The process's own identity, not the runtime directory's owner.
         let uid = current_uid()?;
 
-        let database = Database::open(&paths.database_file())?;
+        let mut database = Database::open(&paths.database_file())?;
         let schema_version = database.schema_version()?;
         // Recovery is safe only under the instance locks taken above. It must not move
         // into `Database::open`, which `detachd init` also calls without them.
@@ -310,6 +343,16 @@ impl Daemon {
             tracing::warn!(
                 count = interrupted,
                 "notifications were interrupted while sending; they will be sent again and may arrive twice"
+            );
+        }
+        // Runs a previous daemon left behind are stopped and settled here, before any
+        // scheduler starts, so none can still be in progress.
+        let recovered = scheduler::recover_interrupted_runs(&mut database)
+            .map_err(|error| DaemonError::Queue(error.to_string()))?;
+        if recovered > 0 {
+            tracing::warn!(
+                count = recovered,
+                "executions were interrupted; they are uncertain and will not run again"
             );
         }
         let database = Arc::new(Worker::spawn(database).map_err(DaemonError::DatabaseThread)?);
@@ -348,6 +391,7 @@ impl Daemon {
         shutdown: impl Future<Output = ()>,
         delivery: Option<Delivery>,
         poller: Option<Poller>,
+        scheduler: scheduler::Handle,
     ) {
         tracing::info!(socket = %self.socket.display(), "daemon listening");
         // Each task returns whether its client asked the daemon to stop.
@@ -407,6 +451,8 @@ impl Daemon {
                 poller.finish(DELIVERY_GRACE).await;
             }
         };
+        // Runs settle before delivery stops, so their replies can still be sent.
+        scheduler.finish(scheduler::SHUTDOWN_GRACE).await;
         tokio::join!(drain, finish_delivery, finish_poller);
     }
 }

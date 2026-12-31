@@ -2,12 +2,16 @@
 
 use std::{
     io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
 
-use crate::{adapters::telegram::settings::TelegramSettings, logging::LogLevel};
+use crate::{
+    adapters::{claude::run::Profile, telegram::settings::TelegramSettings},
+    logging::LogLevel,
+};
 
 /// Application settings. Every field has a default, so an absent file is valid.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
@@ -16,6 +20,31 @@ pub struct Config {
     pub logging: LoggingConfig,
     /// Messaging is off unless this table is present.
     pub telegram: Option<TelegramSettings>,
+    /// Remote execution. Defaults are safe: edit profile, four runs at once.
+    pub execution: ExecutionConfig,
+}
+
+/// The `[execution]` table.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExecutionConfig {
+    /// Tool ceiling of remote runs: `read-only`, `edit` (default) or `full`.
+    pub profile: Profile,
+    /// Most remote runs at once, across sessions.
+    pub concurrency: NonZeroUsize,
+    /// Absolute path of the Claude Code executable. Absent means `claude` on the
+    /// daemon's `PATH`. Under systemd that `PATH` is the unit's, so set this there.
+    pub claude: Option<PathBuf>,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self {
+            profile: Profile::default(),
+            concurrency: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
+            claude: None,
+        }
+    }
 }
 
 /// The `[logging]` table.

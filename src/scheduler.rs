@@ -1,0 +1,691 @@
+//! Execution scheduler (Architecture §4.1). Starts the next queued prompt of each
+//! free session as a managed Claude Code run, within a global concurrency limit,
+//! and settles every outcome.
+//!
+//! Ordering and safety:
+//!
+//! - A session runs one prompt at a time, oldest first. The claim is durable before
+//!   the process starts, and no claim is made for a session that is busy or
+//!   uncertain.
+//! - Native activity is checked before the claim. A check that cannot be made
+//!   holds the session, so a claim never has to be undone.
+//! - Every claimed run ends in a settlement while the daemon is up. A run that was
+//!   claimed or running when the daemon stopped is uncertain, and is never replayed.
+//! - Replies are queued bound to the run's destination, and replies to one
+//!   destination are retried in order.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::{
+    sync::watch,
+    task::{JoinHandle, JoinSet},
+    time,
+};
+
+use crate::{
+    adapters::{
+        claude::{
+            activity::{self, Activity},
+            hook::EXECUTION_NONCE_ENV,
+            run::{self as claude, Profile, Verdict},
+            runner::{self, Finished, Stop},
+        },
+        persistence::{
+            ClaimOutcome, ClaimedRun, Database, ExecutionError, Outcome, PendingReply,
+            ProcessIdentity, REASON_API_ERROR, REASON_PERMISSION_DENIED, Worker,
+        },
+        process::{self, Identity},
+    },
+    domain::{ExecutionId, NativeSessionId, SessionId},
+    messaging::{Destination, Markdown},
+};
+
+/// How often the scheduler looks for work when nothing else wakes it.
+const TICK: Duration = Duration::from_secs(1);
+
+/// How long a session that is busy or unknown waits before its activity is checked
+/// again, so a held session does not spawn a listing every tick.
+const HOLD: Duration = Duration::from_secs(5);
+
+/// How long a working directory may take to answer before the run is refused.
+const DIRECTORY_CHECK: Duration = Duration::from_secs(5);
+
+/// The longest the daemon waits for runs to settle at shutdown. A stopped run ends
+/// within about ten seconds (SIGTERM, grace, SIGKILL, drain), so this covers it.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+
+const NO_REPLY: &str = "Claude Code finished without reply text.";
+const API_ERROR: &str = "Claude Code reported an API error. The run failed, and nothing was retried.";
+const CANCELLED: &str = "The run was stopped before it finished. Changes it had already made are not undone.";
+
+/// How the scheduler runs managed prompts.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// The Claude Code executable.
+    pub binary: PathBuf,
+    pub profile: Profile,
+    /// The most runs at once, across all sessions. At least one.
+    pub concurrency: usize,
+}
+
+/// The owner of a running scheduler.
+pub struct Handle {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+/// Starts the scheduler on the current runtime.
+pub fn spawn(database: Arc<Worker>, settings: Settings) -> Handle {
+    let (stop, stopping) = watch::channel(false);
+    let task = tokio::spawn(Scheduler::new(database, settings).run(stopping));
+    Handle { stop, task }
+}
+
+impl Handle {
+    /// Stops claiming and asks every run to stop. Waits up to `grace` for them to
+    /// settle. After that the scheduler is aborted, and anything still running is
+    /// recovered as uncertain at the next start.
+    pub async fn finish(self, grace: Duration) {
+        let _ = self.stop.send(true);
+        let abort = self.task.abort_handle();
+        if time::timeout(grace, self.task).await.is_err() {
+            abort.abort();
+            tracing::warn!("some executions did not settle before shutdown");
+        }
+    }
+}
+
+/// Settles what a previous daemon left behind. Runs under the instance locks, before
+/// the scheduler starts. A recorded process is stopped only if it still matches its
+/// identity and marker, and an unrecorded one only if it leads its own group.
+pub fn recover_interrupted_runs(database: &mut Database) -> Result<usize, ExecutionError> {
+    for run in database.interrupted_runs()? {
+        match &run.identity {
+            Some(recorded) => {
+                let identity = Identity {
+                    pid: recorded.pid,
+                    start_ticks: recorded.start_ticks,
+                    boot_id: recorded.boot_id.clone(),
+                };
+                let signalled = process::kill_recorded_group(
+                    &identity,
+                    EXECUTION_NONCE_ENV,
+                    &run.nonce,
+                    libc::SIGKILL,
+                );
+                if let Err(error) = signalled {
+                    tracing::error!(%error, "a process of an interrupted run could not be stopped");
+                }
+            }
+            None => {
+                let pids =
+                    process::pids_with_marker(EXECUTION_NONCE_ENV, &run.nonce).unwrap_or_default();
+                for pid in pids.into_iter().filter(|pid| process::leads_group(*pid)) {
+                    if let Err(error) = process::signal_group(pid, libc::SIGKILL) {
+                        tracing::error!(%error, "a process of an interrupted run could not be stopped");
+                    }
+                }
+            }
+        }
+    }
+    database.recover_interrupted(crate::outbox::now_ms())
+}
+
+struct Scheduler {
+    database: Arc<Worker>,
+    settings: Settings,
+    runs: JoinSet<ExecutionId>,
+    stops: HashMap<ExecutionId, watch::Sender<bool>>,
+    held: HashMap<SessionId, tokio::time::Instant>,
+}
+
+impl Scheduler {
+    fn new(database: Arc<Worker>, settings: Settings) -> Self {
+        Self {
+            database,
+            settings,
+            runs: JoinSet::new(),
+            stops: HashMap::new(),
+            held: HashMap::new(),
+        }
+    }
+
+    async fn run(mut self, mut stopping: watch::Receiver<bool>) {
+        loop {
+            tokio::select! {
+                () = stop_requested(&mut stopping) => break,
+                () = time::sleep(TICK) => {}
+                _ = self.runs.join_next(), if !self.runs.is_empty() => {}
+            }
+            self.pass().await;
+        }
+        for stop in self.stops.values() {
+            let _ = stop.send(true);
+        }
+        while self.runs.join_next().await.is_some() {}
+    }
+
+    /// One pass: retry held replies, honour cancellation, then start what can start.
+    async fn pass(&mut self) {
+        self.stops.retain(|_, stop| !stop.is_closed());
+        self.retry_replies().await;
+        self.request_cancels().await;
+        self.start_runs().await;
+    }
+
+    async fn retry_replies(&self) {
+        let Some(pending) = query(&self.database, |db| db.pending_replies()).await else {
+            return;
+        };
+        // A refused reply holds back later replies to the same destination, and only
+        // those, so the owner's order is kept and other destinations still flow.
+        let mut held: Vec<Destination> = Vec::new();
+        for PendingReply { id, destination } in pending {
+            if held.contains(&destination) {
+                continue;
+            }
+            let now = crate::outbox::now_ms();
+            match self
+                .database
+                .run(move |db| db.retry_pending_reply(&id, now))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::info!(%error, "a reply is still waiting for room in the queue");
+                    held.push(destination);
+                }
+                Err(_) => {
+                    tracing::error!("the database worker failed while retrying a reply");
+                    held.push(destination);
+                }
+            }
+        }
+    }
+
+    async fn request_cancels(&self) {
+        let Some(ids) = query(&self.database, |db| db.cancel_requests()).await else {
+            return;
+        };
+        for id in ids {
+            if let Some(stop) = self.stops.get(&id) {
+                let _ = stop.send(true);
+            }
+        }
+    }
+
+    async fn start_runs(&mut self) {
+        let free = self.settings.concurrency.saturating_sub(self.runs.len());
+        if free == 0 {
+            return;
+        }
+        let Some(sessions) = query(&self.database, |db| db.sessions_with_queued()).await else {
+            return;
+        };
+        let mut started = 0;
+        for session in sessions {
+            if started == free {
+                break;
+            }
+            if self.held.get(&session).is_some_and(|until| *until > time::Instant::now()) {
+                continue;
+            }
+            let Some((native, dir)) = query(&self.database, move |db| db.session_target(&session)).await
+            else {
+                continue;
+            };
+            match activity::check(&self.settings.binary, &native, dir.as_path()).await {
+                Activity::Free => {}
+                other => {
+                    tracing::debug!(?other, "a session is held while its native instance is active");
+                    self.held.insert(session, time::Instant::now() + HOLD);
+                    continue;
+                }
+            }
+            let now = crate::outbox::now_ms();
+            match query(&self.database, move |db| db.claim_next_execution(&session, now)).await {
+                Some(ClaimOutcome::Claimed(run)) => {
+                    self.held.remove(&session);
+                    self.spawn_run(run);
+                    started += 1;
+                }
+                Some(ClaimOutcome::Held(_) | ClaimOutcome::Nothing) | None => {}
+            }
+        }
+        self.held.retain(|_, until| *until > time::Instant::now());
+    }
+
+    fn spawn_run(&mut self, run: ClaimedRun) {
+        let (stop, stopping) = watch::channel(false);
+        let id = run.id;
+        self.stops.insert(id, stop);
+        let database = Arc::clone(&self.database);
+        let binary = self.settings.binary.clone();
+        let profile = self.settings.profile;
+        self.runs.spawn(async move {
+            let ending = execute(&database, &binary, profile, &run, stopping).await;
+            settle(&database, id, ending).await;
+            id
+        });
+    }
+}
+
+/// How a run ended, as it is settled.
+enum Ending {
+    Completed(Markdown),
+    Failed {
+        reason: &'static str,
+        reply: Option<Markdown>,
+    },
+    Cancelled {
+        reason: &'static str,
+        reply: Option<Markdown>,
+    },
+    Uncertain {
+        reason: &'static str,
+        reply: Markdown,
+    },
+}
+
+/// Runs one claimed prompt. Every path returns an ending, so the caller always
+/// settles the run.
+async fn execute(
+    database: &Worker,
+    binary: &Path,
+    profile: Profile,
+    run: &ClaimedRun,
+    stopping: watch::Receiver<bool>,
+) -> Ending {
+    if !directory_available(run.working_dir.as_path()).await {
+        return failed("directory_unavailable");
+    }
+    if *stopping.borrow() {
+        return cancelled("cancelled");
+    }
+    let command = claude::command(
+        binary,
+        claude::Run {
+            native: &run.native,
+            resume: run.resume,
+            profile,
+            nonce: &run.nonce,
+        },
+        run.working_dir.as_path(),
+    );
+    let started = match runner::start(command) {
+        Ok(started) => started,
+        Err(_) => return failed("not_started"),
+    };
+    let identity = match started.identity() {
+        Ok(identity) => identity,
+        Err(_) => {
+            reap(started).await;
+            return failed("not_recorded");
+        }
+    };
+    let recorded = ProcessIdentity {
+        pid: identity.pid,
+        start_ticks: identity.start_ticks,
+        boot_id: identity.boot_id,
+    };
+    let id = run.id;
+    let marked = query(database, move |db| db.mark_running(&id, &recorded)).await;
+    if marked.is_none() {
+        reap(started).await;
+        return failed("not_recorded");
+    }
+    let finished = started
+        .finish(run.prompt.clone().into_bytes(), stopping)
+        .await;
+    ending_for(&finished, &run.native)
+}
+
+/// Stops a process that must not keep running, then waits for it to end.
+async fn reap(started: runner::Started) {
+    let (_stop, stopping) = watch::channel(true);
+    started.finish(Vec::new(), stopping).await;
+}
+
+/// The ending of a process that has finished. A valid result is kept even if the
+/// run was stopped afterwards, because the work is already reported. Without one, a
+/// stopped run is cancelled, and a run that ended without a readable result is
+/// uncertain.
+fn ending_for(finished: &Finished, native: &NativeSessionId) -> Ending {
+    let verdict = claude::classify(
+        finished.exit,
+        &finished.stdout,
+        finished.stdout_incomplete,
+        &finished.stderr,
+        native,
+    );
+    match (verdict, finished.stop) {
+        (Verdict::Completed { reply }, _) => Ending::Completed(text(&reply, NO_REPLY)),
+        (Verdict::PermissionDenied { reply }, _) => Ending::Failed {
+            reason: REASON_PERMISSION_DENIED,
+            reply: Some(text(&reply, NO_REPLY)),
+        },
+        (Verdict::ApiError, _) => Ending::Failed {
+            reason: REASON_API_ERROR,
+            reply: Some(text(API_ERROR, API_ERROR)),
+        },
+        (_, Some(stop)) => cancelled(match stop {
+            Stop::Cancelled => "cancelled",
+            Stop::TimedOut => "timed_out",
+        }),
+        (Verdict::Failed { reason }, None) => failed(reason),
+        (Verdict::Uncertain { reason }, None) => Ending::Uncertain {
+            reason,
+            reply: text(&uncertain_text(reason), NO_REPLY),
+        },
+    }
+}
+
+fn failed(reason: &'static str) -> Ending {
+    Ending::Failed {
+        reason,
+        reply: Some(text(
+            &format!("The run failed ({reason}). Nothing was retried."),
+            NO_REPLY,
+        )),
+    }
+}
+
+fn cancelled(reason: &'static str) -> Ending {
+    Ending::Cancelled {
+        reason,
+        reply: Some(text(CANCELLED, CANCELLED)),
+    }
+}
+
+fn uncertain_text(reason: &str) -> String {
+    format!(
+        "The run's outcome could not be confirmed ({reason}). It will not run again \
+         automatically, and its session is held until the outcome is resolved."
+    )
+}
+
+/// Notification text for a reply. Blank text is replaced by `fallback`, so the owner
+/// is told about every outcome.
+fn text(reply: &str, fallback: &str) -> Markdown {
+    match Markdown::new(reply) {
+        Ok(markdown) => markdown,
+        Err(_) => Markdown::new(fallback)
+            .expect("the fallback notification text is never blank"),
+    }
+}
+
+/// Writes the ending. A failure leaves the run in the state it reached, which
+/// recovery treats as uncertain at the next start.
+async fn settle(database: &Worker, id: ExecutionId, ending: Ending) {
+    let now = crate::outbox::now_ms();
+    let settled = database
+        .run(move |db| match &ending {
+            Ending::Completed(reply) => db.settle_execution(&id, Outcome::Completed { reply }, now),
+            Ending::Failed { reason, reply } => db.settle_execution(
+                &id,
+                Outcome::Failed {
+                    reason: *reason,
+                    reply: reply.as_ref(),
+                },
+                now,
+            ),
+            Ending::Cancelled { reason, reply } => db.settle_execution(
+                &id,
+                Outcome::Cancelled {
+                    reason: *reason,
+                    reply: reply.as_ref(),
+                },
+                now,
+            ),
+            Ending::Uncertain { reason, reply } => {
+                db.settle_execution(&id, Outcome::Uncertain { reason: *reason, reply }, now)
+            }
+        })
+        .await;
+    match settled {
+        Ok(Ok(settled)) => {
+            if let Err(error) = settled.response {
+                tracing::warn!(%error, "a reply was kept for a later retry");
+            }
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "an outcome could not be settled; it will be recovered at the next start");
+        }
+        Err(_) => tracing::error!("the database worker failed while settling an outcome"),
+    }
+}
+
+/// Runs a query on the database thread. A failure is logged and reported as `None`,
+/// so the scheduler carries on with the next pass.
+async fn query<T, F>(database: &Worker, job: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Database) -> Result<T, ExecutionError> + Send + 'static,
+{
+    match database.run(job).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(error)) => {
+            tracing::error!(%error, "an execution query failed");
+            None
+        }
+        Err(_) => {
+            tracing::error!("the database worker failed during an execution query");
+            None
+        }
+    }
+}
+
+/// Whether `dir` is still a directory. The check runs off the async workers, and a
+/// slow filesystem only delays this run's refusal.
+async fn directory_available(dir: &Path) -> bool {
+    let dir = dir.to_path_buf();
+    let check = tokio::task::spawn_blocking(move || {
+        std::fs::metadata(dir).is_ok_and(|metadata| metadata.is_dir())
+    });
+    matches!(time::timeout(DIRECTORY_CHECK, check).await, Ok(Ok(true)))
+}
+
+/// Resolves once a stop has been requested. A dropped sender cannot request one.
+async fn stop_requested(stopping: &mut watch::Receiver<bool>) {
+    if stopping.wait_for(|stopped| *stopped).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::adapters::persistence::Database;
+
+    const PROJECT: &str = "00000000-0000-4000-8000-0000000000c1";
+    const SESSION: &str = "00000000-0000-4000-8000-0000000000a1";
+    const RUN: &str = "00000000-0000-4000-8000-0000000000b1";
+    const NATIVE: &str = "3f1c5a2e-8d4b-4c6a-9e7f-0a1b2c3d4e5f";
+    const NOW: i64 = 1_000;
+
+    fn fake_claude() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude/bin/fake-claude-run")
+    }
+
+    fn hex(path: &Path) -> String {
+        path.as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// A worker over a fresh database, with one enabled project in `dir`, one
+    /// session there and one queued prompt for it.
+    fn queued(dir: &Path) -> (tempfile::TempDir, Worker) {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(&root.path().join("detachd.db")).unwrap();
+        let dir = hex(dir);
+        db.connection()
+            .execute_batch(&format!(
+                "INSERT INTO projects (id, name, path) VALUES ('{PROJECT}', 'app', x'{dir}');
+                 INSERT INTO sessions (id, project_id, agent, native_session_id, working_dir)
+                     VALUES ('{SESSION}', '{PROJECT}', 'claude', '{NATIVE}', x'{dir}');
+                 INSERT INTO executions (id, session_id, project_id, provider_instance,
+                     conversation_id, prompt_message_id, prompt, nonce, created_ms)
+                     VALUES ('{RUN}', '{SESSION}', '{PROJECT}', 'telegram:test#1', '42', 'm1',
+                             'do it', 'nonce-1', 0);"
+            ))
+            .unwrap();
+        (root, Worker::spawn(db).unwrap())
+    }
+
+    fn session() -> SessionId {
+        SESSION.parse().unwrap()
+    }
+
+    async fn claim(worker: &Worker) -> ClaimedRun {
+        let session = session();
+        match worker
+            .run(move |db| db.claim_next_execution(&session, NOW))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ClaimOutcome::Claimed(run) => run,
+            other => panic!("expected a claim, got {other:?}"),
+        }
+    }
+
+    async fn state_of_run(worker: &Worker) -> String {
+        worker
+            .run(|db| {
+                db.connection()
+                    .query_row("SELECT state FROM executions", [], |row| row.get(0))
+                    .unwrap()
+            })
+            .await
+            .unwrap()
+    }
+
+    fn not_stopped() -> (watch::Sender<bool>, watch::Receiver<bool>) {
+        watch::channel(false)
+    }
+
+    #[tokio::test]
+    async fn a_claimed_prompt_runs_with_its_arguments_and_its_reply_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        let run = claim(&worker).await;
+        let (_stop, stopping) = not_stopped();
+
+        let ending = execute(&worker, &fake_claude(), Profile::Edit, &run, stopping).await;
+        let Ending::Completed(reply) = &ending else {
+            panic!("expected a completed run");
+        };
+        assert!(reply.as_str().contains(&format!("--session-id {NATIVE}")));
+        assert!(reply.as_str().contains("--allowedTools Read,Glob,Grep,Write,Edit"));
+
+        settle(&worker, run.id, ending).await;
+        assert_eq!(state_of_run(&worker).await, "completed");
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_is_resumed_not_created_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        worker
+            .run(|db| {
+                db.connection()
+                    .execute("UPDATE sessions SET native_started = 1", [])
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        let run = claim(&worker).await;
+        let (_stop, stopping) = not_stopped();
+
+        let ending = execute(&worker, &fake_claude(), Profile::ReadOnly, &run, stopping).await;
+        let Ending::Completed(reply) = &ending else {
+            panic!("expected a completed run");
+        };
+        assert!(reply.as_str().contains(&format!("--resume {NATIVE}")));
+        assert!(!reply.as_str().contains("--session-id"));
+    }
+
+    #[tokio::test]
+    async fn output_that_cannot_be_read_is_uncertain_and_not_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        let run = claim(&worker).await;
+        let (_stop, stopping) = not_stopped();
+
+        // `echo` exits cleanly but prints the arguments, which are not a result.
+        let ending = execute(&worker, Path::new("/bin/echo"), Profile::Edit, &run, stopping).await;
+        assert!(matches!(
+            ending,
+            Ending::Uncertain {
+                reason: "malformed_output",
+                ..
+            }
+        ));
+        settle(&worker, run.id, ending).await;
+        assert_eq!(state_of_run(&worker).await, "uncertain");
+    }
+
+    #[tokio::test]
+    async fn a_missing_executable_fails_the_run_without_a_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        let run = claim(&worker).await;
+        let (_stop, stopping) = not_stopped();
+
+        let missing = dir.path().join("no-such-claude");
+        let ending = execute(&worker, &missing, Profile::Edit, &run, stopping).await;
+        assert!(matches!(
+            ending,
+            Ending::Failed {
+                reason: "not_started",
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_before_it_starts_is_cancelled_without_starting_a_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        let run = claim(&worker).await;
+        let (stop, stopping) = not_stopped();
+        stop.send(true).unwrap();
+
+        let ending = execute(&worker, &fake_claude(), Profile::Edit, &run, stopping).await;
+        assert!(matches!(
+            ending,
+            Ending::Cancelled {
+                reason: "cancelled",
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_directory_is_gone_is_refused_before_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("removed");
+        let (_root, worker) = queued(&gone);
+        let run = claim(&worker).await;
+        let (_stop, stopping) = not_stopped();
+
+        let ending = execute(&worker, &fake_claude(), Profile::Edit, &run, stopping).await;
+        assert!(matches!(
+            ending,
+            Ending::Failed {
+                reason: "directory_unavailable",
+                ..
+            }
+        ));
+    }
+}
