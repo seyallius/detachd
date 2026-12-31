@@ -69,11 +69,11 @@ Exit: authorized local Claude responses reach the owner's phone; muting works an
 
 ## Milestone 5 — Bidirectional messaging
 
-Checkpoint 1 (design and persistence) is complete. The owner verified it locally: build, formatting, clippy with warnings denied, and all 432 tests passed. The design and its checkpoint notes are in [Architecture §4.1](ARCHITECTURE.md). Checkpoints 2 (inbound polling) and 3 (session routing) are implemented on the same branch and await the owner's local verification. Remote execution is not implemented yet, so the execution items below stay open. None of the items below is checked until it is verified. The sessionless-reply deviation and the authorization and polling design are recorded in [Architecture §4.1](ARCHITECTURE.md).
+Checkpoint 1 (design and persistence) is complete. The owner verified it locally: build, formatting, clippy with warnings denied, and all 432 tests passed. The design and its checkpoint notes are in [Architecture §4.1](ARCHITECTURE.md). Checkpoints 2 (inbound polling) and 3 (session routing) are complete. The owner verified them locally after the Batch A fixes: build, formatting, clippy with warnings denied, and all 475 tests passed. The `/new` and `/projects` parts of "remote session creation, project/session selection and status" are in place; `/status`, `/sessions` and `/cancel` are not, so that item stays open. Remote execution is not implemented yet, so the execution items below stay open. The sessionless-reply deviation and the authorization and polling design are recorded in [Architecture §4.1](ARCHITECTURE.md).
 
 - [ ] Before enabling remote execution, settle native-session activity detection and unattended execution permissions.
-- [ ] Poll incoming updates with authentication and durable acceptance/deduplication.
-- [ ] Resolve replies to agent responses, user prompts and response chunks.
+- [x] Poll incoming updates with authentication and durable acceptance/deduplication.
+- [x] Resolve replies to agent responses, user prompts and response chunks.
 - [ ] Resume the correct native session in its actual working directory.
 - [ ] Support remote session creation, project/session selection and status.
 - [ ] Implement durable per-session FIFO queues, cross-session concurrency and global limit.
