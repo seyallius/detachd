@@ -7,12 +7,14 @@
 
 mod execution;
 mod id;
+mod inbound;
 mod message;
 mod path;
 mod project;
 mod session;
 
 pub use execution::{Execution, ExecutionState};
+pub use inbound::{Command, MAX_LISTED_PROJECTS, MAX_PROMPT_BYTES, Reply, parse_command};
 pub use id::{
     ConversationId, ExecutionId, MessageId, NativeSessionId, NotificationId, ProjectId,
     ProviderInstanceId, SessionId,
