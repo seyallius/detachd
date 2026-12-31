@@ -188,6 +188,8 @@ config), which the managed-run design relies on:
 - `--resume <uuid>` on an unknown id exits 1 with `No conversation found with session ID` on stderr.
 - `claude agents --json` prints `[]` after a headless run has finished. A busy session's entry, with `sessionId` and `status`, was observed in an earlier interactive check.
 - `--tools` limits only built-in tools. MCP tools from settings are not limited by it.
+- `--strict-mcp-config` stops both the project's `.mcp.json` and the user-scope servers from starting. Without it, both started in the mock runs. Managed runs pass it.
+- Not checked: MCP servers bundled with an installed plugin. They may still start under the flag.
 
 ## Unresolved
 
@@ -198,8 +200,9 @@ The first two must be settled before remote execution is enabled.
   session is not yet, and the check holds a session on any listing of it. Milestone 5
   implements that check, fail-closed, pending the owner's local verification.
 - **Unattended permissions.** Managed runs use the `edit` profile by default
-  (explicit ceilings, `dontAsk`, no bypass). MCP tools are outside the ceiling,
-  and a real denied tool call is not yet observed.
+  (explicit ceilings, `dontAsk`, no bypass). Managed runs pass
+  `--strict-mcp-config`, so MCP servers do not add tools, except plugin-bundled
+  ones, which are not yet checked. A real denied tool call is not yet observed.
 - **Real model.** Everything here was run against a mock API.
 - **Lost events.** Decided in Milestone 4: completions are not buffered in an
   offline spool. A turn that ends while the daemon is down, or whose hook cannot
