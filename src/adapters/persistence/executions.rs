@@ -719,7 +719,10 @@ mod tests {
         // Only the prompt's short acknowledgment may be queued; the refused reply must
         // not be stored in any form.
         assert_eq!(
-            count(&db, "SELECT count(*) FROM outbox WHERE length(content) > 1000"),
+            count(
+                &db,
+                "SELECT count(*) FROM outbox WHERE length(content) > 1000"
+            ),
             0
         );
         assert!(db.pending_replies().unwrap().is_empty());
