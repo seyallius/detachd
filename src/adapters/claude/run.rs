@@ -13,7 +13,9 @@ use serde::Deserialize;
 
 use super::hook::EXECUTION_NONCE_ENV;
 use crate::{
-    adapters::persistence::{REASON_API_ERROR, REASON_PERMISSION_DENIED},
+    adapters::persistence::{
+        REASON_API_ERROR, REASON_PERMISSION_DENIED, REASON_SESSION_EXISTS, REASON_SESSION_MISSING,
+    },
     domain::NativeSessionId,
 };
 
@@ -152,8 +154,29 @@ struct Reported {
 }
 
 /// Classifies a finished run. `stdout` is what was kept of standard output;
-/// `truncated` says that more was produced and dropped.
-pub fn classify(exit: Exit, stdout: &[u8], truncated: bool, native: &NativeSessionId) -> Verdict {
+/// `truncated` says that more was produced and dropped. `stderr` is read for the
+/// two session refusals and is never kept.
+pub fn classify(
+    exit: Exit,
+    stdout: &[u8],
+    truncated: bool,
+    stderr: &[u8],
+    native: &NativeSessionId,
+) -> Verdict {
+    // Claude Code refuses a session it cannot create or resume with a plain message
+    // and no result. Those are facts about the session, not about the run.
+    if exit == Exit::Failure {
+        if contains(stderr, b"is already in use") {
+            return Verdict::Failed {
+                reason: REASON_SESSION_EXISTS,
+            };
+        }
+        if contains(stderr, b"No conversation found") {
+            return Verdict::Failed {
+                reason: REASON_SESSION_MISSING,
+            };
+        }
+    }
     // Output that was cut cannot be read, and after a successful exit the run may
     // have changed things, so it is uncertain.
     if truncated {
@@ -201,6 +224,10 @@ pub fn classify(exit: Exit, stdout: &[u8], truncated: bool, native: &NativeSessi
             reason: "process_failed",
         },
     }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
 }
 
 /// The failure reason a verdict is settled under, when it is a failure.
@@ -329,7 +356,7 @@ mod tests {
             r#""subtype":"success","is_error":false,"session_id":"{ID}","result":"Hi","permission_denials":[]"#
         ));
         assert_eq!(
-            classify(Exit::Success, &out, false, &native()),
+            classify(Exit::Success, &out, false, b"", &native()),
             Verdict::Completed {
                 reply: "Hi".to_owned()
             }
@@ -342,7 +369,7 @@ mod tests {
             r#""subtype":"success","is_error":false,"session_id":"{ID}","result":"Could not write","permission_denials":[{{"tool_name":"Write"}}]"#
         ));
         assert_eq!(
-            classify(Exit::Success, &out, false, &native()),
+            classify(Exit::Success, &out, false, b"", &native()),
             Verdict::PermissionDenied {
                 reply: "Could not write".to_owned()
             }
@@ -361,7 +388,7 @@ mod tests {
             r#""subtype":"success","is_error":true,"session_id":"{ID}","result":"request echoed here""#
         ));
         assert_eq!(
-            classify(Exit::Failure, &out, false, &native()),
+            classify(Exit::Failure, &out, false, b"", &native()),
             Verdict::ApiError
         );
     }
@@ -372,7 +399,7 @@ mod tests {
             r#""subtype":"success","is_error":false,"session_id":"00000000-0000-4000-8000-000000000000","result":"x""#,
         );
         assert_eq!(
-            classify(Exit::Success, &other, false, &native()),
+            classify(Exit::Success, &other, false, b"", &native()),
             Verdict::Uncertain {
                 reason: "session_mismatch"
             }
@@ -382,13 +409,13 @@ mod tests {
     #[test]
     fn unreadable_output_is_uncertain_after_success_and_failed_after_failure() {
         assert_eq!(
-            classify(Exit::Success, b"not json", false, &native()),
+            classify(Exit::Success, b"not json", false, b"", &native()),
             Verdict::Uncertain {
                 reason: "malformed_output"
             }
         );
         assert_eq!(
-            classify(Exit::Failure, b"", false, &native()),
+            classify(Exit::Failure, b"", false, b"", &native()),
             Verdict::Failed {
                 reason: "process_failed"
             }
@@ -401,13 +428,13 @@ mod tests {
             r#""subtype":"success","is_error":false,"session_id":"{ID}","result":"Hi""#
         ));
         assert_eq!(
-            classify(Exit::Success, &out, true, &native()),
+            classify(Exit::Success, &out, true, b"", &native()),
             Verdict::Uncertain {
                 reason: "output_too_large"
             }
         );
         assert_eq!(
-            classify(Exit::Failure, &out, true, &native()),
+            classify(Exit::Failure, &out, true, b"", &native()),
             Verdict::Failed {
                 reason: "output_too_large"
             }
@@ -420,10 +447,44 @@ mod tests {
             r#""subtype":"error_max_turns","is_error":false,"session_id":"{ID}","result":"""#
         ));
         assert_eq!(
-            classify(Exit::Success, &out, false, &native()),
+            classify(Exit::Success, &out, false, b"", &native()),
             Verdict::Uncertain {
                 reason: "unrecognised_result"
             }
         );
     }
+
+    #[test]
+    fn claude_code_session_refusals_on_stderr_are_settled_as_facts_about_the_session() {
+        assert_eq!(
+            classify(
+                Exit::Failure,
+                b"",
+                false,
+                b"Error: Session ID x is already in use.\n",
+                &native()
+            ),
+            Verdict::Failed {
+                reason: REASON_SESSION_EXISTS
+            }
+        );
+        assert_eq!(
+            classify(
+                Exit::Failure,
+                b"",
+                false,
+                b"No conversation found with session ID: x",
+                &native()
+            ),
+            Verdict::Failed {
+                reason: REASON_SESSION_MISSING
+            }
+        );
+        // The same text after a clean exit is not a refusal.
+        assert!(!matches!(
+            classify(Exit::Success, b"", false, b"already in use", &native()),
+            Verdict::Failed { .. }
+        ));
+    }
 }
+

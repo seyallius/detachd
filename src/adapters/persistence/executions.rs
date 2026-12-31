@@ -51,6 +51,14 @@ pub const REASON_API_ERROR: &str = "api_error";
 /// native session exists by then, so later runs resume it.
 pub const REASON_PERMISSION_DENIED: &str = "permission_denied";
 
+/// Failure reason for a run refused because Claude Code already has the session
+/// under the id it was asked to create. The session exists, so it is resumed.
+pub const REASON_SESSION_EXISTS: &str = "session_exists";
+
+/// Failure reason for a run refused because Claude Code has no session under the
+/// id it was asked to resume. The session does not exist, so it is created next.
+pub const REASON_SESSION_MISSING: &str = "session_missing";
+
 /// A run handed to the runner: everything it needs, nothing from the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClaimedRun {
@@ -403,13 +411,18 @@ fn settle_in(
         params![next.as_str(), reason, now_ms, id.to_string(), from.as_str()],
     )?;
     stale_unless(changed == 1)?;
-    if next == ExecutionState::Completed
-        || matches!(reason, Some(REASON_API_ERROR | REASON_PERMISSION_DENIED))
-    {
-        // Only a result Claude Code reported can name a native session that exists.
+    // Only what Claude Code reported can say whether the native session exists. A
+    // run that found it missing corrects the marker, so the next run creates it.
+    let started = match reason {
+        _ if next == ExecutionState::Completed => Some(1),
+        Some(REASON_API_ERROR | REASON_PERMISSION_DENIED | REASON_SESSION_EXISTS) => Some(1),
+        Some(REASON_SESSION_MISSING) => Some(0),
+        _ => None,
+    };
+    if let Some(value) = started {
         tx.execute(
-            "UPDATE sessions SET native_started = 1 WHERE id = ?1",
-            [row.session.to_string()],
+            "UPDATE sessions SET native_started = ?1 WHERE id = ?2",
+            params![value, row.session.to_string()],
         )?;
     }
 
@@ -1092,6 +1105,41 @@ mod tests {
 
         let turn = db.record_turn(managed_turn("n1", Some(nonce))).unwrap();
         assert_ne!(turn.queueing, Some(Queueing::Managed));
+    }
+
+    #[test]
+    fn a_refusal_from_claude_code_corrects_the_native_session_marker_either_way() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+        db.connection()
+            .execute("UPDATE sessions SET native_started = 0", [])
+            .unwrap();
+        db.settle_execution(
+            &id,
+            Outcome::Failed {
+                reason: REASON_SESSION_EXISTS,
+                reply: None,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(native_started(&db, &session), 1);
+
+        let next = accept(&mut db, &session, "m2", 2);
+        claimed_id(&mut db, &session);
+        db.mark_running(&next, &identity(11)).unwrap();
+        db.settle_execution(
+            &next,
+            Outcome::Failed {
+                reason: REASON_SESSION_MISSING,
+                reply: None,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(native_started(&db, &session), 0);
     }
 }
 
