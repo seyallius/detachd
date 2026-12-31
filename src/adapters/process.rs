@@ -3,7 +3,8 @@
 //! A PID is reused, so it never names a process on its own. Anything that signals
 //! a recorded process first checks its start time (`/proc/<pid>/stat`), the boot id
 //! and the execution marker in its environment (`/proc/<pid>/environ`, fixed at
-//! exec). The only `unsafe` in the batch is the `kill` call below.
+//! exec). The `unsafe` calls are `waitid` (a wait that does not reap) and `kill`; each
+//! is commented where it is made.
 
 use std::{fs, io};
 
@@ -90,29 +91,57 @@ pub fn pids_with_marker(name: &str, value: &str) -> io::Result<Vec<u32>> {
     Ok(found)
 }
 
-/// Whether `pid` leads its own process group, so that the group can be addressed by
-/// its id.
-pub fn leads_group(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| group_of(&stat))
-        == Some(pid)
+/// Blocks until the child `pid` has exited, without reaping it. While it stays
+/// unreaped its PID and process group id cannot be reused, so the caller can still
+/// signal its group safely. Only the caller may reap it afterwards.
+#[allow(unsafe_code)] // `waitid` with WNOWAIT; see the SAFETY comments inside.
+pub fn wait_until_exited(pid: u32) -> io::Result<()> {
+    let id = pid as libc::id_t;
+    loop {
+        // SAFETY: `siginfo_t` is plain data for which all-zero bytes are a valid value.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `waitid` writes only into `info`. WNOWAIT leaves the child waitable,
+        // so the child is not reaped and its PID stays reserved.
+        let result = unsafe {
+            libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 /// Sends `signal` to every process in the group `pgid`. A group that no longer
 /// exists is not an error, since it has nothing left to stop.
-#[allow(unsafe_code)] // The one `kill` call in the crate; see the SAFETY comment inside.
 pub fn signal_group(pgid: u32, signal: libc::c_int) -> io::Result<()> {
-    // Zero would address the caller's own group, and that is never a target here.
-    let Ok(pid) = i32::try_from(pgid) else {
-        return Err(io::Error::other("the process group id is out of range"));
-    };
-    if pid <= 0 {
-        return Err(io::Error::other("the process group id must be positive"));
-    }
-    // SAFETY: `kill` reads two integers and touches no memory. A negative argument
-    // addresses the process group whose id is its absolute value.
-    let result = unsafe { libc::kill(-pid, signal) };
+    let pid = i32::try_from(pgid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| io::Error::other("the process group id must be positive"))?;
+    send(-pid, signal)
+}
+
+/// Sends `signal` to one process. A process that no longer exists is not an error.
+pub fn signal_pid(pid: u32, signal: libc::c_int) -> io::Result<()> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| io::Error::other("the process id must be positive"))?;
+    send(pid, signal)
+}
+
+/// Sends `signal` to a positive pid, or to the group whose id is the absolute value
+/// of a negative target. Zero is never passed, since it would address the caller's
+/// own group.
+#[allow(unsafe_code)] // The one `kill` call in the crate; see the SAFETY comment inside.
+fn send(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: `kill` reads two integers and touches no memory. The target is never
+    // zero, so it cannot address the caller's own group.
+    let result = unsafe { libc::kill(target, signal) };
     if result == 0 {
         return Ok(());
     }
@@ -122,6 +151,22 @@ pub fn signal_group(pgid: u32, signal: libc::c_int) -> io::Result<()> {
     } else {
         Err(error)
     }
+}
+
+/// Signals every process that carries the marker, one by one. Descendants that left
+/// their group (for example with `setsid`) are found this way, since they still
+/// carry the environment they started with. A marker is unique to one run, so a
+/// reused PID does not match. The check runs just before each signal; the gap
+/// between them is a small residual race that is accepted and documented.
+pub fn signal_marked(name: &str, value: &str, signal: libc::c_int) -> io::Result<usize> {
+    let mut signalled = 0;
+    for pid in pids_with_marker(name, value)? {
+        if has_marker(pid, name, value).unwrap_or(false) {
+            signal_pid(pid, signal)?;
+            signalled += 1;
+        }
+    }
+    Ok(signalled)
 }
 
 /// Kills the group led by `recorded`, but only while that process is still the
@@ -157,6 +202,13 @@ mod tests {
     }
 
     #[test]
+    fn an_exited_child_stays_waitable_after_it_is_observed() {
+        let mut child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+        wait_until_exited(child.id()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    #[test]
     fn a_group_that_does_not_exist_is_not_an_error_and_an_invalid_one_is() {
         assert!(signal_group(2_147_483_600, libc::SIGTERM).is_ok());
         assert!(signal_group(0, libc::SIGTERM).is_err());
@@ -175,7 +227,6 @@ mod tests {
         let recorded = identity(pid).unwrap();
         assert!(is_recorded(&recorded, NAME, "run-1"));
         assert!(!is_recorded(&recorded, NAME, "run-2"));
-        assert!(leads_group(pid));
         assert!(pids_with_marker(NAME, "run-1").unwrap().contains(&pid));
 
         // A different start time is a different process, even with the same PID.

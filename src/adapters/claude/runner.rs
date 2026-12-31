@@ -7,9 +7,14 @@
 //! after a grace period. Only a verified identity is ever signalled, and the group
 //! is addressed by the leader's PID, which cannot be reused while the group exists.
 //!
-//! Limits (Architecture §4.1, "Containment"): descendants that leave the group
-//! (for example with `setsid`) are not tracked, and a daemon crash can leave them
-//! running. The systemd service cgroup covers that case. Foreground mode does not.
+//! The leader is reaped only after its group and every process carrying the run's
+//! marker have been signalled. Until then its PID stays reserved, so the group id
+//! cannot belong to anything else.
+//!
+//! Limits (Architecture §4.1, "Containment"): a descendant that clears its
+//! environment is not found by its marker, and a daemon crash can leave processes
+//! running until the next start. The systemd service cgroup covers that case.
+//! Foreground mode does not.
 
 use std::{
     io,
@@ -28,6 +33,14 @@ use tokio::{
 
 use super::run::Exit;
 use crate::adapters::process::{self, Identity};
+
+/// The environment entry that marks a run's processes, so they can be found after
+/// the daemon has lost its record of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marker {
+    pub name: &'static str,
+    pub value: String,
+}
 
 /// Largest standard output kept. A result above this is treated as incomplete, so
 /// the run is uncertain rather than sent truncated. The outbox takes 2 MiB of reply,
@@ -59,6 +72,7 @@ pub enum Stop {
 pub struct Started {
     child: Child,
     pid: u32,
+    marker: Marker,
 }
 
 /// How a process ended.
@@ -75,10 +89,11 @@ pub struct Finished {
 }
 
 /// Starts `command` as the leader of a new process group, with its standard
-/// streams piped. Nothing is written to it yet.
-pub fn start(mut command: Command) -> io::Result<Started> {
+/// streams piped and `marker` in its environment. Nothing is written to it yet.
+pub fn start(mut command: Command, marker: Marker) -> io::Result<Started> {
     command.process_group(0);
     command
+        .env(marker.name, &marker.value)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -88,7 +103,7 @@ pub fn start(mut command: Command) -> io::Result<Started> {
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("the process ended before it could be recorded"))?;
-    Ok(Started { child, pid })
+    Ok(Started { child, pid, marker })
 }
 
 impl Started {
@@ -113,24 +128,28 @@ impl Started {
         let err = tokio::spawn(read_bounded(self.child.stderr.take(), MAX_STDERR));
 
         let mut stop_reason = None;
-        let status = tokio::select! {
-            status = self.child.wait() => status,
+        tokio::select! {
+            () = leader_exited(self.pid) => {}
             reason = stop_or_limit(&mut stop) => {
                 stop_reason = Some(reason);
                 let _ = process::signal_group(self.pid, libc::SIGTERM);
-                match time::timeout(STOP_GRACE, self.child.wait()).await {
-                    Ok(status) => status,
-                    Err(_) => {
-                        let _ = process::signal_group(self.pid, libc::SIGKILL);
-                        self.child.wait().await
-                    }
+                if time::timeout(STOP_GRACE, leader_exited(self.pid)).await.is_err() {
+                    let _ = process::signal_group(self.pid, libc::SIGKILL);
+                    leader_exited(self.pid).await;
                 }
             }
-        };
+        }
 
-        // The leader has ended, but a descendant may still hold the group. Nothing a
-        // run starts is left running after it.
+        // The leader is still unreaped, so its PID and group id are reserved for these
+        // signals. A descendant may have left the group, so the marker finds it too.
+        // Nothing a run starts is left running after it.
         let _ = process::signal_group(self.pid, libc::SIGKILL);
+        if let Err(error) =
+            process::signal_marked(self.marker.name, &self.marker.value, libc::SIGKILL)
+        {
+            tracing::warn!(%error, "a process of the run could not be stopped");
+        }
+        let status = self.child.wait().await;
 
         let ((stdout, stdout_incomplete), (stderr, _), ()) = tokio::join!(
             async { settle(out).await.unwrap_or((Vec::new(), true)) },
@@ -166,6 +185,12 @@ async fn stop_requested(stop: &mut watch::Receiver<bool>) {
     if stop.wait_for(|stopped| *stopped).await.is_err() {
         std::future::pending::<()>().await;
     }
+}
+
+/// Resolves once the leader has exited, without reaping it. The wait is blocking,
+/// so it runs on the blocking pool.
+async fn leader_exited(pid: u32) {
+    let _ = tokio::task::spawn_blocking(move || process::wait_until_exited(pid)).await;
 }
 
 /// Reads up to `limit` bytes and drops the rest, so the writer is never blocked on a
@@ -231,9 +256,19 @@ mod tests {
         watch::channel(false)
     }
 
+    const MARKER_NAME: &str = "DETACHD_RUNNER_TEST";
+
+    /// Each test uses its own value, so parallel tests never see each other's processes.
+    fn marked(value: &str) -> Marker {
+        Marker {
+            name: MARKER_NAME,
+            value: value.to_owned(),
+        }
+    }
+
     #[tokio::test]
     async fn the_prompt_is_sent_on_standard_input_and_the_output_is_kept() {
-        let started = start(sh("cat")).unwrap();
+        let started = start(sh("cat"), marked("prompt")).unwrap();
         let (_tx, rx) = never_stopped();
         let finished = started.finish(b"hello prompt".to_vec(), rx).await;
         assert_eq!(finished.exit, Exit::Success);
@@ -244,7 +279,7 @@ mod tests {
 
     #[tokio::test]
     async fn output_beyond_the_limit_is_dropped_and_marked_incomplete() {
-        let started = start(sh("head -c 2097152 /dev/zero")).unwrap();
+        let started = start(sh("head -c 2097152 /dev/zero"), marked("limit")).unwrap();
         let (_tx, rx) = never_stopped();
         let finished = started.finish(Vec::new(), rx).await;
         assert_eq!(finished.exit, Exit::Success);
@@ -254,7 +289,7 @@ mod tests {
 
     #[tokio::test]
     async fn standard_error_is_kept_only_up_to_its_limit_and_a_failure_is_a_failure() {
-        let started = start(sh("printf 'refused' >&2; exit 3")).unwrap();
+        let started = start(sh("printf 'refused' >&2; exit 3"), marked("stderr")).unwrap();
         let (_tx, rx) = never_stopped();
         let finished = started.finish(Vec::new(), rx).await;
         assert_eq!(finished.exit, Exit::Failure);
@@ -265,7 +300,7 @@ mod tests {
     async fn a_descendant_left_in_the_group_is_killed_when_the_leader_ends() {
         // The background job keeps the output pipe open. The run must still end
         // promptly with the leader's output, and not wait for the descendant.
-        let started = start(sh("sleep 30 & echo done")).unwrap();
+        let started = start(sh("sleep 30 & echo done"), marked("descendant")).unwrap();
         let (_tx, rx) = never_stopped();
         let finished = started.finish(Vec::new(), rx).await;
         assert_eq!(finished.stdout, b"done\n");
@@ -273,8 +308,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_descendant_that_leaves_the_group_is_killed_by_its_marker() {
+        // `setsid` moves the background job into a session of its own, so only the
+        // marker can find it. The run must end and leave no marked process behind.
+        let started = start(sh("setsid sleep 30 & echo done"), marked("escaped")).unwrap();
+        let (_tx, rx) = never_stopped();
+        let finished = started.finish(Vec::new(), rx).await;
+        assert_eq!(finished.stdout, b"done\n");
+        assert!(process::pids_with_marker(MARKER_NAME, "escaped")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn a_stop_ends_the_whole_group_and_is_reported_as_a_stop() {
-        let started = start(sh("sleep 30")).unwrap();
+        let started = start(sh("sleep 30"), marked("stop")).unwrap();
         let (tx, rx) = never_stopped();
         tx.send(true).unwrap();
         let finished = started.finish(Vec::new(), rx).await;
@@ -284,13 +332,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_recorded_identity_names_the_process_until_it_is_reaped() {
-        let mut command = sh("cat");
-        command.env("DETACHD_RUNNER_TEST", "marked");
-        let started = start(command).unwrap();
+        let started = start(sh("cat"), marked("identity")).unwrap();
         let identity = started.identity().unwrap();
-        assert!(process::is_recorded(&identity, "DETACHD_RUNNER_TEST", "marked"));
+        assert!(process::is_recorded(&identity, MARKER_NAME, "identity"));
         let (_tx, rx) = never_stopped();
         started.finish(Vec::new(), rx).await;
-        assert!(!process::is_recorded(&identity, "DETACHD_RUNNER_TEST", "marked"));
+        assert!(!process::is_recorded(&identity, MARKER_NAME, "identity"));
     }
 }

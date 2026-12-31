@@ -41,7 +41,7 @@ use crate::{
         },
         process::{self, Identity},
     },
-    domain::{ExecutionId, NativeSessionId, SessionId},
+    domain::{AbsolutePath, Access, ExecutionId, NativeSessionId, SessionId, access},
     messaging::{Destination, Markdown},
 };
 
@@ -101,36 +101,31 @@ impl Handle {
 }
 
 /// Settles what a previous daemon left behind. Runs under the instance locks, before
-/// the scheduler starts. A recorded process is stopped only if it still matches its
-/// identity and marker, and an unrecorded one only if it leads its own group.
+/// the scheduler starts. A recorded leader is stopped only while it still matches
+/// its identity and marker. Every process carrying the run's marker is then stopped,
+/// so descendants survive neither a dead leader nor a daemon crash.
 pub fn recover_interrupted_runs(database: &mut Database) -> Result<usize, ExecutionError> {
     for run in database.interrupted_runs()? {
-        match &run.identity {
-            Some(recorded) => {
-                let identity = Identity {
-                    pid: recorded.pid,
-                    start_ticks: recorded.start_ticks,
-                    boot_id: recorded.boot_id.clone(),
-                };
-                let signalled = process::kill_recorded_group(
-                    &identity,
-                    EXECUTION_NONCE_ENV,
-                    &run.nonce,
-                    libc::SIGKILL,
-                );
-                if let Err(error) = signalled {
-                    tracing::error!(%error, "a process of an interrupted run could not be stopped");
-                }
+        if let Some(recorded) = &run.identity {
+            let identity = Identity {
+                pid: recorded.pid,
+                start_ticks: recorded.start_ticks,
+                boot_id: recorded.boot_id.clone(),
+            };
+            let signalled = process::kill_recorded_group(
+                &identity,
+                EXECUTION_NONCE_ENV,
+                &run.nonce,
+                libc::SIGKILL,
+            );
+            if let Err(error) = signalled {
+                tracing::error!(%error, "a process of an interrupted run could not be stopped");
             }
-            None => {
-                let pids =
-                    process::pids_with_marker(EXECUTION_NONCE_ENV, &run.nonce).unwrap_or_default();
-                for pid in pids.into_iter().filter(|pid| process::leads_group(*pid)) {
-                    if let Err(error) = process::signal_group(pid, libc::SIGKILL) {
-                        tracing::error!(%error, "a process of an interrupted run could not be stopped");
-                    }
-                }
-            }
+        }
+        if let Err(error) =
+            process::signal_marked(EXECUTION_NONCE_ENV, &run.nonce, libc::SIGKILL)
+        {
+            tracing::error!(%error, "a process of an interrupted run could not be stopped");
         }
     }
     database.recover_interrupted(crate::outbox::now_ms())
@@ -322,8 +317,8 @@ async fn execute(
     run: &ClaimedRun,
     stopping: watch::Receiver<bool>,
 ) -> Ending {
-    if !directory_available(run.working_dir.as_path()).await {
-        return failed("directory_unavailable");
+    if !still_authorized(database, &run.working_dir).await {
+        return failed("not_authorized");
     }
     if *stopping.borrow() {
         return cancelled("cancelled");
@@ -338,7 +333,11 @@ async fn execute(
         },
         run.working_dir.as_path(),
     );
-    let started = match runner::start(command) {
+    let marker = runner::Marker {
+        name: EXECUTION_NONCE_ENV,
+        value: run.nonce.clone(),
+    };
+    let started = match runner::start(command, marker) {
         Ok(started) => started,
         Err(_) => return failed("not_started"),
     };
@@ -504,12 +503,27 @@ where
 
 /// Whether `dir` is still a directory. The check runs off the async workers, and a
 /// slow filesystem only delays this run's refusal.
-async fn directory_available(dir: &Path) -> bool {
-    let dir = dir.to_path_buf();
-    let check = tokio::task::spawn_blocking(move || {
-        std::fs::metadata(dir).is_ok_and(|metadata| metadata.is_dir())
-    });
-    matches!(time::timeout(DIRECTORY_CHECK, check).await, Ok(Ok(true)))
+/// Re-checks at execution time that the session's directory still resolves to the
+/// path it was recorded with, and that its most specific project is enabled. A
+/// symlink that now points elsewhere, a removed directory or a disabled project
+/// stops the run before anything is started.
+async fn still_authorized(database: &Worker, dir: &AbsolutePath) -> bool {
+    let probe = dir.clone();
+    let resolved = tokio::task::spawn_blocking(move || std::fs::canonicalize(probe.as_path()));
+    let same_place = matches!(
+        time::timeout(DIRECTORY_CHECK, resolved).await,
+        Ok(Ok(Ok(found))) if found == dir.as_path()
+    );
+    if !same_place {
+        return false;
+    }
+    let dir = dir.clone();
+    let allowed = query(database, move |db| {
+        let projects = db.projects().map_err(ExecutionError::Store)?;
+        Ok(matches!(access(projects, &dir), Access::Allowed(_)))
+    })
+    .await;
+    allowed == Some(true)
 }
 
 /// Resolves once a stop has been requested. A dropped sender cannot request one.
@@ -705,9 +719,110 @@ mod tests {
         assert!(matches!(
             ending,
             Ending::Failed {
-                reason: "directory_unavailable",
+                reason: "not_authorized",
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_directory_recorded_through_a_symlink_is_refused() {
+        // The recorded path no longer resolves to itself, so the run is not started.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (_root, worker) = queued(&link);
+        let run = claim(&worker).await;
+        let (_stop, stopping) = not_stopped();
+
+        let ending = execute(&worker, &fake_claude(), Profile::Edit, &run, stopping).await;
+        assert!(matches!(
+            ending,
+            Ending::Failed {
+                reason: "not_authorized",
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_project_is_disabled_after_its_claim_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        let run = claim(&worker).await;
+        worker
+            .run(|db| {
+                db.connection()
+                    .execute("UPDATE projects SET enabled = 0", [])
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        let (_stop, stopping) = not_stopped();
+
+        let ending = execute(&worker, &fake_claude(), Profile::Edit, &run, stopping).await;
+        assert!(matches!(
+            ending,
+            Ending::Failed {
+                reason: "not_authorized",
+                ..
+            }
+        ));
+    }
+
+    /// A scheduler over `worker` that has not started. Its binary is the fake.
+    fn scheduler_over(worker: Worker) -> Scheduler {
+        let (_stop, stopping) = not_stopped();
+        let settings = Settings {
+            binary: fake_claude(),
+            profile: Profile::Edit,
+            concurrency: 4,
+        };
+        Scheduler::new(Arc::new(worker), settings, stopping)
+    }
+
+    #[tokio::test]
+    async fn a_busy_native_session_keeps_its_prompt_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("listing.json"),
+            format!(r#"[{{"sessionId":"{NATIVE}","status":"busy"}}]"#),
+        )
+        .unwrap();
+        let (_root, worker) = queued(dir.path());
+        let mut scheduler = scheduler_over(worker);
+
+        scheduler.start_runs().await;
+
+        assert!(scheduler.runs.is_empty());
+        assert_eq!(state_of_run(&scheduler.database).await, "queued");
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_cannot_be_read_keeps_the_prompt_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("listing.json"), "not json").unwrap();
+        let (_root, worker) = queued(dir.path());
+        let mut scheduler = scheduler_over(worker);
+
+        scheduler.start_runs().await;
+
+        assert!(scheduler.runs.is_empty());
+        assert_eq!(state_of_run(&scheduler.database).await, "queued");
+    }
+
+    #[tokio::test]
+    async fn a_free_session_is_claimed_and_its_run_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        let mut scheduler = scheduler_over(worker);
+
+        scheduler.start_runs().await;
+        let finished = scheduler.runs.join_next().await;
+
+        assert!(matches!(finished, Some(Ok(_))));
+        assert_eq!(state_of_run(&scheduler.database).await, "completed");
     }
 }

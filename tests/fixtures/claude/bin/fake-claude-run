@@ -1,9 +1,12 @@
 #!/bin/sh
-# Stand-in for `claude` in scheduler tests. `agents` lists nothing. A run reads its
+# Stand-in for `claude` in scheduler tests. `agents` prints `listing.json` from the
+# working directory when there is one, and nothing otherwise. A run reads its
 # prompt, then prints a result for the session named by its last argument, echoing
 # its arguments so that the test can check them.
 case "$1" in
-    agents) echo '[]'; exit 0 ;;
+    agents)
+        if [ -f listing.json ]; then cat listing.json; else echo '[]'; fi
+        exit 0 ;;
 esac
 cat > /dev/null
 for id; do :; done
