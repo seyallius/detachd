@@ -25,6 +25,8 @@ use crate::{
 pub(crate) enum ExecutionError {
     #[error("no execution has that id")]
     NotFound,
+    #[error(transparent)]
+    Store(super::projects::StoreError),
     #[error("this execution has no reply waiting for the outbox")]
     NoPendingReply,
     #[error(transparent)]
@@ -478,14 +480,12 @@ fn stale_unless(changed: bool) -> Result<(), ExecutionError> {
 mod tests {
     use super::*;
     use crate::{
-        adapters::persistence::{
-            inbound::{Accepted, NewPrompt},
-            outbox::EnqueueError,
-        },
+        adapters::persistence::outbox::EnqueueError,
         domain::{
             AbsolutePath, AgentKind, MessageId, NativeSession, NativeSessionId, Project,
             ProjectName, Session,
         },
+        messaging::{Content, Inbound, Received, Update},
     };
 
     const NOW: i64 = 1_000;
@@ -518,22 +518,38 @@ mod tests {
         session.id
     }
 
+    /// Queues a prompt for `session` through the routing path: the message replies to
+    /// an anchor message that the session owns, as a session's outbound message would.
     fn accept(db: &mut Database, session: &SessionId, message: &str, update: i64) -> ExecutionId {
         let instance = ProviderInstanceId::new("telegram:test#1").unwrap();
-        let conversation = ConversationId::new("42").unwrap();
-        let message = MessageId::new(message).unwrap();
-        let prompt = NewPrompt {
-            update_id: update,
-            instance: &instance,
-            conversation: &conversation,
-            message: &message,
-            session,
-            prompt: "do it",
+        let anchor = format!("anchor-{session}");
+        db.connection()
+            .execute(
+                "INSERT OR IGNORE INTO message_mappings \
+                 (provider_instance, conversation_id, message_id, session_id) \
+                 VALUES (?1, '42', ?2, ?3)",
+                rusqlite::params![instance.as_str(), anchor, session.to_string()],
+            )
+            .unwrap();
+        let prompt = Update {
+            id: update,
+            received: Received::Message(Inbound {
+                conversation: ConversationId::new("42").unwrap(),
+                message: MessageId::new(message).unwrap(),
+                reply_to: Some(MessageId::new(anchor).unwrap()),
+                content: Content::Text("do it".to_owned()),
+            }),
         };
-        match db.accept_prompt(&prompt, NOW).unwrap() {
-            Accepted::Queued(id) => id,
-            other => panic!("expected a queued execution, got {other:?}"),
-        }
+        db.process_inbound(&instance, &[prompt], NOW).unwrap();
+        let id: String = db
+            .connection()
+            .query_row(
+                "SELECT id FROM executions WHERE prompt_message_id = ?1",
+                [message],
+                |row| row.get(0),
+            )
+            .expect("the prompt was queued");
+        id.parse().unwrap()
     }
 
     fn claim(db: &mut Database, session: &SessionId) -> ClaimOutcome {
