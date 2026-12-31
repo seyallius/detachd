@@ -79,7 +79,9 @@ pub struct Run<'a> {
 
 /// The arguments of a run. The prompt is written to standard input, not passed
 /// here, so it cannot be read as a flag and is not limited by argument size. The
-/// session id comes last, so no variadic flag can take it as a value.
+/// session id comes last, so no variadic flag can take it as a value. Callers must
+/// have checked it with [`is_session_uuid`]: a UUID never begins with `-`, so it
+/// cannot be read as an option.
 pub fn arguments(run: Run<'_>) -> Vec<OsString> {
     let session = if run.resume { "--resume" } else { "--session-id" };
     [
@@ -102,6 +104,14 @@ pub fn arguments(run: Run<'_>) -> Vec<OsString> {
     .into_iter()
     .map(OsString::from)
     .collect()
+}
+
+/// Whether a native session id is a canonical lower-case hyphenated UUID, which is
+/// the only form Claude Code issues. Anything else is refused before a run starts,
+/// so an id can never be read as an option.
+pub fn is_session_uuid(native: &NativeSessionId) -> bool {
+    uuid::Uuid::parse_str(native.as_str())
+        .is_ok_and(|parsed| parsed.hyphenated().to_string() == native.as_str())
 }
 
 /// Claude Code in `dir` with the parent session's variables removed. Its arguments
@@ -299,6 +309,17 @@ mod tests {
                 ID,
             ]
         );
+    }
+
+    #[test]
+    fn only_a_canonical_uuid_is_accepted_as_a_native_session_id() {
+        let accepted = |text: &str| is_session_uuid(&NativeSessionId::new(text).unwrap());
+        assert!(accepted(ID));
+        assert!(!accepted("--dangerously-skip-permissions"));
+        assert!(!accepted("-p"));
+        assert!(!accepted(&ID.to_uppercase()));
+        assert!(!accepted(&format!("{{{ID}}}")));
+        assert!(!accepted(&ID.replace('-', "")));
     }
 
     #[test]

@@ -334,6 +334,9 @@ async fn execute(
     if *stopping.borrow() {
         return cancelled("cancelled");
     }
+    if !claude::is_session_uuid(&run.native) {
+        return failed("native_session_invalid");
+    }
     let command = claude::command(
         binary,
         claude::Run {
