@@ -45,11 +45,11 @@ pub(crate) enum ExecutionError {
 
 /// Failure reason for a run that Claude Code answered with an API error. The
 /// native session exists by then, so later runs resume it.
-pub(crate) const REASON_API_ERROR: &str = "api_error";
+pub const REASON_API_ERROR: &str = "api_error";
 
 /// Failure reason for a run whose result reported denied tool permissions. The
 /// native session exists by then, so later runs resume it.
-pub(crate) const REASON_PERMISSION_DENIED: &str = "permission_denied";
+pub const REASON_PERMISSION_DENIED: &str = "permission_denied";
 
 /// A run handed to the runner: everything it needs, nothing from the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,8 +108,16 @@ pub(crate) enum Outcome<'a> {
         reason: &'a str,
         reply: Option<&'a Markdown>,
     },
+    /// Stopped by Detachd without a valid result. `reply` tells the owner.
     Cancelled {
         reason: &'a str,
+        reply: Option<&'a Markdown>,
+    },
+    /// The outcome cannot be observed. The session stays held until the owner
+    /// resolves the run, and `reply` tells the owner why.
+    Uncertain {
+        reason: &'a str,
+        reply: &'a Markdown,
     },
 }
 
@@ -379,7 +387,12 @@ fn settle_in(
     let (next, reason, reply) = match outcome {
         Outcome::Completed { reply } => (ExecutionState::Completed, None, Some(reply)),
         Outcome::Failed { reason, reply } => (ExecutionState::Failed, Some(reason), reply),
-        Outcome::Cancelled { reason } => (ExecutionState::Cancelled, Some(reason), None),
+        Outcome::Cancelled { reason, reply } => {
+            (ExecutionState::Cancelled, Some(reason), reply)
+        }
+        Outcome::Uncertain { reason, reply } => {
+            (ExecutionState::Uncertain, Some(reason), Some(reply))
+        }
     };
     let row = load(tx, id)?;
     let from = row.state;

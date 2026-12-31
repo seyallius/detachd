@@ -12,6 +12,7 @@ mod sessions;
 mod turns;
 mod worker;
 
+pub(crate) use executions::{REASON_API_ERROR, REASON_PERMISSION_DENIED};
 pub(crate) use inbound::Direct;
 pub(crate) use outbox::{Claim, Part, Settled, Settlement, Stats, Work};
 pub(crate) use projects::StoreError;
