@@ -2,9 +2,11 @@
 -- A managed run starts a new native session with `--session-id` and continues an
 -- existing one with `--resume`, so the two cases must not be confused.
 --
--- Sessions recorded before this migration came from Claude Code hooks, which only
--- fire for sessions that already exist, so they are marked started. New sessions
--- from `/new` start at 0 and are marked once a run proves the session exists.
+-- Every session that exists when this migration runs is marked started. Most came
+-- from Claude Code hooks, which fire only for sessions that already exist. A session
+-- created by `/new` before this migration, which never ran, is marked started too.
+-- Its first managed run then uses `--resume`, fails once with `session_missing`, and
+-- settling that run sets the marker back to 0, so the next run creates the session.
 ALTER TABLE sessions
     ADD COLUMN native_started INTEGER NOT NULL DEFAULT 0 CHECK (native_started IN (0, 1));
 

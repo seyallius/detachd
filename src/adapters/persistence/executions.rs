@@ -563,6 +563,19 @@ fn settle_in(
         }
     };
     let row = load(tx, id)?;
+    // A settlement repeated after an ambiguous commit finds the outcome already
+    // recorded. It changes nothing and queues nothing, so no reply is sent twice.
+    let recorded_reason: Option<String> = tx.query_row(
+        "SELECT reason FROM executions WHERE id = ?1",
+        [id.to_string()],
+        |found| found.get(0),
+    )?;
+    if row.state == next && recorded_reason.as_deref() == reason {
+        return Ok(Settled {
+            state: next,
+            response: Ok(None),
+        });
+    }
     let from = row.state;
     advance(tx, id, next)?;
     let changed = tx.execute(
@@ -1004,13 +1017,33 @@ mod tests {
             .settle_execution(&id, Outcome::Completed { reply: &oversized }, NOW)
             .unwrap();
 
-        assert!(matches!(
-            settled.response,
-            Err(EnqueueError::TooLarge { .. })
-        ));
+        // The outcome is recorded, and the owner gets a short notice in its place.
         assert_eq!(state_of(&db, &id), "completed");
-        // Only the prompt's short acknowledgment may be queued; the refused reply must
-        // not be stored in any form.
+        let notice = settled
+            .response
+            .expect("the omission is queued")
+            .expect("a notice is queued");
+        let (content, conversation): (String, String) = db
+            .connection()
+            .query_row(
+                "SELECT content, conversation_id FROM outbox WHERE id = ?1",
+                [notice.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(content.contains("was left out"));
+        assert!(content.len() < 1000);
+        // The notice goes to the run's own destination, not wherever the owner is now.
+        let original: String = db
+            .connection()
+            .query_row(
+                "SELECT conversation_id FROM executions WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(conversation, original);
+        // The oversized payload itself is not stored in any form.
         assert_eq!(
             count(
                 &db,
@@ -1019,6 +1052,76 @@ mod tests {
             0
         );
         assert!(db.pending_replies().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_repeated_settlement_after_an_ambiguous_commit_queues_nothing_twice() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+        let reply = Markdown::new("the answer").unwrap();
+        db.settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+        let queued = count(&db, "SELECT count(*) FROM outbox");
+
+        // The same outcome again, as a retry does when the first commit's acknowledgment
+        // was lost. Nothing changes and nothing is queued.
+        let again = db
+            .settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+        assert_eq!(again.state, ExecutionState::Completed);
+        assert!(matches!(again.response, Ok(None)));
+        assert_eq!(count(&db, "SELECT count(*) FROM outbox"), queued);
+
+        // A different outcome for a settled run is still refused.
+        assert!(
+            db.settle_execution(
+                &id,
+                Outcome::Failed {
+                    reason: "api_error",
+                    reply: None,
+                },
+                NOW,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_exhausted_pending_budget_keeps_a_notice_in_place_of_the_reply() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+        // An earlier reply to the same destination already fills the pending budget, so
+        // this reply has to wait, and there is no room to keep it.
+        let earlier = accept(&mut db, &session, "m2", 2);
+        let filler = "x".repeat(usize::try_from(MAX_PENDING_BYTES).unwrap());
+        db.connection()
+            .execute(
+                "UPDATE executions SET pending_reply = ?1 WHERE id = ?2",
+                params![filler, earlier.to_string()],
+            )
+            .unwrap();
+
+        let reply = Markdown::new("a reply that cannot be kept").unwrap();
+        let settled = db
+            .settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+
+        // The outcome is recorded, and the owner is told the reply was left out.
+        assert_eq!(state_of(&db, &id), "completed");
+        assert!(matches!(settled.response, Ok(None)));
+        let kept: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT pending_reply FROM executions WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some(OMITTED_REPLY));
     }
 
     #[test]
