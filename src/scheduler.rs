@@ -119,12 +119,8 @@ pub fn recover_interrupted_runs(database: &mut Database) -> Result<usize, Execut
                 start_ticks: recorded.start_ticks,
                 boot_id: recorded.boot_id.clone(),
             };
-            let signalled = process::signal_recorded(
-                &identity,
-                EXECUTION_NONCE_ENV,
-                &run.nonce,
-                libc::SIGKILL,
-            );
+            let signalled =
+                process::signal_recorded(&identity, EXECUTION_NONCE_ENV, &run.nonce, libc::SIGKILL);
             if let Err(error) = signalled {
                 tracing::error!(%error, "a process of an interrupted run could not be stopped");
             }
@@ -241,6 +237,45 @@ impl Scheduler {
         for (id, ending) in std::mem::take(&mut self.unsettled) {
             if let Some(ending) = settle_outcome(&self.database, id, ending).await {
                 self.keep(id, ending);
+            }
+        }
+    }
+
+    async fn pass(&mut self) {
+        self.stops.retain(|_, stop| !stop.is_closed());
+        self.reap_adopted().await;
+        self.retry_unsettled().await;
+        self.retry_replies().await;
+        self.request_cancels().await;
+        self.start_runs().await;
+    }
+
+    async fn retry_replies(&self) {
+        let Some(pending) = query(&self.database, |db| db.pending_replies()).await else {
+            return;
+        };
+        // A refused reply holds back later replies to the same destination, and only
+        // those, so the owner's order is kept and other destinations still flow.
+        let mut held: Vec<Destination> = Vec::new();
+        for PendingReply { id, destination } in pending {
+            if held.contains(&destination) {
+                continue;
+            }
+            let now = crate::outbox::now_ms();
+            match self
+                .database
+                .run(move |db| db.retry_pending_reply(&id, now))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::info!(%error, "a reply is still waiting for room in the queue");
+                    held.push(destination);
+                }
+                Err(_) => {
+                    tracing::error!("the database worker failed while retrying a reply");
+                    held.push(destination);
+                }
             }
         }
     }
@@ -540,12 +575,6 @@ fn text(reply: &str, fallback: &str) -> Markdown {
         Ok(markdown) => markdown,
         Err(_) => Markdown::new(fallback).expect("the fallback notification text is never blank"),
     }
-}
-
-/// Why a settlement failed. A transient failure may clear, so it is retried.
-enum SettleFailure {
-    Transient(String),
-    Permanent(String),
 }
 
 /// Why one settlement attempt failed. A transient failure may clear, so it is retried.
@@ -1247,7 +1276,11 @@ mod tests {
         // A stand-in that leaves a file behind if it is ever started.
         let launched = dir.path().join("launched");
         let probe = dir.path().join("claude-probe");
-        std::fs::write(&probe, format!("#!/bin/sh\ntouch '{}'\n", launched.display())).unwrap();
+        std::fs::write(
+            &probe,
+            format!("#!/bin/sh\ntouch '{}'\n", launched.display()),
+        )
+        .unwrap();
         std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (_stop, stopping) = not_stopped();
 
@@ -1272,7 +1305,10 @@ mod tests {
         worker
             .run(|db| {
                 db.connection()
-                    .execute("UPDATE executions SET state = 'cancelled'", [])
+                    .execute(
+                        "UPDATE executions SET state = 'cancelled', finished_ms = 1",
+                        [],
+                    )
                     .unwrap()
             })
             .await
@@ -1285,7 +1321,7 @@ mod tests {
         assert!(kept.is_none(), "a final run has nothing left to record");
         assert_eq!(state_of_run(&scheduler.database).await, "cancelled");
         assert_eq!(
-            count_outbox(&scheduler.database, "ran:").await,
+            count_outbox(&scheduler.database, "would be a second answer").await,
             0,
             "no reply is queued for it"
         );
@@ -1298,7 +1334,10 @@ mod tests {
         let run = claim(&worker).await;
         // Every change of state is refused while the trigger exists.
         worker
-            .run(|db| {
+            .run(move |db| {
+                db.connection()
+                    .execute("UPDATE executions SET state = 'running', child_pid = 123, child_start_ticks = 1, boot_id = 'test-boot' WHERE id = ?1", [run.id.to_string()])
+                    .unwrap();
                 db.connection()
                     .execute_batch(
                         "CREATE TRIGGER refuse_settle BEFORE UPDATE OF state ON executions
@@ -1314,7 +1353,7 @@ mod tests {
         let kept = settle_outcome(&scheduler.database, run.id, Ending::Completed(reply))
             .await
             .expect("the outcome is kept, not dropped");
-        assert_eq!(state_of_run(&scheduler.database).await, "claimed");
+        assert_eq!(state_of_run(&scheduler.database).await, "running");
 
         // Once the database accepts the write, the same outcome is recorded once.
         scheduler

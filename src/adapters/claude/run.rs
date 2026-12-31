@@ -238,7 +238,10 @@ pub fn classify(
     if result.is_error == Some(true) {
         return Verdict::ApiError;
     }
-    if let Some(denials) = result.permission_denials.filter(|denials| !denials.is_empty()) {
+    if let Some(denials) = result
+        .permission_denials
+        .filter(|denials| !denials.is_empty())
+    {
         return Verdict::PermissionDenied {
             reply,
             denied: denials.len(),

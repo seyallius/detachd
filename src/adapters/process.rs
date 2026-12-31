@@ -455,7 +455,11 @@ mod tests {
 
     #[test]
     fn a_marked_process_that_cannot_be_stopped_is_reported_not_forgotten() {
-        let mut child = Command::new("sleep").arg("30").env(NAME, "unstoppable").spawn().unwrap();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .env(NAME, "unstoppable")
+            .spawn()
+            .unwrap();
         // Signal 0 checks the process and kills nothing, so the process stays marked
         // throughout, and the sweep must report that rather than return success.
         let result = signal_marked_within(NAME, "unstoppable", 0, Duration::from_millis(200));

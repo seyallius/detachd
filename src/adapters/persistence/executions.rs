@@ -37,7 +37,9 @@ const MAX_NOTIFICATION_BYTES_USIZE: usize = outbox::MAX_NOTIFICATION_BYTES as us
 /// The notice that replaces a reply Detachd cannot send or keep. It names the run's
 /// outcome, so the owner still learns what happened. Short by construction.
 fn omission(state: ExecutionState, reason: Option<&str>, cause: &str) -> Markdown {
-    let reason = reason.map(|reason| format!(" ({reason})")).unwrap_or_default();
+    let reason = reason
+        .map(|reason| format!(" ({reason})"))
+        .unwrap_or_default();
     Markdown::new(format!(
         "The reply was left out: {cause}. The run ended as {}{reason}.",
         state.as_str()
@@ -582,7 +584,10 @@ fn settle_in(
             replacement = omission(
                 next,
                 reason,
-                &format!("it is {} bytes, larger than Detachd can send", content.as_str().len()),
+                &format!(
+                    "it is {} bytes, larger than Detachd can send",
+                    content.as_str().len()
+                ),
             );
             Some(&replacement)
         }
@@ -651,9 +656,6 @@ fn settle_in(
             ) => {
                 store_pending(tx, id, content, &budget_notice(next, reason))?;
                 Err(refused)
-            }
-            Err(refused) => Err(refused),
-                }
             }
             Err(refused) => Err(refused),
         },
@@ -1220,7 +1222,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_run_cannot_settle_again_and_a_claimed_run_cannot_complete() {
+    fn a_repeated_settlement_is_idempotent_and_a_claimed_run_cannot_complete() {
         let (_dir, mut db, _, session) = database();
         let id = accept(&mut db, &session, "m1", 1);
         let reply = Markdown::new("done").unwrap();
@@ -1234,10 +1236,10 @@ mod tests {
         db.mark_running(&id, &identity(10)).unwrap();
         db.settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
             .unwrap();
-        assert!(matches!(
-            db.settle_execution(&id, Outcome::Completed { reply: &reply }, NOW),
-            Err(ExecutionError::Transition(_))
-        ));
+        let before = count(&db, "SELECT count(*) FROM outbox");
+        db.settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+        assert_eq!(count(&db, "SELECT count(*) FROM outbox"), before);
     }
 
     #[test]
@@ -1657,7 +1659,10 @@ mod tests {
             .unwrap();
 
         // The notice cannot be queued yet, so it waits in place of the reply.
-        assert!(matches!(settled.response, Err(EnqueueError::QueueFull { .. })));
+        assert!(matches!(
+            settled.response,
+            Err(EnqueueError::QueueFull { .. })
+        ));
         let kept: Option<String> = db
             .connection()
             .query_row(
