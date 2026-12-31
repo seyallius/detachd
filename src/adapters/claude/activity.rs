@@ -69,9 +69,14 @@ pub fn busy_for(listing: &[u8], native: &NativeSessionId) -> Activity {
     let Ok(Value::Array(entries)) = serde_json::from_slice::<Value>(listing) else {
         return Activity::Unknown;
     };
-    let listed = entries.iter().any(|entry| {
-        entry.get("sessionId").and_then(Value::as_str) == Some(native.as_str())
-    });
+    // An entry we cannot identify could be the session, so it holds the session.
+    let mut listed = false;
+    for entry in &entries {
+        match entry.get("sessionId").and_then(Value::as_str) {
+            Some(id) => listed |= id == native.as_str(),
+            None => return Activity::Unknown,
+        }
+    }
     if listed {
         Activity::Busy
     } else {
@@ -112,6 +117,10 @@ mod tests {
     fn a_listing_that_cannot_be_understood_holds_the_session() {
         assert_eq!(busy_for(b"not json", &native()), Activity::Unknown);
         assert_eq!(busy_for(b"{}", &native()), Activity::Unknown);
+        let no_id = r#"[{"name":"p","status":"idle"}]"#;
+        assert_eq!(busy_for(no_id.as_bytes(), &native()), Activity::Unknown);
+        let numeric_id = r#"[{"sessionId":42}]"#;
+        assert_eq!(busy_for(numeric_id.as_bytes(), &native()), Activity::Unknown);
         let oversized = vec![b' '; (MAX_LISTING + 1) as usize];
         assert_eq!(busy_for(&oversized, &native()), Activity::Unknown);
     }
