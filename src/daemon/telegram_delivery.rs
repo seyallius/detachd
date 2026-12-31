@@ -42,6 +42,9 @@ use crate::{
 /// The bot id the mock reports, which the dummy token carries.
 const BOT: u64 = 123;
 const CHAT: i64 = 42;
+/// Each daemon start verifies the bot and chat once for delivery and once for the
+/// inbound poller, so each verification request is seen this many times.
+const VERIFICATIONS: usize = 2;
 /// Bounds every wait. A transient failure waits one second before its retry.
 const WAIT: Duration = Duration::from_secs(20);
 const SERVER_ERROR: &str = r#"{"ok":false,"error_code":500,"description":"Internal Server Error"}"#;
@@ -85,17 +88,26 @@ fn settings(base: &str) -> TelegramSettings {
 
 /// The Bot API as the mock serves it, for the dummy token only. `scripted` answers
 /// the first sends in order. `gate` holds the first send until the test releases
-/// it. Accepted messages get ids 1, 2, ...
+/// it. Accepted messages get ids 1, 2, ... Polls are held for their timeout, as
+/// Telegram holds them, and then report nothing new.
 fn bot(
     scripted: Vec<Reply>,
     gate: Option<mpsc::Receiver<()>>,
-) -> impl Fn(&str, &str) -> Reply + Send + 'static {
+) -> impl Fn(&str, &str) -> Reply + Send + Sync + 'static {
     let scripted = Mutex::new(VecDeque::from(scripted));
     let gate = Mutex::new(gate);
     let ids = AtomicUsize::new(0);
-    move |path, _body| {
+    move |path, body| {
         if !path.starts_with(&format!("/bot{TOKEN}/")) {
             return reply(401, UNAUTHORIZED);
+        }
+        if path.ends_with("/getUpdates") {
+            let timeout = serde_json::from_str::<Value>(body)
+                .ok()
+                .and_then(|poll| poll["timeout"].as_u64())
+                .unwrap_or(0);
+            thread::sleep(Duration::from_secs(timeout));
+            return reply(200, r#"{"ok":true,"result":[]}"#);
         }
         if !path.ends_with("/sendMessage") {
             return healthy(path);
@@ -241,11 +253,11 @@ fn starts_with_a_valid_configuration_and_a_dummy_token_then_stops_cleanly() {
 
     let daemon = start(&env.paths, Some(settings(&mock.base)), None);
     wait_until("the bot and chat to be verified", || {
-        mock.count("/getChat") == 1
+        mock.count("/getChat") == VERIFICATIONS
     });
     daemon.shutdown().unwrap();
 
-    assert_eq!(mock.count("/getMe"), 1);
+    assert_eq!(mock.count("/getMe"), VERIFICATIONS);
     assert_eq!(
         mock.count("/sendMessage"),
         0,
@@ -288,6 +300,25 @@ fn a_session_bound_notification_is_delivered_and_its_outcome_recorded_together()
     assert_eq!(consistent, 1);
     let mappings: i64 = query(&env.paths, "SELECT count(*) FROM message_mappings");
     assert_eq!(mappings, 1);
+}
+
+#[test]
+fn a_held_poll_does_not_delay_a_notification() {
+    let env = Env::new();
+    // The poller's first request is held for its full timeout, as Telegram holds it.
+    let mock = Mock::start(bot(vec![], None));
+    let settings = settings(&mock.base);
+    let instance = instance_id(&settings.api_url, BOT).unwrap();
+    let ids = seed(&env.paths, &instance, &["sent during a poll"]);
+
+    let daemon = start(&env.paths, Some(settings), None);
+    wait_until("the notification to be delivered", || {
+        state(&env.paths, &ids[0]) == "delivered"
+    });
+    daemon.shutdown().unwrap();
+
+    assert_eq!(sent_texts(&mock), ["sent during a poll"]);
+    assert_eq!(mock.count("/getUpdates"), 1, "the poll was in flight");
 }
 
 #[test]
@@ -363,7 +394,7 @@ fn a_changed_destination_holds_its_notifications_and_reverting_resumes_them() {
     // queued notification belongs to the old one, so it is not claimed.
     let changed = start(&env.paths, Some(settings(&new.base)), None);
     wait_until("the changed endpoint to be verified", || {
-        new.count("/getChat") == 1
+        new.count("/getChat") == VERIFICATIONS
     });
     changed.shutdown().unwrap();
 
