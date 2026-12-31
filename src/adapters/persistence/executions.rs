@@ -19,8 +19,26 @@ use crate::{
         AbsolutePath, ConversationId, DomainError, ExecutionId, ExecutionState, NativeSessionId,
         NotificationId, ProjectId, ProviderInstanceId, SessionId,
     },
-    messaging::Markdown,
+    messaging::{Destination, Markdown},
 };
+
+/// Failure reason for a run that was interrupted by a restart. Its outcome is not
+/// observed, so it is uncertain and never replayed.
+pub const REASON_INTERRUPTED: &str = "interrupted";
+
+/// Replies held for a full queue or for an earlier reply to the same destination
+/// are kept in total up to this many bytes. Beyond it, a reply is replaced by a
+/// notice, so that storage stays bounded without dropping the outcome.
+const MAX_PENDING_BYTES: i64 = 4 * 1024 * 1024;
+
+/// What replaces a reply that cannot be kept in full.
+const OMITTED_REPLY: &str =
+    "The reply was left out: too many replies are waiting to be delivered. The run's outcome is recorded.";
+
+/// Text of the notice sent when a run is found interrupted at startup.
+pub const INTERRUPTED_NOTICE: &str =
+    "Detachd stopped while this prompt was starting or running, so its outcome is unknown. \
+     It will not run again automatically, and its session is held until the outcome is resolved.";
 
 /// A failed execution operation. Nothing was changed.
 #[derive(Debug, thiserror::Error)]
@@ -146,6 +164,22 @@ pub(crate) enum Resolution {
     Failed,
 }
 
+/// A run that was starting or running when the daemon stopped. The identity is
+/// present only if it was recorded before the stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Interrupted {
+    pub id: ExecutionId,
+    pub nonce: String,
+    pub identity: Option<ProcessIdentity>,
+}
+
+/// A reply waiting for the outbox, with the destination it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingReply {
+    pub id: ExecutionId,
+    pub destination: Destination,
+}
+
 /// The stored fields that transitions and claims need.
 struct Row {
     state: ExecutionState,
@@ -218,17 +252,36 @@ impl Database {
         })
     }
 
-    /// Marks every claimed or running run uncertain. Run this only at daemon start,
-    /// under the instance locks, when no run can still be in progress. Returns how
+    /// Marks every claimed or running run uncertain, and queues the owner a notice
+    /// for each, in the same transaction. Run this only at daemon start, under the
+    /// instance locks, after any surviving process has been stopped. Returns how
     /// many runs were marked.
     pub(crate) fn recover_interrupted(&mut self, now_ms: i64) -> Result<usize, ExecutionError> {
-        Ok(self.immediate(|tx| -> rusqlite::Result<usize> {
-            tx.execute(
-                "UPDATE executions SET state = 'uncertain', reason = 'interrupted', \
-                 finished_ms = ?1 WHERE state IN ('claimed', 'running')",
-                [now_ms],
-            )
-        })?)
+        self.immediate(|tx| -> Result<usize, ExecutionError> {
+            let ids = {
+                let mut statement = tx.prepare(
+                    "SELECT id FROM executions WHERE state IN ('claimed', 'running') \
+                     ORDER BY sequence",
+                )?;
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let notice = Markdown::new(INTERRUPTED_NOTICE).map_err(ExecutionError::Corrupt)?;
+            for text in &ids {
+                let id: ExecutionId = text.parse().map_err(ExecutionError::Corrupt)?;
+                settle_in(
+                    tx,
+                    &id,
+                    Outcome::Uncertain {
+                        reason: REASON_INTERRUPTED,
+                        reply: &notice,
+                    },
+                    now_ms,
+                )?;
+            }
+            Ok(ids.len())
+        })
     }
 
     /// Queues a reply that the outbox refused earlier, now that it may have room. The
@@ -242,18 +295,129 @@ impl Database {
         self.immediate(|tx| retry_pending_in(tx, id, now_ms))
     }
 
-    /// Lists the executions whose replies are waiting for the outbox, oldest first.
-    pub(crate) fn pending_replies(&self) -> Result<Vec<ExecutionId>, ExecutionError> {
+    /// Lists the replies waiting for the outbox, oldest first, with their
+    /// destinations.
+    pub(crate) fn pending_replies(&self) -> Result<Vec<PendingReply>, ExecutionError> {
         let mut statement = self.connection().prepare(
-            "SELECT id FROM executions WHERE pending_reply IS NOT NULL ORDER BY sequence",
+            "SELECT id, provider_instance, conversation_id FROM executions \
+             WHERE pending_reply IS NOT NULL ORDER BY sequence",
         )?;
-        let ids = statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .map(|id| -> Result<ExecutionId, ExecutionError> {
-                id?.parse().map_err(ExecutionError::Corrupt)
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(id, instance, conversation)| {
+                Ok(PendingReply {
+                    id: id.parse().map_err(ExecutionError::Corrupt)?,
+                    destination: Destination {
+                        instance: ProviderInstanceId::new(instance)
+                            .map_err(ExecutionError::Corrupt)?,
+                        conversation: ConversationId::new(conversation)
+                            .map_err(ExecutionError::Corrupt)?,
+                    },
+                })
             })
-            .collect::<Result<Vec<ExecutionId>, ExecutionError>>()?;
-        Ok(ids)
+            .collect()
+    }
+
+    /// Sessions with a queued prompt in an enabled project and no active run,
+    /// oldest queued prompt first. A session that is busy is not listed, so the
+    /// scheduler never claims a prompt it cannot start.
+    pub(crate) fn sessions_with_queued(&self) -> Result<Vec<SessionId>, ExecutionError> {
+        let mut statement = self.connection().prepare(
+            "SELECT e.session_id FROM executions AS e \
+             JOIN projects AS p ON p.id = e.project_id \
+             WHERE e.state = 'queued' AND p.enabled = 1 \
+             AND NOT EXISTS (SELECT 1 FROM executions AS a WHERE a.session_id = e.session_id \
+                 AND a.state IN ('claimed', 'running', 'uncertain')) \
+             GROUP BY e.session_id ORDER BY MIN(e.sequence)",
+        )?;
+        let texts = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        texts
+            .iter()
+            .map(|text| text.parse::<SessionId>().map_err(ExecutionError::Corrupt))
+            .collect()
+    }
+
+    /// The native session id and working directory a session runs in.
+    pub(crate) fn session_target(
+        &self,
+        session: &SessionId,
+    ) -> Result<(NativeSessionId, AbsolutePath), ExecutionError> {
+        let (native, dir): (String, Vec<u8>) = self.connection().query_row(
+            "SELECT native_session_id, working_dir FROM sessions WHERE id = ?1",
+            [session.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((
+            NativeSessionId::new(native).map_err(ExecutionError::Corrupt)?,
+            AbsolutePath::new(OsString::from_vec(dir)).map_err(ExecutionError::Corrupt)?,
+        ))
+    }
+
+    /// Runs that were asked to stop and are still claimed or running.
+    pub(crate) fn cancel_requests(&self) -> Result<Vec<ExecutionId>, ExecutionError> {
+        let mut statement = self.connection().prepare(
+            "SELECT id FROM executions WHERE cancel_requested = 1 \
+             AND state IN ('claimed', 'running') ORDER BY sequence",
+        )?;
+        let texts = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        texts
+            .iter()
+            .map(|text| text.parse::<ExecutionId>().map_err(ExecutionError::Corrupt))
+            .collect()
+    }
+
+    /// The runs that were claimed or running, with what was recorded about their
+    /// processes. Read at startup, before anything is marked.
+    pub(crate) fn interrupted_runs(&self) -> Result<Vec<Interrupted>, ExecutionError> {
+        let mut statement = self.connection().prepare(
+            "SELECT id, nonce, child_pid, child_start_ticks, boot_id FROM executions \
+             WHERE state IN ('claimed', 'running') ORDER BY sequence",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(id, nonce, pid, ticks, boot)| {
+                let identity = match (pid, ticks, boot) {
+                    (Some(pid), Some(start_ticks), Some(boot_id)) => Some(ProcessIdentity {
+                        pid: u32::try_from(pid).map_err(|_| {
+                            ExecutionError::Corrupt(DomainError::UnknownValue {
+                                what: "process id",
+                                value: pid.to_string(),
+                            })
+                        })?,
+                        start_ticks,
+                        boot_id,
+                    }),
+                    _ => None,
+                };
+                Ok(Interrupted {
+                    id: id.parse().map_err(ExecutionError::Corrupt)?,
+                    nonce,
+                    identity,
+                })
+            })
+            .collect()
     }
 
     /// Records the owner's decision for an uncertain run. The run's session is
@@ -428,6 +592,12 @@ fn settle_in(
 
     let response = match reply {
         None => Ok(None),
+        // An earlier reply to the same destination is still waiting, so this one
+        // waits behind it. Otherwise the owner would receive them out of order.
+        Some(content) if held_behind(tx, &row, id)? => {
+            store_pending(tx, id, content)?;
+            Ok(None)
+        }
         Some(content) => match outbox::enqueue_solicited_in(
             tx,
             &NewNotification {
@@ -445,10 +615,7 @@ fn settle_in(
             Err(
                 refused @ (EnqueueError::QueueFull { .. } | EnqueueError::PendingBytesFull { .. }),
             ) => {
-                tx.execute(
-                    "UPDATE executions SET pending_reply = ?1 WHERE id = ?2",
-                    params![content.as_str(), id.to_string()],
-                )?;
+                store_pending(tx, id, content)?;
                 Err(refused)
             }
             Err(refused) => Err(refused),
@@ -458,6 +625,44 @@ fn settle_in(
         state: next,
         response,
     })
+}
+
+/// Whether an earlier reply to the same destination is still waiting for the outbox.
+fn held_behind(tx: &Transaction<'_>, row: &Row, id: &ExecutionId) -> Result<bool, ExecutionError> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM executions WHERE pending_reply IS NOT NULL \
+             AND provider_instance = ?1 AND conversation_id = ?2 AND id <> ?3 LIMIT 1",
+            params![
+                row.instance.as_str(),
+                row.conversation.as_str(),
+                id.to_string()
+            ],
+            |found| found.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Keeps a reply for a later retry. Past the total budget, a notice is kept in its
+/// place, so the outcome is still reported.
+fn store_pending(tx: &Transaction<'_>, id: &ExecutionId, content: &Markdown) -> Result<(), ExecutionError> {
+    let stored: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(length(pending_reply)), 0) FROM executions",
+        [],
+        |row| row.get(0),
+    )?;
+    let len = i64::try_from(content.as_str().len()).unwrap_or(i64::MAX);
+    let text = if stored.saturating_add(len) <= MAX_PENDING_BYTES {
+        content.as_str()
+    } else {
+        OMITTED_REPLY
+    };
+    tx.execute(
+        "UPDATE executions SET pending_reply = ?1 WHERE id = ?2",
+        params![text, id.to_string()],
+    )?;
+    Ok(())
 }
 
 fn retry_pending_in(
@@ -831,7 +1036,13 @@ mod tests {
             Err(EnqueueError::QueueFull { .. })
         ));
         assert_eq!(state_of(&db, &id), "completed");
-        assert_eq!(db.pending_replies().unwrap(), vec![id]);
+        let pending: Vec<ExecutionId> = db
+            .pending_replies()
+            .unwrap()
+            .into_iter()
+            .map(|pending| pending.id)
+            .collect();
+        assert_eq!(pending, vec![id]);
 
         db.connection()
             .execute("UPDATE outbox SET state = 'delivered'", [])
@@ -1140,6 +1351,111 @@ mod tests {
         )
         .unwrap();
         assert_eq!(native_started(&db, &session), 0);
+    }
+
+    #[test]
+    fn a_reply_waits_behind_an_earlier_pending_reply_to_the_same_destination() {
+        let (_dir, mut db, _, session) = database();
+        let first = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&first, &identity(10)).unwrap();
+        let instance = ProviderInstanceId::new("telegram:test#1").unwrap();
+        let conversation = ConversationId::new("42").unwrap();
+        let filler = Markdown::new("filler").unwrap();
+        let pending = count(
+            &db,
+            "SELECT count(*) FROM outbox WHERE state IN ('queued', 'sending')",
+        );
+        for _ in pending..500 {
+            db.enqueue(
+                &NewNotification {
+                    session: &session,
+                    instance: &instance,
+                    conversation: &conversation,
+                    content: &filler,
+                },
+                NOW,
+            )
+            .unwrap();
+        }
+        let answer = Markdown::new("first answer").unwrap();
+        db.settle_execution(&first, Outcome::Completed { reply: &answer }, NOW)
+            .unwrap();
+
+        // A later prompt gets room in the outbox, but its reply still waits behind
+        // the earlier one, which has not been queued yet.
+        db.connection()
+            .execute("UPDATE outbox SET state = 'delivered'", [])
+            .unwrap();
+        let second = accept(&mut db, &session, "m2", 2);
+        claimed_id(&mut db, &session);
+        db.mark_running(&second, &identity(11)).unwrap();
+        let later = Markdown::new("second answer").unwrap();
+        let settled = db
+            .settle_execution(&second, Outcome::Completed { reply: &later }, NOW)
+            .unwrap();
+        assert!(matches!(settled.response, Ok(None)));
+        let order: Vec<ExecutionId> = db
+            .pending_replies()
+            .unwrap()
+            .into_iter()
+            .map(|pending| pending.id)
+            .collect();
+        assert_eq!(order, vec![first, second]);
+
+        db.retry_pending_reply(&first, NOW).unwrap();
+        db.retry_pending_reply(&second, NOW).unwrap();
+        assert!(db.pending_replies().unwrap().is_empty());
+    }
+
+    #[test]
+    fn queued_sessions_are_listed_oldest_first_and_only_when_free() {
+        let (_dir, mut db, project, first) = database();
+        let second = session(&mut db, &project, "n2");
+        accept(&mut db, &first, "m1", 1);
+        accept(&mut db, &second, "m2", 2);
+        assert_eq!(db.sessions_with_queued().unwrap(), vec![first, second]);
+
+        let run = claimed_id(&mut db, &first);
+        assert_eq!(db.sessions_with_queued().unwrap(), vec![second]);
+        assert!(db.request_cancel(&run).unwrap());
+        assert_eq!(db.cancel_requests().unwrap(), vec![run]);
+
+        let target = db.session_target(&second).unwrap();
+        assert_eq!(target.0.as_str(), "n2");
+        assert_eq!(target.1.as_path(), std::path::Path::new("/w/app"));
+    }
+
+    #[test]
+    fn an_interrupted_run_keeps_its_recorded_identity_and_tells_the_owner() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        let nonce = nonce_of(&db, &id);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+
+        let interrupted = db.interrupted_runs().unwrap();
+        assert_eq!(
+            interrupted,
+            vec![Interrupted {
+                id,
+                nonce,
+                identity: Some(identity(10)),
+            }]
+        );
+
+        assert_eq!(db.recover_interrupted(NOW).unwrap(), 1);
+        assert_eq!(state_of(&db, &id), "uncertain");
+        assert!(db.interrupted_runs().unwrap().is_empty());
+        // The session stays held: an uncertain run is never replayed.
+        assert!(db.sessions_with_queued().unwrap().is_empty());
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM outbox WHERE kind = 'solicited' AND content LIKE 'Detachd stopped%'"
+            ),
+            1
+        );
     }
 }
 
