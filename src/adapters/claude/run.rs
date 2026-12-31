@@ -83,7 +83,11 @@ pub struct Run<'a> {
 /// have checked it with [`is_session_uuid`]: a UUID never begins with `-`, so it
 /// cannot be read as an option.
 pub fn arguments(run: Run<'_>) -> Vec<OsString> {
-    let session = if run.resume { "--resume" } else { "--session-id" };
+    let session = if run.resume {
+        "--resume"
+    } else {
+        "--session-id"
+    };
     [
         "-p",
         "--output-format",
@@ -129,7 +133,9 @@ pub fn scrubbed(binary: &Path, dir: &Path) -> Command {
 /// set. Standard streams are left to the caller.
 pub fn command(binary: &Path, run: Run<'_>, dir: &Path) -> Command {
     let mut command = scrubbed(binary, dir);
-    command.args(arguments(run)).env(EXECUTION_NONCE_ENV, run.nonce);
+    command
+        .args(arguments(run))
+        .env(EXECUTION_NONCE_ENV, run.nonce);
     command
 }
 
@@ -246,7 +252,9 @@ pub fn classify(
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 /// The failure reason a verdict is settled under, when it is a failure.
@@ -339,7 +347,11 @@ mod tests {
             let args = strings(arguments(run(false, profile)));
             assert!(!args.iter().any(|arg| arg.contains("bypass")));
             assert!(!args.iter().any(|arg| arg.contains("dangerously")));
-            assert!(!args.iter().any(|arg| arg == "--bare" || arg == "--restricted"));
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg == "--bare" || arg == "--restricted")
+            );
         }
     }
 
@@ -372,8 +384,16 @@ mod tests {
         assert!(envs.contains(&(OsString::from("CLAUDE_CODE_ENTRYPOINT"), None)));
         assert!(envs.contains(&(OsString::from("CLAUDE_CODE_MESSAGING_TOKEN"), None)));
         // Credentials and configuration are inherited, not removed.
-        assert!(!envs.iter().any(|(key, _)| key == OsStr::new("ANTHROPIC_API_KEY")));
-        assert!(!envs.iter().any(|(key, _)| key == OsStr::new("CLAUDE_CONFIG_DIR")));
+        assert!(
+            !envs
+                .iter()
+                .any(|(key, _)| key == OsStr::new("ANTHROPIC_API_KEY"))
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(key, _)| key == OsStr::new("CLAUDE_CONFIG_DIR"))
+        );
         assert_eq!(command.get_current_dir(), Some(Path::new("/w")));
     }
 
@@ -531,4 +551,3 @@ mod tests {
         ));
     }
 }
-

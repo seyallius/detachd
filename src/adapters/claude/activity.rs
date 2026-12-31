@@ -120,7 +120,10 @@ mod tests {
         let no_id = r#"[{"name":"p","status":"idle"}]"#;
         assert_eq!(busy_for(no_id.as_bytes(), &native()), Activity::Unknown);
         let numeric_id = r#"[{"sessionId":42}]"#;
-        assert_eq!(busy_for(numeric_id.as_bytes(), &native()), Activity::Unknown);
+        assert_eq!(
+            busy_for(numeric_id.as_bytes(), &native()),
+            Activity::Unknown
+        );
         let oversized = vec![b' '; (MAX_LISTING + 1) as usize];
         assert_eq!(busy_for(&oversized, &native()), Activity::Unknown);
     }

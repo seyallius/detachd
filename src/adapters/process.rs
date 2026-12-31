@@ -103,9 +103,8 @@ pub fn wait_until_exited(pid: u32) -> io::Result<()> {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: `waitid` writes only into `info`. WNOWAIT leaves the child waitable,
         // so the child is not reaped and its PID stays reserved.
-        let result = unsafe {
-            libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT)
-        };
+        let result =
+            unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
         if result == 0 {
             return Ok(());
         }
@@ -253,10 +252,8 @@ pub fn reap_orphans(keep: &BTreeSet<u32>) -> io::Result<usize> {
         let state = fields.next();
         let parent = fields.next().and_then(|field| field.parse::<u32>().ok());
         let group = fields.next().and_then(|field| field.parse::<u32>().ok());
-        let orphan = state == Some("Z")
-            && parent == Some(me)
-            && group != own_group
-            && !keep.contains(&pid);
+        let orphan =
+            state == Some("Z") && parent == Some(me) && group != own_group && !keep.contains(&pid);
         if orphan && reap_one(pid)? {
             reaped += 1;
         }
@@ -314,7 +311,8 @@ mod tests {
 
     #[test]
     fn fields_are_counted_after_a_command_name_that_contains_parentheses() {
-        let stat = "123 (my (weird) name) S 1 123 123 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
+        let stat =
+            "123 (my (weird) name) S 1 123 123 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
         assert_eq!(start_ticks_of(stat), Some(987_654));
         assert_eq!(group_of(stat), Some(123));
         assert_eq!(start_ticks_of("truncated (x) S"), None);

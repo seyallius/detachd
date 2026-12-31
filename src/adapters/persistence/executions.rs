@@ -32,12 +32,10 @@ pub const REASON_INTERRUPTED: &str = "interrupted";
 const MAX_PENDING_BYTES: i64 = 4 * 1024 * 1024;
 
 /// What replaces a reply that cannot be kept in full.
-const OMITTED_REPLY: &str =
-    "The reply was left out: too many replies are waiting to be delivered. The run's outcome is recorded.";
+const OMITTED_REPLY: &str = "The reply was left out: too many replies are waiting to be delivered. The run's outcome is recorded.";
 
 /// Text of the notice sent when a run is found interrupted at startup.
-pub const INTERRUPTED_NOTICE: &str =
-    "Detachd stopped while this prompt was starting or running, so its outcome is unknown. \
+pub const INTERRUPTED_NOTICE: &str = "Detachd stopped while this prompt was starting or running, so its outcome is unknown. \
      It will not run again automatically, and its session is held until the outcome is resolved.";
 
 /// A failed execution operation. Nothing was changed.
@@ -559,9 +557,7 @@ fn settle_in(
     let (next, reason, reply) = match outcome {
         Outcome::Completed { reply } => (ExecutionState::Completed, None, Some(reply)),
         Outcome::Failed { reason, reply } => (ExecutionState::Failed, Some(reason), reply),
-        Outcome::Cancelled { reason, reply } => {
-            (ExecutionState::Cancelled, Some(reason), reply)
-        }
+        Outcome::Cancelled { reason, reply } => (ExecutionState::Cancelled, Some(reason), reply),
         Outcome::Uncertain { reason, reply } => {
             (ExecutionState::Uncertain, Some(reason), Some(reply))
         }
@@ -668,7 +664,11 @@ fn held_behind(tx: &Transaction<'_>, row: &Row, id: &ExecutionId) -> Result<bool
 
 /// Keeps a reply for a later retry. Past the total budget, a notice is kept in its
 /// place, so the outcome is still reported.
-fn store_pending(tx: &Transaction<'_>, id: &ExecutionId, content: &Markdown) -> Result<(), ExecutionError> {
+fn store_pending(
+    tx: &Transaction<'_>,
+    id: &ExecutionId,
+    content: &Markdown,
+) -> Result<(), ExecutionError> {
     let stored: i64 = tx.query_row(
         "SELECT COALESCE(SUM(length(pending_reply)), 0) FROM executions",
         [],
@@ -1310,13 +1310,23 @@ mod tests {
         let nonce = nonce_of(&db, &id);
         claimed_id(&mut db, &session);
 
-        let managed = db.record_turn(managed_turn("n1", Some(nonce.clone()))).unwrap();
+        let managed = db
+            .record_turn(managed_turn("n1", Some(nonce.clone())))
+            .unwrap();
         assert!(managed.recorded);
         assert_eq!(managed.queueing, Some(Queueing::Managed));
-        assert_eq!(count(&db, "SELECT count(*) FROM outbox WHERE kind = 'unsolicited'"), 0);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM outbox WHERE kind = 'unsolicited'"
+            ),
+            0
+        );
 
         // The same nonce for another native session is an ordinary turn.
-        let other = db.record_turn(managed_turn("n2", Some(nonce.clone()))).unwrap();
+        let other = db
+            .record_turn(managed_turn("n2", Some(nonce.clone())))
+            .unwrap();
         assert_ne!(other.queueing, Some(Queueing::Managed));
         // A wrong nonce is an ordinary turn too.
         let wrong = db
@@ -1480,4 +1490,3 @@ mod tests {
         );
     }
 }
-

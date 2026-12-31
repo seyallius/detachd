@@ -31,8 +31,7 @@ use crate::{
     outbox::{self, ConnectFailure, Delivery, Observer, SenderState, Timing},
     paths::{Paths, PathsError, create_private_dir, own_uid},
     projects::{self, Directories},
-    scheduler,
-    sessions,
+    scheduler, sessions,
 };
 
 /// Process exit code for "another daemon is running". The service unit does not

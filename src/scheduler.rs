@@ -60,8 +60,10 @@ const DIRECTORY_CHECK: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
 const NO_REPLY: &str = "Claude Code finished without reply text.";
-const API_ERROR: &str = "Claude Code reported an API error. The run failed, and nothing was retried.";
-const CANCELLED: &str = "The run was stopped before it finished. Changes it had already made are not undone.";
+const API_ERROR: &str =
+    "Claude Code reported an API error. The run failed, and nothing was retried.";
+const CANCELLED: &str =
+    "The run was stopped before it finished. Changes it had already made are not undone.";
 
 /// How the scheduler runs managed prompts.
 #[derive(Debug, Clone)]
@@ -122,9 +124,7 @@ pub fn recover_interrupted_runs(database: &mut Database) -> Result<usize, Execut
                 tracing::error!(%error, "a process of an interrupted run could not be stopped");
             }
         }
-        if let Err(error) =
-            process::signal_marked(EXECUTION_NONCE_ENV, &run.nonce, libc::SIGKILL)
-        {
+        if let Err(error) = process::signal_marked(EXECUTION_NONCE_ENV, &run.nonce, libc::SIGKILL) {
             tracing::error!(%error, "a process of an interrupted run could not be stopped");
         }
     }
@@ -244,10 +244,15 @@ impl Scheduler {
             if started == free || *self.stopping.borrow() {
                 break;
             }
-            if self.held.get(&session).is_some_and(|until| *until > time::Instant::now()) {
+            if self
+                .held
+                .get(&session)
+                .is_some_and(|until| *until > time::Instant::now())
+            {
                 continue;
             }
-            let Some((native, dir)) = query(&self.database, move |db| db.session_target(&session)).await
+            let Some((native, dir)) =
+                query(&self.database, move |db| db.session_target(&session)).await
             else {
                 continue;
             };
@@ -275,7 +280,11 @@ impl Scheduler {
             }
             self.reported.remove(&session);
             let now = crate::outbox::now_ms();
-            match query(&self.database, move |db| db.claim_next_execution(&session, now)).await {
+            match query(&self.database, move |db| {
+                db.claim_next_execution(&session, now)
+            })
+            .await
+            {
                 Some(ClaimOutcome::Claimed(run)) => {
                     self.held.remove(&session);
                     self.spawn_run(run);
@@ -448,8 +457,7 @@ fn uncertain_text(reason: &str) -> String {
 fn text(reply: &str, fallback: &str) -> Markdown {
     match Markdown::new(reply) {
         Ok(markdown) => markdown,
-        Err(_) => Markdown::new(fallback)
-            .expect("the fallback notification text is never blank"),
+        Err(_) => Markdown::new(fallback).expect("the fallback notification text is never blank"),
     }
 }
 
@@ -463,7 +471,7 @@ async fn settle(database: &Worker, id: ExecutionId, ending: Ending) {
             Ending::Failed { reason, reply } => db.settle_execution(
                 &id,
                 Outcome::Failed {
-                    reason: *reason,
+                    reason,
                     reply: reply.as_ref(),
                 },
                 now,
@@ -471,13 +479,13 @@ async fn settle(database: &Worker, id: ExecutionId, ending: Ending) {
             Ending::Cancelled { reason, reply } => db.settle_execution(
                 &id,
                 Outcome::Cancelled {
-                    reason: *reason,
+                    reason,
                     reply: reply.as_ref(),
                 },
                 now,
             ),
             Ending::Uncertain { reason, reply } => {
-                db.settle_execution(&id, Outcome::Uncertain { reason: *reason, reply }, now)
+                db.settle_execution(&id, Outcome::Uncertain { reason, reply }, now)
             }
         })
         .await;
@@ -727,7 +735,11 @@ mod tests {
             panic!("expected a completed run");
         };
         assert!(reply.as_str().contains(&format!("--session-id {NATIVE}")));
-        assert!(reply.as_str().contains("--allowedTools Read,Glob,Grep,Write,Edit"));
+        assert!(
+            reply
+                .as_str()
+                .contains("--allowedTools Read,Glob,Grep,Write,Edit")
+        );
 
         settle(&worker, run.id, ending).await;
         assert_eq!(state_of_run(&worker).await, "completed");
@@ -764,7 +776,14 @@ mod tests {
         let (_stop, stopping) = not_stopped();
 
         // `echo` exits cleanly but prints the arguments, which are not a result.
-        let ending = execute(&worker, Path::new("/bin/echo"), Profile::Edit, &run, stopping).await;
+        let ending = execute(
+            &worker,
+            Path::new("/bin/echo"),
+            Profile::Edit,
+            &run,
+            stopping,
+        )
+        .await;
         assert!(matches!(
             ending,
             Ending::Uncertain {
@@ -997,7 +1016,11 @@ mod tests {
         };
 
         // The recorded process is unmarked, so it must survive recovery.
-        let mut unmarked = Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        let mut unmarked = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
         let recorded = process::identity(unmarked.id()).unwrap();
         db.mark_running(
             &run.id,

@@ -16,6 +16,6 @@ pub mod notify;
 mod outbox;
 pub mod paths;
 mod projects;
-pub mod service;
 mod scheduler;
+pub mod service;
 mod sessions;

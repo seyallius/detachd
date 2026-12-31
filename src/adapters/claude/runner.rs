@@ -227,10 +227,7 @@ async fn leader_exited(pid: u32) {
 
 /// Reads up to `limit` bytes and drops the rest, so the writer is never blocked on a
 /// full pipe. The flag is set when anything was dropped or a read failed.
-async fn read_bounded(
-    reader: Option<impl AsyncRead + Unpin>,
-    limit: usize,
-) -> (Vec<u8>, bool) {
+async fn read_bounded(reader: Option<impl AsyncRead + Unpin>, limit: usize) -> (Vec<u8>, bool) {
     let Some(mut reader) = reader else {
         return (Vec::new(), false);
     };
@@ -348,9 +345,11 @@ mod tests {
         let (_tx, rx) = never_stopped();
         let finished = started.finish(Vec::new(), rx).await;
         assert_eq!(finished.stdout, b"done\n");
-        assert!(process::pids_with_marker(MARKER_NAME, "escaped")
-            .unwrap()
-            .is_empty());
+        assert!(
+            process::pids_with_marker(MARKER_NAME, "escaped")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
