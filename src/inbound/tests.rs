@@ -252,8 +252,14 @@ async fn a_confirmation_that_returns_newer_updates_processes_them_before_a_fresh
         count(&path, "SELECT count(*) FROM inbound_updates") == 2
     })
     .await;
-    until("the second confirmation", || {
-        fake.requests().contains(&(7, CONFIRM))
+    // Wait for the request after the second confirmation, not just the confirmation:
+    // the poll that follows it is only sent once the confirmation has returned.
+    until("a fresh poll after the second confirmation", || {
+        let requests = fake.requests();
+        requests
+            .iter()
+            .position(|r| *r == (7, CONFIRM))
+            .is_some_and(|at| requests.len() > at + 1)
     })
     .await;
 
@@ -407,4 +413,29 @@ async fn a_stop_request_ends_a_waiting_poller_promptly() {
     poller.finish(Duration::from_secs(5)).await;
 
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_provider_stated_wait_is_not_shortened_by_the_backoff_cap() {
+    let stated = DeliveryError::RateLimited {
+        retry_after: Some(Duration::from_secs(600)),
+    };
+
+    assert_eq!(
+        retry_delay(&stated, 1, TIMING),
+        Duration::from_secs(600),
+        "the provider's wait is obeyed in full, as outbound delivery does"
+    );
+}
+
+#[test]
+fn an_unstated_wait_or_failure_backs_off_within_the_cap() {
+    let unstated = DeliveryError::RateLimited { retry_after: None };
+    let transient = DeliveryError::Transient {
+        reason: "timeout".to_owned(),
+    };
+
+    assert_eq!(retry_delay(&transient, 1, TIMING), TIMING.initial_backoff);
+    assert_eq!(retry_delay(&transient, 50, TIMING), TIMING.max_backoff);
+    assert_eq!(retry_delay(&unstated, 50, TIMING), TIMING.max_backoff);
 }

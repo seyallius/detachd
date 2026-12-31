@@ -226,15 +226,7 @@ async fn fetch<P: Updates>(
         Some(Err(error)) => {
             *failures = failures.saturating_add(1);
             tracing::warn!(%error, failures = *failures, "cannot read incoming messages; retrying");
-            let delay = match &error {
-                DeliveryError::RateLimited {
-                    retry_after: Some(after),
-                } => (*after)
-                    .max(backoff(*failures, timing))
-                    .min(timing.max_backoff),
-                _ => backoff(*failures, timing),
-            };
-            pause(delay, stopping).await;
+            pause(retry_delay(&error, *failures, timing), stopping).await;
             if is_stopping(stopping) {
                 return Fetched::Stop;
             }
@@ -243,6 +235,19 @@ async fn fetch<P: Updates>(
                 _ => Fetched::Retry,
             }
         }
+    }
+}
+
+/// How long to wait after a failed request. A provider that states a wait is obeyed
+/// in full, as outbound delivery does: the normal backoff cap does not shorten it.
+/// Otherwise the wait grows with consecutive failures. `pace` is the floor, so a
+/// zero wait cannot spin.
+fn retry_delay(error: &DeliveryError, failures: u32, timing: Timing) -> Duration {
+    match error {
+        DeliveryError::RateLimited {
+            retry_after: Some(after),
+        } => (*after).max(timing.pace),
+        _ => backoff(failures, timing),
     }
 }
 
