@@ -16,6 +16,10 @@ use crate::{
 /// Largest payload read. A `Stop` payload carries the whole final reply.
 const MAX_PAYLOAD: u64 = 8 * 1024 * 1024;
 
+/// The environment variable that carries an execution's marker into the agent and
+/// its hooks. Set only on the process Detachd starts for a managed execution.
+pub const EXECUTION_NONCE_ENV: &str = "DETACHD_EXECUTION_NONCE";
+
 /// A payload that cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum PayloadError {
@@ -54,7 +58,7 @@ pub fn completed_turn(
     input: impl Read,
     project_dir: Option<OsString>,
 ) -> Result<Option<CompletedTurn>, PayloadError> {
-    Ok(stop_report(input, project_dir)?.map(|completion| completion.turn))
+    Ok(stop_report(input, project_dir, None)?.map(|completion| completion.turn))
 }
 
 /// Reads a `Stop` payload as the completion it reports, with the reply text as
@@ -62,6 +66,7 @@ pub fn completed_turn(
 pub fn stop_report(
     input: impl Read,
     project_dir: Option<OsString>,
+    execution_nonce: Option<String>,
 ) -> Result<Option<Completion>, PayloadError> {
     let mut payload = Vec::new();
     input.take(MAX_PAYLOAD + 1).read_to_end(&mut payload)?;
@@ -85,6 +90,7 @@ pub fn stop_report(
         },
         background_tasks: background_count(&stop.background_tasks),
         reply: reply_text(stop.last_assistant_message),
+        execution_nonce,
     }))
 }
 
@@ -161,7 +167,7 @@ mod tests {
         let payload = r#"{"hook_event_name":"Stop","session_id":"s","cwd":"/w",
             "last_assistant_message":"Done.","background_tasks":[{"id":"a"},{"id":"b"}]}"#;
 
-        let report = stop_report(payload.as_bytes(), Some("/w".into()))
+        let report = stop_report(payload.as_bytes(), Some("/w".into()), None)
             .unwrap()
             .unwrap();
 
@@ -182,7 +188,7 @@ mod tests {
                     "last_assistant_message":{message},"background_tasks":"many"}}"#
             );
 
-            let report = stop_report(payload.as_bytes(), Some("/w".into()))
+            let report = stop_report(payload.as_bytes(), Some("/w".into()), None)
                 .unwrap()
                 .unwrap();
 
@@ -191,7 +197,7 @@ mod tests {
             assert_eq!(report.turn.session_id, "s");
         }
         let missing = r#"{"hook_event_name":"Stop","session_id":"s","cwd":"/w"}"#;
-        let report = stop_report(missing.as_bytes(), Some("/w".into()))
+        let report = stop_report(missing.as_bytes(), Some("/w".into()), None)
             .unwrap()
             .unwrap();
         assert_eq!(report.reply, ReplyText::Absent);
@@ -216,4 +222,20 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn the_execution_marker_travels_with_the_completion_it_belongs_to() {
+        let payload = r#"{"hook_event_name":"Stop","session_id":"s","cwd":"/w"}"#;
+
+        let marked = stop_report(payload.as_bytes(), Some("/w".into()), Some("n0nce".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(marked.execution_nonce.as_deref(), Some("n0nce"));
+
+        let plain = stop_report(payload.as_bytes(), Some("/w".into()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plain.execution_nonce, None);
+    }
 }
+

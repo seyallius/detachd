@@ -7,7 +7,7 @@
 //! rolls the whole turn back. Nothing here touches the filesystem or the network:
 //! the caller resolves directories and the destination beforehand.
 
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::{
     Database, StoreError,
@@ -19,8 +19,8 @@ use super::{
 use crate::{
     completion::{self, Omission, OwnedBody},
     domain::{
-        AbsolutePath, Access, AgentKind, DomainError, NativeSession, NotificationId, Project,
-        Session, SessionId, access,
+        AbsolutePath, Access, AgentKind, DomainError, NativeSession, NativeSessionId,
+        NotificationId, Project, Session, SessionId, access,
     },
     messaging::{Destination, Markdown},
 };
@@ -55,6 +55,9 @@ pub(crate) struct TurnRecord {
     pub current_dir: AbsolutePath,
     /// `None` records the session only.
     pub notice: Option<Notice>,
+    /// The marker of the managed execution that ran this turn, if any. Suppresses
+    /// the notification only when it matches a live execution of this session.
+    pub execution_nonce: Option<String>,
     pub now_ms: i64,
 }
 
@@ -74,6 +77,9 @@ pub(crate) enum Queueing {
     NotAuthorized,
     /// Refused by the queue's limits. The session is still recorded.
     Refused(String),
+    /// The turn belongs to a live managed execution of this session, which reports
+    /// its own outcome. Nothing is queued for the turn.
+    Managed,
 }
 
 /// The result of recording a turn.
@@ -101,6 +107,7 @@ fn record_in(tx: &Transaction<'_>, turn: TurnRecord) -> Result<TurnRecorded, Sto
         start_dir,
         current_dir,
         notice,
+        execution_nonce,
         now_ms,
     } = turn;
     let wants_notice = notice.is_some();
@@ -129,15 +136,46 @@ fn record_in(tx: &Transaction<'_>, turn: TurnRecord) -> Result<TurnRecorded, Sto
     if new {
         tracing::info!(project = %project.name, "discovered a session");
     }
+    // A turn reported by Claude Code proves that the native session exists.
+    tx.execute(
+        "UPDATE sessions SET native_started = 1 WHERE id = ?1",
+        [stored.to_string()],
+    )?;
 
+    let managed = match execution_nonce {
+        Some(nonce) => managed_run(tx, &nonce, &stored, &session.native.id)?,
+        None => false,
+    };
     let queueing = match notice {
         None => None,
+        Some(_) if managed => Some(Queueing::Managed),
         Some(notice) => Some(queue(tx, &project, &stored, agent, notice, now_ms)?),
     };
     Ok(TurnRecorded {
         recorded: true,
         queueing,
     })
+}
+
+/// Whether `nonce` is the marker of a claimed or running execution of exactly this
+/// session, under the same native session id. A nested Claude Code run inside a
+/// managed one has its own session id, so it does not match.
+fn managed_run(
+    tx: &Transaction<'_>,
+    nonce: &str,
+    session: &SessionId,
+    native: &NativeSessionId,
+) -> rusqlite::Result<bool> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM executions AS e JOIN sessions AS s ON s.id = e.session_id \
+             WHERE e.nonce = ?1 AND e.state IN ('claimed', 'running') \
+             AND s.id = ?2 AND s.native_session_id = ?3 AND e.project_id = s.project_id",
+            params![nonce, session.to_string(), native.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 /// Decides and queues one turn's notification, inside the caller's transaction.

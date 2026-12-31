@@ -977,6 +977,7 @@ mod tests {
             .unwrap();
 
         let reply = running.call(Command::Completion(Completion {
+            execution_nonce: None,
             turn: CompletedTurn {
                 agent: "claude".to_owned(),
                 session_id: "n1".to_owned(),

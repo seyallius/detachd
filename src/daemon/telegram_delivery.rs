@@ -455,6 +455,7 @@ fn ask(paths: &Paths, command: ipc::Command) -> ipc::Reply {
 /// A completed turn in `dir` whose reply is `text`, as the hook reports it.
 fn completion(dir: &Path, text: &str) -> ipc::Command {
     ipc::Command::Completion(ipc::Completion {
+        execution_nonce: None,
         turn: ipc::CompletedTurn {
             agent: "claude".to_owned(),
             session_id: "agent-session".to_owned(),

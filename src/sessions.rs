@@ -75,6 +75,7 @@ async fn try_record(
         start_dir,
         current_dir,
         notice: None,
+        execution_nonce: None,
         now_ms: now_ms(),
     };
     let outcome = database.run(move |db| db.record_turn(record)).await??;
@@ -111,6 +112,7 @@ async fn try_complete(
         turn,
         background_tasks,
         reply,
+        execution_nonce,
     } = completion;
     let (agent, native, start_dir, current_dir) = locate(directories, turn).await?;
     let record = TurnRecord {
@@ -123,6 +125,7 @@ async fn try_complete(
             body: body(reply),
             background_tasks,
         }),
+        execution_nonce,
         now_ms: now_ms(),
     };
     // The permit is released when the job ends, not when the caller gives up: a job
@@ -197,6 +200,7 @@ fn notification(queueing: Queueing) -> NotificationOutcome {
             NotificationOutcome::Skipped(SkipReason::CredentialsUnavailable)
         }
         Queueing::NotAuthorized => NotificationOutcome::Skipped(SkipReason::NotAuthorized),
+        Queueing::Managed => NotificationOutcome::Skipped(SkipReason::Managed),
         Queueing::Refused(reason) => NotificationOutcome::Refused(reason),
     }
 }
@@ -347,6 +351,7 @@ mod tests {
             token_file: &Path,
         ) -> Reply {
             let completion = Completion {
+                execution_nonce: None,
                 turn: CompletedTurn {
                     agent: "claude".to_owned(),
                     session_id: native_id.to_owned(),
@@ -715,6 +720,7 @@ mod tests {
             let _ = gate.recv();
         });
         let completion = Completion {
+            execution_nonce: None,
             turn: CompletedTurn {
                 agent: "claude".to_owned(),
                 session_id: "large".to_owned(),

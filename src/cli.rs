@@ -13,7 +13,7 @@ use crate::{
     adapters::{
         claude::{
             discovery,
-            hook::{PayloadError, stop_report},
+            hook::{EXECUTION_NONCE_ENV, PayloadError, stop_report},
             settings::{self, HookState, SettingsError},
         },
         persistence::{Database, DatabaseError},
@@ -380,8 +380,11 @@ pub fn hook(
     input: impl Read,
     project_dir: Option<OsString>,
 ) -> Result<(), HookError> {
+    // The variable is set only on processes Detachd starts for an execution. A
+    // value that is not a valid marker simply matches nothing.
+    let execution_nonce = std::env::var(EXECUTION_NONCE_ENV).ok();
     let report = match agent {
-        AgentKind::Claude => stop_report(input, project_dir)?,
+        AgentKind::Claude => stop_report(input, project_dir, execution_nonce)?,
     };
     let Some(completion) = report else {
         return Ok(());
@@ -436,6 +439,7 @@ fn fitted(completion: Completion) -> ipc::Command {
         ReplyText::Absent => 0,
     };
     let omitted = ipc::Command::Completion(Completion {
+        execution_nonce: None,
         turn: completion.turn.clone(),
         background_tasks: completion.background_tasks,
         reply: ReplyText::Omitted {
@@ -470,7 +474,10 @@ fn notification(outcome: NotificationOutcome) -> Result<(), HookError> {
     let message = match outcome {
         NotificationOutcome::Queued => return Ok(()),
         NotificationOutcome::Skipped(
-            SkipReason::NotAuthorized | SkipReason::Muted | SkipReason::NotConfigured,
+            SkipReason::NotAuthorized
+            | SkipReason::Muted
+            | SkipReason::NotConfigured
+            | SkipReason::Managed,
         ) => return Ok(()),
         NotificationOutcome::QueuedOmitted { bytes } => format!(
             "the reply of {bytes} bytes was too large to send in full; a notice was queued in \
@@ -880,6 +887,7 @@ mod hook_tests {
 
     fn completion(reply: ReplyText) -> Completion {
         Completion {
+            execution_nonce: None,
             turn: CompletedTurn {
                 agent: "claude".to_owned(),
                 session_id: "n1".to_owned(),

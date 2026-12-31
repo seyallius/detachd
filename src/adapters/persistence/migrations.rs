@@ -36,6 +36,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 6,
         sql: include_str!("../../../migrations/0006_pending_replies.sql"),
     },
+    Migration {
+        version: 7,
+        sql: include_str!("../../../migrations/0007_native_session_started.sql"),
+    },
 ];
 
 /// Brings the database up to the latest schema.

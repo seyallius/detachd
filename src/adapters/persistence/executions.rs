@@ -6,6 +6,8 @@
 //! uncertain. An uncertain execution blocks its session until the owner resolves
 //! it. It is never replayed.
 
+use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::{
@@ -14,8 +16,8 @@ use super::{
 };
 use crate::{
     domain::{
-        ConversationId, DomainError, ExecutionId, ExecutionState, NotificationId, ProjectId,
-        ProviderInstanceId, SessionId,
+        AbsolutePath, ConversationId, DomainError, ExecutionId, ExecutionState, NativeSessionId,
+        NotificationId, ProjectId, ProviderInstanceId, SessionId,
     },
     messaging::Markdown,
 };
@@ -41,6 +43,14 @@ pub(crate) enum ExecutionError {
     Sqlite(#[from] rusqlite::Error),
 }
 
+/// Failure reason for a run that Claude Code answered with an API error. The
+/// native session exists by then, so later runs resume it.
+pub(crate) const REASON_API_ERROR: &str = "api_error";
+
+/// Failure reason for a run whose result reported denied tool permissions. The
+/// native session exists by then, so later runs resume it.
+pub(crate) const REASON_PERMISSION_DENIED: &str = "permission_denied";
+
 /// A run handed to the runner: everything it needs, nothing from the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClaimedRun {
@@ -51,6 +61,13 @@ pub(crate) struct ClaimedRun {
     pub prompt: String,
     pub instance: ProviderInstanceId,
     pub conversation: ConversationId,
+    /// The agent's own session id, validated on the way out of the database.
+    pub native: NativeSessionId,
+    /// Where the session was started and must be continued from.
+    pub working_dir: AbsolutePath,
+    /// Whether the native session already exists, so the run resumes it rather
+    /// than creating it under the stored id.
+    pub resume: bool,
 }
 
 /// Why a session has no run to start.
@@ -286,8 +303,11 @@ fn claim_next_in(
     // join is a second check, not the main one.
     let next = tx
         .query_row(
-            "SELECT e.id, e.nonce, e.prompt, e.provider_instance, e.conversation_id \
-             FROM executions AS e JOIN projects AS p ON p.id = e.project_id \
+            "SELECT e.id, e.nonce, e.prompt, e.provider_instance, e.conversation_id, \
+             s.native_session_id, s.working_dir, s.native_started \
+             FROM executions AS e \
+             JOIN projects AS p ON p.id = e.project_id \
+             JOIN sessions AS s ON s.id = e.session_id \
              WHERE e.session_id = ?1 AND e.state = 'queued' AND p.enabled = 1 \
              ORDER BY e.sequence LIMIT 1",
             [&session_text],
@@ -298,11 +318,15 @@ fn claim_next_in(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Vec<u8>>(6)?,
+                    row.get::<_, i64>(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, nonce, prompt, instance, conversation)) = next else {
+    let Some((id, nonce, prompt, instance, conversation, native, working_dir, started)) = next
+    else {
         return Ok(ClaimOutcome::Nothing);
     };
     let id: ExecutionId = id.parse().map_err(ExecutionError::Corrupt)?;
@@ -320,6 +344,10 @@ fn claim_next_in(
         prompt,
         instance: ProviderInstanceId::new(instance).map_err(ExecutionError::Corrupt)?,
         conversation: ConversationId::new(conversation).map_err(ExecutionError::Corrupt)?,
+        native: NativeSessionId::new(native).map_err(ExecutionError::Corrupt)?,
+        working_dir: AbsolutePath::new(OsString::from_vec(working_dir))
+            .map_err(ExecutionError::Corrupt)?,
+        resume: started != 0,
     }))
 }
 
@@ -362,6 +390,15 @@ fn settle_in(
         params![next.as_str(), reason, now_ms, id.to_string(), from.as_str()],
     )?;
     stale_unless(changed == 1)?;
+    if next == ExecutionState::Completed
+        || matches!(reason, Some(REASON_API_ERROR | REASON_PERMISSION_DENIED))
+    {
+        // Only a result Claude Code reported can name a native session that exists.
+        tx.execute(
+            "UPDATE sessions SET native_started = 1 WHERE id = ?1",
+            [row.session.to_string()],
+        )?;
+    }
 
     let response = match reply {
         None => Ok(None),
@@ -480,7 +517,10 @@ fn stale_unless(changed: bool) -> Result<(), ExecutionError> {
 mod tests {
     use super::*;
     use crate::{
-        adapters::persistence::outbox::EnqueueError,
+        adapters::persistence::{
+            outbox::EnqueueError,
+            turns::{Queueing, TurnRecord},
+        },
         domain::{
             AbsolutePath, AgentKind, MessageId, NativeSession, NativeSessionId, Project,
             ProjectName, Session,
@@ -899,4 +939,146 @@ mod tests {
         assert_eq!(state_of(&db, &a), "uncertain");
         assert_eq!(state_of(&db, &b), "queued");
     }
+
+    fn nonce_of(db: &Database, id: &ExecutionId) -> String {
+        db.connection()
+            .query_row(
+                "SELECT nonce FROM executions WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn native_started(db: &Database, session: &SessionId) -> i64 {
+        db.connection()
+            .query_row(
+                "SELECT native_started FROM sessions WHERE id = ?1",
+                [session.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn managed_turn(native: &str, nonce: Option<String>) -> TurnRecord {
+        use super::super::turns::{Notice, Route};
+        use crate::{completion::OwnedBody, domain::NativeSessionId, messaging::Destination};
+        TurnRecord {
+            agent: AgentKind::Claude,
+            native: NativeSession {
+                agent: AgentKind::Claude,
+                id: NativeSessionId::new(native).unwrap(),
+            },
+            start_dir: AbsolutePath::new("/w/app").unwrap(),
+            current_dir: AbsolutePath::new("/w/app").unwrap(),
+            notice: Some(Notice {
+                route: Route::Bound(Destination {
+                    instance: ProviderInstanceId::new("telegram:test#1").unwrap(),
+                    conversation: ConversationId::new("42").unwrap(),
+                }),
+                body: OwnedBody::Text("done".to_owned()),
+                background_tasks: 0,
+            }),
+            execution_nonce: nonce,
+            now_ms: NOW,
+        }
+    }
+
+    #[test]
+    fn a_claim_names_the_native_session_and_resumes_only_one_that_exists() {
+        let (_dir, mut db, _, session) = database();
+        let first = accept(&mut db, &session, "m1", 1);
+        let run = match claim(&mut db, &session) {
+            ClaimOutcome::Claimed(run) => run,
+            other => panic!("expected a claim, got {other:?}"),
+        };
+        assert_eq!(run.native.as_str(), "n1");
+        assert_eq!(run.working_dir.as_path(), std::path::Path::new("/w/app"));
+        assert!(!run.resume);
+
+        // A run that never started proves nothing about the native session.
+        db.mark_running(&first, &identity(10)).unwrap();
+        db.settle_execution(
+            &first,
+            Outcome::Failed {
+                reason: "not_started",
+                reply: None,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(native_started(&db, &session), 0);
+
+        let second = accept(&mut db, &session, "m2", 2);
+        claimed_id(&mut db, &session);
+        db.mark_running(&second, &identity(11)).unwrap();
+        let reply = Markdown::new("done").unwrap();
+        db.settle_execution(&second, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+        assert_eq!(native_started(&db, &session), 1);
+
+        accept(&mut db, &session, "m3", 3);
+        match claim(&mut db, &session) {
+            ClaimOutcome::Claimed(run) => assert!(run.resume),
+            other => panic!("expected a claim, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_result_reported_as_an_api_error_or_a_denial_proves_the_session_exists() {
+        for reason in [REASON_API_ERROR, REASON_PERMISSION_DENIED] {
+            let (_dir, mut db, _, session) = database();
+            let id = accept(&mut db, &session, "m1", 1);
+            claimed_id(&mut db, &session);
+            db.mark_running(&id, &identity(10)).unwrap();
+            db.settle_execution(
+                &id,
+                Outcome::Failed {
+                    reason,
+                    reply: None,
+                },
+                NOW,
+            )
+            .unwrap();
+            assert_eq!(native_started(&db, &session), 1, "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_turn_of_a_live_managed_run_is_recorded_but_queues_no_notification() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        let nonce = nonce_of(&db, &id);
+        claimed_id(&mut db, &session);
+
+        let managed = db.record_turn(managed_turn("n1", Some(nonce.clone()))).unwrap();
+        assert!(managed.recorded);
+        assert_eq!(managed.queueing, Some(Queueing::Managed));
+        assert_eq!(count(&db, "SELECT count(*) FROM outbox WHERE kind = 'unsolicited'"), 0);
+
+        // The same nonce for another native session is an ordinary turn.
+        let other = db.record_turn(managed_turn("n2", Some(nonce.clone()))).unwrap();
+        assert_ne!(other.queueing, Some(Queueing::Managed));
+        // A wrong nonce is an ordinary turn too.
+        let wrong = db
+            .record_turn(managed_turn("n1", Some("not-the-nonce".to_owned())))
+            .unwrap();
+        assert_ne!(wrong.queueing, Some(Queueing::Managed));
+    }
+
+    #[test]
+    fn a_settled_run_no_longer_suppresses_its_turn() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        let nonce = nonce_of(&db, &id);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+        let reply = Markdown::new("done").unwrap();
+        db.settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+
+        let turn = db.record_turn(managed_turn("n1", Some(nonce))).unwrap();
+        assert_ne!(turn.queueing, Some(Queueing::Managed));
+    }
 }
+

@@ -67,6 +67,11 @@ pub struct Completion {
     /// travels, never their descriptions.
     pub background_tasks: u32,
     pub reply: ReplyText,
+    /// The marker Detachd gave a managed execution's process, if this turn was
+    /// run by one. The daemon suppresses the turn's notification only when it
+    /// matches a live execution of the same session. Absent for other turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_nonce: Option<String>,
 }
 
 /// The reply text of a completed turn.
@@ -250,6 +255,9 @@ pub enum SkipReason {
     NotConfigured,
     /// Messaging is configured, but its token is missing or invalid.
     CredentialsUnavailable,
+    /// The turn was run by a Detachd execution, whose own outcome is what the owner
+    /// is told, so the completion notification is not sent.
+    Managed,
 }
 
 /// What the running daemon supports. A field a daemon does not know is absent,
