@@ -618,6 +618,28 @@ fn settle_in(
                 store_pending(tx, id, content)?;
                 Err(refused)
             }
+            // A reply that can never fit is replaced by a notice, so the owner learns
+            // that it existed and was left out.
+            Err(EnqueueError::TooLarge { bytes, .. }) => {
+                let notice = Markdown::new(format!(
+                    "The reply of {bytes} bytes was left out: it is larger than Detachd can send."
+                ))
+                .map_err(ExecutionError::Corrupt)?;
+                match outbox::enqueue_solicited_in(
+                    tx,
+                    &NewNotification {
+                        session: &row.session,
+                        instance: &row.instance,
+                        conversation: &row.conversation,
+                        content: &notice,
+                    },
+                    now_ms,
+                ) {
+                    Ok(queued) => Ok(Some(queued)),
+                    Err(EnqueueError::Sqlite(error)) => return Err(error.into()),
+                    Err(refused) => Err(refused),
+                }
+            }
             Err(refused) => Err(refused),
         },
     };

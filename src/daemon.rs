@@ -421,10 +421,6 @@ impl Daemon {
             }
         }
         tracing::info!("daemon shutting down");
-        if let Some(delivery) = &delivery {
-            // Claim nothing new while connections drain.
-            delivery.request_stop();
-        }
         if let Some(poller) = &poller {
             // Fetch nothing new while connections drain.
             poller.request_stop();
@@ -441,8 +437,11 @@ impl Daemon {
                 tasks.shutdown().await;
             }
         };
-        let finish_delivery = async {
+        // Runs settle before delivery stops, so their replies can still be sent.
+        let finish_delivery = async move {
+            scheduler.finish(scheduler::SHUTDOWN_GRACE).await;
             if let Some(delivery) = delivery {
+                delivery.request_stop();
                 delivery.finish(DELIVERY_GRACE).await;
             }
         };
@@ -451,8 +450,6 @@ impl Daemon {
                 poller.finish(DELIVERY_GRACE).await;
             }
         };
-        // Runs settle before delivery stops, so their replies can still be sent.
-        scheduler.finish(scheduler::SHUTDOWN_GRACE).await;
         tokio::join!(drain, finish_delivery, finish_poller);
     }
 }
@@ -844,6 +841,14 @@ mod tests {
                 daemon.io_timeout = io_timeout;
                 daemon.drain_timeout = Duration::from_millis(200);
                 ready.send(()).unwrap();
+                let scheduler = scheduler::spawn(
+                    Arc::clone(&daemon.context.database),
+                    scheduler::Settings {
+                        binary: PathBuf::from("claude"),
+                        profile: crate::adapters::claude::run::Profile::default(),
+                        concurrency: 1,
+                    },
+                );
                 daemon
                     .serve(
                         async {
@@ -851,6 +856,7 @@ mod tests {
                         },
                         None,
                         None,
+                        scheduler,
                     )
                     .await;
             })

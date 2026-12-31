@@ -82,7 +82,7 @@ pub struct Handle {
 /// Starts the scheduler on the current runtime.
 pub fn spawn(database: Arc<Worker>, settings: Settings) -> Handle {
     let (stop, stopping) = watch::channel(false);
-    let task = tokio::spawn(Scheduler::new(database, settings).run(stopping));
+    let task = tokio::spawn(Scheduler::new(database, settings, stopping.clone()).run());
     Handle { stop, task }
 }
 
@@ -139,26 +139,32 @@ pub fn recover_interrupted_runs(database: &mut Database) -> Result<usize, Execut
 struct Scheduler {
     database: Arc<Worker>,
     settings: Settings,
+    stopping: watch::Receiver<bool>,
     runs: JoinSet<ExecutionId>,
     stops: HashMap<ExecutionId, watch::Sender<bool>>,
-    held: HashMap<SessionId, tokio::time::Instant>,
+    /// Sessions that were held, and until when they are not checked again.
+    held: HashMap<SessionId, time::Instant>,
+    /// The last activity found for each held session, so a change is reported once.
+    reported: HashMap<SessionId, Activity>,
 }
 
 impl Scheduler {
-    fn new(database: Arc<Worker>, settings: Settings) -> Self {
+    fn new(database: Arc<Worker>, settings: Settings, stopping: watch::Receiver<bool>) -> Self {
         Self {
             database,
             settings,
+            stopping,
             runs: JoinSet::new(),
             stops: HashMap::new(),
             held: HashMap::new(),
+            reported: HashMap::new(),
         }
     }
 
-    async fn run(mut self, mut stopping: watch::Receiver<bool>) {
+    async fn run(mut self) {
         loop {
             tokio::select! {
-                () = stop_requested(&mut stopping) => break,
+                () = stop_requested(&mut self.stopping) => break,
                 () = time::sleep(TICK) => {}
                 _ = self.runs.join_next(), if !self.runs.is_empty() => {}
             }
@@ -229,7 +235,7 @@ impl Scheduler {
         };
         let mut started = 0;
         for session in sessions {
-            if started == free {
+            if started == free || *self.stopping.borrow() {
                 break;
             }
             if self.held.get(&session).is_some_and(|until| *until > time::Instant::now()) {
@@ -239,14 +245,29 @@ impl Scheduler {
             else {
                 continue;
             };
-            match activity::check(&self.settings.binary, &native, dir.as_path()).await {
-                Activity::Free => {}
-                other => {
-                    tracing::debug!(?other, "a session is held while its native instance is active");
-                    self.held.insert(session, time::Instant::now() + HOLD);
-                    continue;
+            // A stop interrupts the listing, and the claim then never happens.
+            let activity = tokio::select! {
+                activity = activity::check(&self.settings.binary, &native, dir.as_path()) => activity,
+                () = stop_requested(&mut self.stopping) => break,
+            };
+            if activity != Activity::Free {
+                if self.reported.insert(session, activity) != Some(activity) {
+                    match activity {
+                        Activity::Unknown => tracing::warn!(
+                            session = %session,
+                            "cannot check whether a native instance uses this session, so its prompt stays queued; \
+                             if Claude Code is not on the daemon's PATH, set execution.claude"
+                        ),
+                        _ => tracing::info!(
+                            session = %session,
+                            "a prompt waits: a native instance is using its session"
+                        ),
+                    }
                 }
+                self.held.insert(session, time::Instant::now() + HOLD);
+                continue;
             }
+            self.reported.remove(&session);
             let now = crate::outbox::now_ms();
             match query(&self.database, move |db| db.claim_next_execution(&session, now)).await {
                 Some(ClaimOutcome::Claimed(run)) => {
@@ -450,7 +471,8 @@ async fn settle(database: &Worker, id: ExecutionId, ending: Ending) {
     match settled {
         Ok(Ok(settled)) => {
             if let Err(error) = settled.response {
-                tracing::warn!(%error, "a reply was kept for a later retry");
+                // Either kept for a retry, or refused outright. The outcome is recorded.
+                tracing::warn!(%error, "a reply was not queued; see the execution's outcome");
             }
         }
         Ok(Err(error)) => {

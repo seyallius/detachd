@@ -101,6 +101,7 @@ pub fn leads_group(pid: u32) -> bool {
 
 /// Sends `signal` to every process in the group `pgid`. A group that no longer
 /// exists is not an error, since it has nothing left to stop.
+#[allow(unsafe_code)] // The one `kill` call in the crate; see the SAFETY comment inside.
 pub fn signal_group(pgid: u32, signal: libc::c_int) -> io::Result<()> {
     // Zero would address the caller's own group, and that is never a target here.
     let Ok(pid) = i32::try_from(pgid) else {

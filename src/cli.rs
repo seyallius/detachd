@@ -439,7 +439,7 @@ fn fitted(completion: Completion) -> ipc::Command {
         ReplyText::Absent => 0,
     };
     let omitted = ipc::Command::Completion(Completion {
-        execution_nonce: None,
+        execution_nonce: completion.execution_nonce.clone(),
         turn: completion.turn.clone(),
         background_tasks: completion.background_tasks,
         reply: ReplyText::Omitted {

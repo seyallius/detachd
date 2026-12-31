@@ -13,7 +13,7 @@ mod turns;
 mod worker;
 
 pub(crate) use executions::{
-    ClaimOutcome, ClaimedRun, ExecutionError, Interrupted, Outcome, PendingReply, ProcessIdentity,
+    ClaimOutcome, ClaimedRun, ExecutionError, Outcome, PendingReply, ProcessIdentity,
     REASON_API_ERROR, REASON_PERMISSION_DENIED, REASON_SESSION_EXISTS, REASON_SESSION_MISSING,
 };
 pub(crate) use inbound::Direct;

@@ -170,13 +170,17 @@ pub fn classify(
 ) -> Verdict {
     // Claude Code refuses a session it cannot create or resume with a plain message
     // and no result. Those are facts about the session, not about the run.
-    if exit == Exit::Failure {
-        if contains(stderr, b"is already in use") {
+    // The refusal must be the whole of standard output and name this session, so
+    // that an unrelated "already in use" (a port, say) cannot override a result.
+    if exit == Exit::Failure && stdout.iter().all(u8::is_ascii_whitespace) {
+        let exists = format!("Session ID {} is already in use", native.as_str());
+        let missing = format!("No conversation found with session ID: {}", native.as_str());
+        if contains(stderr, exists.as_bytes()) {
             return Verdict::Failed {
                 reason: REASON_SESSION_EXISTS,
             };
         }
-        if contains(stderr, b"No conversation found") {
+        if contains(stderr, missing.as_bytes()) {
             return Verdict::Failed {
                 reason: REASON_SESSION_MISSING,
             };
@@ -252,6 +256,7 @@ mod tests {
     use super::*;
 
     const ID: &str = "3f1c5a2e-8d4b-4c6a-9e7f-0a1b2c3d4e5f";
+    const NATIVE_ID: &str = ID;
 
     fn native() -> NativeSessionId {
         NativeSessionId::new(ID).unwrap()
@@ -466,7 +471,7 @@ mod tests {
                 Exit::Failure,
                 b"",
                 false,
-                b"Error: Session ID x is already in use.\n",
+                format!("Error: Session ID {NATIVE_ID} is already in use.\n").as_bytes(),
                 &native()
             ),
             Verdict::Failed {
@@ -478,13 +483,26 @@ mod tests {
                 Exit::Failure,
                 b"",
                 false,
-                b"No conversation found with session ID: x",
+                format!("No conversation found with session ID: {NATIVE_ID}").as_bytes(),
                 &native()
             ),
             Verdict::Failed {
                 reason: REASON_SESSION_MISSING
             }
         );
+        // A port conflict, or a refusal for another session, is not this run's refusal.
+        assert!(!matches!(
+            classify(
+                Exit::Failure,
+                b"",
+                false,
+                b"listen: address already in use",
+                &native()
+            ),
+            Verdict::Failed {
+                reason: REASON_SESSION_EXISTS
+            }
+        ));
         // The same text after a clean exit is not a refusal.
         assert!(!matches!(
             classify(Exit::Success, b"", false, b"already in use", &native()),

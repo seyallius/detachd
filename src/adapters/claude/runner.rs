@@ -29,9 +29,10 @@ use tokio::{
 use super::run::Exit;
 use crate::adapters::process::{self, Identity};
 
-/// Largest standard output kept. A reply above this is not kept, and the run is
-/// treated as incomplete.
-pub const MAX_STDOUT: usize = 1024 * 1024;
+/// Largest standard output kept. A result above this is treated as incomplete, so
+/// the run is uncertain rather than sent truncated. The outbox takes 2 MiB of reply,
+/// so a result that fits here can still be left out with a notice.
+pub const MAX_STDOUT: usize = 8 * 1024 * 1024;
 
 /// Largest standard error kept. Only two refusal phrases are read from it.
 const MAX_STDERR: usize = 4096;
@@ -131,9 +132,13 @@ impl Started {
         // run starts is left running after it.
         let _ = process::signal_group(self.pid, libc::SIGKILL);
 
-        let (stdout, stdout_incomplete) = settle(out).await.unwrap_or((Vec::new(), true));
-        let (stderr, _) = settle(err).await.unwrap_or((Vec::new(), false));
-        let _ = settle(writer).await;
+        let ((stdout, stdout_incomplete), (stderr, _), ()) = tokio::join!(
+            async { settle(out).await.unwrap_or((Vec::new(), true)) },
+            async { settle(err).await.unwrap_or((Vec::new(), false)) },
+            async {
+                let _ = settle(writer).await;
+            },
+        );
 
         Finished {
             exit: match status {
