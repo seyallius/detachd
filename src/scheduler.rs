@@ -140,7 +140,7 @@ struct Scheduler {
     database: Arc<Worker>,
     settings: Settings,
     stopping: watch::Receiver<bool>,
-    runs: JoinSet<(ExecutionId, Ending)>,
+    runs: JoinSet<(ExecutionId, Option<Ending>)>,
     stops: HashMap<ExecutionId, watch::Sender<bool>>,
     /// The run each task belongs to, so a task that panics can still be settled.
     tasks: HashMap<tokio::task::Id, ExecutionId>,
@@ -194,21 +194,25 @@ impl Scheduler {
         }
     }
 
-    /// Settles a finished run. A task that ended without an ending, by panic or abort,
-    /// is settled as uncertain, since what it did is not known.
+    /// Records a run that ended. The run's task has already tried to settle it, so
+    /// only an outcome that could not be recorded is kept. A task that ended without an
+    /// outcome, by panic or abort, is recorded as uncertain, since what it did is not
+    /// known.
     async fn record(
         &mut self,
-        joined: Result<(tokio::task::Id, (ExecutionId, Ending)), (tokio::task::Id, JoinError)>,
+        joined: Result<(tokio::task::Id, (ExecutionId, Option<Ending>)), JoinError>,
     ) {
         match joined {
-            Ok((task, (id, ending))) => {
+            Ok((task, (id, kept))) => {
                 self.tasks.remove(&task);
                 self.stops.remove(&id);
-                self.settle_or_keep(id, ending).await;
+                if let Some(ending) = kept {
+                    self.keep(id, ending);
+                }
             }
-            Err((task, error)) => {
+            Err(error) => {
                 tracing::error!(%error, "a run task ended without an outcome");
-                let Some(id) = self.tasks.remove(&task) else {
+                let Some(id) = self.tasks.remove(&error.id()) else {
                     return;
                 };
                 self.stops.remove(&id);
@@ -216,66 +220,27 @@ impl Scheduler {
                     reason: "task_failed",
                     reply: text(&uncertain_text("task_failed"), NO_REPLY),
                 };
-                self.settle_or_keep(id, ending).await;
+                if let Some(ending) = settle_outcome(&self.database, id, ending).await {
+                    self.keep(id, ending);
+                }
             }
         }
     }
 
-    async fn settle_or_keep(&mut self, id: ExecutionId, ending: Ending) {
-        if let Err(error) = settle(&self.database, id, &ending).await {
-            tracing::error!(
-                %id,
-                %error,
-                "an outcome could not be settled; it will be retried, and its session stays held"
-            );
-            self.unsettled.push((id, ending));
-        }
+    fn keep(&mut self, id: ExecutionId, ending: Ending) {
+        tracing::error!(
+            %id,
+            "an outcome could not be recorded; it is retried on each pass, and its session stays held"
+        );
+        self.unsettled.push((id, ending));
     }
 
-    /// Tries the outcomes that could not be settled before. Each one is settled, or
-    /// kept, without running its prompt again.
+    /// Tries the outcomes that could not be recorded before. Each is recorded, or kept,
+    /// without running its prompt again.
     async fn retry_unsettled(&mut self) {
         for (id, ending) in std::mem::take(&mut self.unsettled) {
-            self.settle_or_keep(id, ending).await;
-        }
-    }
-
-    /// One pass: retry held replies, honour cancellation, then start what can start.
-    async fn pass(&mut self) {
-        self.stops.retain(|_, stop| !stop.is_closed());
-        self.reap_adopted().await;
-        self.retry_unsettled().await;
-        self.retry_replies().await;
-        self.request_cancels().await;
-        self.start_runs().await;
-    }
-
-    async fn retry_replies(&self) {
-        let Some(pending) = query(&self.database, |db| db.pending_replies()).await else {
-            return;
-        };
-        // A refused reply holds back later replies to the same destination, and only
-        // those, so the owner's order is kept and other destinations still flow.
-        let mut held: Vec<Destination> = Vec::new();
-        for PendingReply { id, destination } in pending {
-            if held.contains(&destination) {
-                continue;
-            }
-            let now = crate::outbox::now_ms();
-            match self
-                .database
-                .run(move |db| db.retry_pending_reply(&id, now))
-                .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::info!(%error, "a reply is still waiting for room in the queue");
-                    held.push(destination);
-                }
-                Err(_) => {
-                    tracing::error!("the database worker failed while retrying a reply");
-                    held.push(destination);
-                }
+            if let Some(ending) = settle_outcome(&self.database, id, ending).await {
+                self.keep(id, ending);
             }
         }
     }
@@ -304,6 +269,12 @@ impl Scheduler {
     async fn start_runs(&mut self) {
         let free = self.settings.concurrency.saturating_sub(self.runs.len());
         if free == 0 {
+            return;
+        }
+        // An outcome that cannot be recorded means the database is failing, or a run is
+        // in a state no outcome can reach. Starting other runs would hide that, so none
+        // start until it is resolved.
+        if !self.unsettled.is_empty() {
             return;
         }
         let Some(sessions) = query(&self.database, |db| db.sessions_with_queued()).await else {
@@ -375,7 +346,7 @@ impl Scheduler {
         let profile = self.settings.profile;
         let task = self.runs.spawn(async move {
             let ending = execute(&database, &binary, profile, &run, stopping).await;
-            (id, ending)
+            (id, settle_outcome(&database, id, ending).await)
         });
         self.tasks.insert(task.id(), id);
     }
@@ -437,10 +408,7 @@ async fn execute(
     };
     let identity = match started.identity() {
         Ok(identity) => identity,
-        Err(_) => {
-            reap(started).await;
-            return failed("not_recorded");
-        }
+        Err(_) => return unrecorded(reap(started).await),
     };
     let recorded = ProcessIdentity {
         pid: identity.pid,
@@ -450,8 +418,7 @@ async fn execute(
     let id = run.id;
     let marked = query(database, move |db| db.mark_running(&id, &recorded)).await;
     if marked.is_none() {
-        reap(started).await;
-        return failed("not_recorded");
+        return unrecorded(reap(started).await);
     }
     let finished = started
         .finish(run.prompt.clone().into_bytes(), stopping)
@@ -459,10 +426,28 @@ async fn execute(
     ending_for(&finished, &run.native)
 }
 
-/// Stops a process that must not keep running, then waits for it to end.
-async fn reap(started: runner::Started) {
+/// Stops a process that must not keep running, then waits for it to end. Returns
+/// whether everything was confirmed stopped.
+async fn reap(started: runner::Started) -> bool {
     let (_stop, stopping) = watch::channel(true);
-    started.finish(Vec::new(), stopping).await;
+    started.finish(Vec::new(), stopping).await.contained
+}
+
+/// The ending of a run whose process could not be recorded. It never ran with its
+/// prompt, unless something is still running, which makes the outcome uncertain.
+fn unrecorded(contained: bool) -> Ending {
+    if contained {
+        failed("not_recorded")
+    } else {
+        containment_failed()
+    }
+}
+
+fn containment_failed() -> Ending {
+    Ending::Uncertain {
+        reason: "containment_failed",
+        reply: text(&uncertain_text("containment_failed"), NO_REPLY),
+    }
 }
 
 /// The ending of a process that has finished. A valid result is kept even if the
@@ -470,14 +455,6 @@ async fn reap(started: runner::Started) {
 /// stopped run is cancelled, and a run that ended without a readable result is
 /// uncertain.
 fn ending_for(finished: &Finished, native: &NativeSessionId) -> Ending {
-    // A run whose processes could not all be confirmed stopped may still be changing
-    // things, so its session is held whatever the output says.
-    if !finished.contained {
-        return Ending::Uncertain {
-            reason: "containment_failed",
-            reply: text(&uncertain_text("containment_failed"), NO_REPLY),
-        };
-    }
     let verdict = claude::classify(
         finished.exit,
         &finished.stdout,
@@ -485,6 +462,22 @@ fn ending_for(finished: &Finished, native: &NativeSessionId) -> Ending {
         &finished.stderr,
         native,
     );
+    // A run whose processes could not all be confirmed stopped may still be changing
+    // things, so its session is held whatever the output says. A valid reply is still
+    // shown, after the notice.
+    if !finished.contained {
+        let body = match &verdict {
+            Verdict::Completed { reply } => format!(
+                "{}\n\nIts reply follows.\n\n{reply}",
+                uncertain_text("containment_failed")
+            ),
+            _ => uncertain_text("containment_failed"),
+        };
+        return Ending::Uncertain {
+            reason: "containment_failed",
+            reply: text(&body, NO_REPLY),
+        };
+    }
     match (verdict, finished.stop) {
         (Verdict::Completed { reply }, _) => Ending::Completed(text(&reply, NO_REPLY)),
         (Verdict::PermissionDenied { reply, denied }, _) => Ending::Failed {
@@ -555,28 +548,17 @@ enum SettleFailure {
     Permanent(String),
 }
 
-/// Writes the ending, retrying a transient database failure. Settling is idempotent:
-/// a retry after an ambiguous commit finds the same outcome and changes nothing, so
-/// no reply is queued twice. A failure that remains is returned, and the caller keeps
-/// the outcome for the next pass.
-async fn settle(database: &Worker, id: ExecutionId, ending: &Ending) -> Result<(), String> {
-    let mut attempt = 1;
-    loop {
-        match settle_once(database, id, ending.clone()).await {
-            Ok(()) => return Ok(()),
-            Err(SettleFailure::Transient(error)) if attempt < SETTLE_ATTEMPTS => {
-                tracing::warn!(%id, %error, attempt, "settling an outcome failed; retrying");
-                attempt += 1;
-                time::sleep(SETTLE_PAUSE).await;
-            }
-            Err(SettleFailure::Transient(error) | SettleFailure::Permanent(error)) => {
-                return Err(error);
-            }
-        }
-    }
+/// Why one settlement attempt failed. A transient failure may clear, so it is retried.
+enum SettleFailure {
+    Transient(String),
+    Permanent(String),
 }
 
-async fn settle_once(database: &Worker, id: ExecutionId, ending: Ending) -> Result<(), SettleFailure> {
+async fn settle_once(
+    database: &Worker,
+    id: ExecutionId,
+    ending: Ending,
+) -> Result<(), SettleFailure> {
     let now = crate::outbox::now_ms();
     let settled = database
         .run(move |db| match &ending {
@@ -610,10 +592,92 @@ async fn settle_once(database: &Worker, id: ExecutionId, ending: Ending) -> Resu
             }
             Ok(())
         }
-        Ok(Err(error @ ExecutionError::Sqlite(_))) => Err(SettleFailure::Transient(error.to_string())),
+        Ok(Err(error @ ExecutionError::Sqlite(_))) => {
+            Err(SettleFailure::Transient(error.to_string()))
+        }
         Ok(Err(error)) => Err(SettleFailure::Permanent(error.to_string())),
         Err(error) => Err(SettleFailure::Permanent(format!("{error:?}"))),
     }
+}
+
+/// Writes the ending, retrying a transient database failure. Settling is idempotent:
+/// a retry after an ambiguous commit finds the same outcome and changes nothing, so
+/// no reply is queued twice.
+async fn settle(database: &Worker, id: ExecutionId, ending: &Ending) -> Result<(), String> {
+    let mut attempt = 1;
+    loop {
+        match settle_once(database, id, ending.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(SettleFailure::Transient(error)) if attempt < SETTLE_ATTEMPTS => {
+                tracing::warn!(%id, %error, attempt, "settling an outcome failed; retrying");
+                attempt += 1;
+                time::sleep(SETTLE_PAUSE).await;
+            }
+            Err(SettleFailure::Transient(error) | SettleFailure::Permanent(error)) => {
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Records an ending, and returns it back only when it cannot be recorded, so that the
+/// scheduler keeps it for a later pass.
+///
+/// A run already in a final state is left as it is: the outcome is dropped with an
+/// error log, and nothing is stuck. A run still unfinished is recorded as uncertain
+/// with `settlement_failed`, which holds its session for the owner. If that fails too,
+/// the outcome is returned. A failed state read returns it too, since the run may
+/// still be unfinished.
+async fn settle_outcome(database: &Worker, id: ExecutionId, ending: Ending) -> Option<Ending> {
+    let Err(error) = settle(database, id, &ending).await else {
+        return None;
+    };
+    let state = match run_state(database, id).await {
+        Ok(state) => state,
+        Err(_) => return Some(ending),
+    };
+    match state.as_deref() {
+        Some("claimed" | "running") => {}
+        other => {
+            tracing::error!(
+                %id,
+                %error,
+                state = ?other,
+                "an outcome was dropped: its run is not waiting for one"
+            );
+            return None;
+        }
+    }
+    let fallback = Ending::Uncertain {
+        reason: "settlement_failed",
+        reply: text(&uncertain_text("settlement_failed"), NO_REPLY),
+    };
+    match settle(database, id, &fallback).await {
+        Ok(()) => {
+            tracing::error!(%id, %error, "an outcome could not be recorded, so the run is recorded as uncertain");
+            None
+        }
+        Err(_) => Some(ending),
+    }
+}
+
+/// The recorded state of a run, or `None` when there is no such run.
+async fn run_state(database: &Worker, id: ExecutionId) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+
+    database
+        .run(move |db| {
+            db.connection()
+                .query_row(
+                    "SELECT state FROM executions WHERE id = ?1",
+                    [id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+        })
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .map_err(|error| error.to_string())
 }
 
 /// Runs a query on the database thread. A failure is logged and reported as `None`,
@@ -1200,11 +1264,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_settlement_that_keeps_failing_is_held_and_the_run_is_not_run_again() {
+    async fn an_outcome_for_a_run_already_finished_is_dropped_and_not_retried() {
         let dir = tempfile::tempdir().unwrap();
         let (_root, worker) = queued(dir.path());
         let run = claim(&worker).await;
-        // Cancelled is terminal, so a completion can never be recorded for this run.
+        // Cancelled is final, so no completion can be recorded for this run.
         worker
             .run(|db| {
                 db.connection()
@@ -1213,18 +1277,78 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut scheduler = scheduler_over(worker, 4);
+        let scheduler = scheduler_over(worker, 4);
         let reply = Markdown::new("would be a second answer").unwrap();
 
+        let kept = settle_outcome(&scheduler.database, run.id, Ending::Completed(reply)).await;
+
+        assert!(kept.is_none(), "a final run has nothing left to record");
+        assert_eq!(state_of_run(&scheduler.database).await, "cancelled");
+        assert_eq!(
+            count_outbox(&scheduler.database, "ran:").await,
+            0,
+            "no reply is queued for it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_settlement_is_kept_and_recorded_once_the_database_accepts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        let run = claim(&worker).await;
+        // Every change of state is refused while the trigger exists.
+        worker
+            .run(|db| {
+                db.connection()
+                    .execute_batch(
+                        "CREATE TRIGGER refuse_settle BEFORE UPDATE OF state ON executions
+                         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                    )
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        let scheduler = scheduler_over(worker, 4);
+        let reply = Markdown::new("the answer").unwrap();
+
+        let kept = settle_outcome(&scheduler.database, run.id, Ending::Completed(reply))
+            .await
+            .expect("the outcome is kept, not dropped");
+        assert_eq!(state_of_run(&scheduler.database).await, "claimed");
+
+        // Once the database accepts the write, the same outcome is recorded once.
         scheduler
-            .settle_or_keep(run.id, Ending::Completed(reply))
-            .await;
-        assert_eq!(scheduler.unsettled.len(), 1);
+            .database
+            .run(|db| {
+                db.connection()
+                    .execute_batch("DROP TRIGGER refuse_settle")
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        let mut scheduler = scheduler;
+        scheduler.keep(run.id, kept);
         scheduler.retry_unsettled().await;
 
-        assert_eq!(scheduler.unsettled.len(), 1, "the outcome is kept, not dropped");
-        assert_eq!(state_of_run(&scheduler.database).await, "cancelled");
-        assert_eq!(queued_count(&scheduler.database).await, 0);
+        assert!(scheduler.unsettled.is_empty());
+        assert_eq!(state_of_run(&scheduler.database).await, "completed");
+        assert_eq!(count_outbox(&scheduler.database, "the answer").await, 1);
+    }
+
+    async fn count_outbox(worker: &Worker, text: &str) -> i64 {
+        let pattern = format!("{text}%");
+        worker
+            .run(move |db| {
+                db.connection()
+                    .query_row(
+                        "SELECT count(*) FROM outbox WHERE content LIKE ?1",
+                        [pattern],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            })
+            .await
+            .unwrap()
     }
 
     #[test]

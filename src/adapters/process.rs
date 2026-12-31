@@ -12,7 +12,7 @@ use std::{
     fs, io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What makes a recorded process recognisable later: its PID, start time in clock
@@ -150,9 +150,10 @@ fn send(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     }
 }
 
-/// Passes over `/proc` at most, in [`signal_marked`]. A process forked during one pass
-/// is caught by a later one.
-const MARKED_PASSES: usize = 10;
+/// How long [`signal_marked`] keeps sweeping before it reports that processes may still
+/// be running. Long enough for a loaded machine to finish an exit, short enough that a
+/// session is not held for minutes.
+const MARKED_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Passes that must find nothing before [`signal_marked`] stops. One empty pass can
 /// miss a process whose environment is being replaced by an exec.
@@ -167,27 +168,39 @@ const MARKED_PAUSE: Duration = Duration::from_millis(20);
 const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
 const SYS_PIDFD_OPEN: libc::c_long = 434;
 
-/// Signals every process that carries the marker. Each process is named by a pidfd,
-/// which refers to that process for as long as the descriptor is open. The descriptor
-/// is opened before the marker is checked, and the signal is sent through it, so a
-/// PID that is reused in between cannot receive the signal. A failure to open or
-/// signal any process is reported after the rest have been handled, and nothing
-/// falls back to a PID-only signal. The sweep repeats until nothing is found. If it
-/// keeps finding processes, it reports that they may still be running. It blocks
-/// while it sweeps, so call it from the blocking pool.
+/// Signals every process that carries the marker, sweeping until none is found for
+/// two passes in a row, or until [`MARKED_DEADLINE`] passes. Each process is named by a
+/// pidfd, which refers to that process for as long as the descriptor is open. The
+/// descriptor is opened before the marker is checked, and the signal is sent through
+/// it, so a PID reused in between cannot receive the signal. A failure on one process
+/// does not stop the others. A failure that is still there when the sweep finds
+/// nothing is not an error, since nothing is left to stop. If processes keep appearing,
+/// or a failure stays, the error is returned, and the caller must not treat the run as
+/// contained. Blocks while it sweeps, so call it from the blocking pool.
 pub fn signal_marked(name: &str, value: &str, signal: libc::c_int) -> io::Result<usize> {
+    signal_marked_within(name, value, signal, MARKED_DEADLINE)
+}
+
+/// [`signal_marked`] with its deadline given, so that a test can run it briefly.
+pub fn signal_marked_within(
+    name: &str,
+    value: &str,
+    signal: libc::c_int,
+    deadline: Duration,
+) -> io::Result<usize> {
+    let started = Instant::now();
     let mut signalled = 0;
-    let mut first_error = None;
     let mut quiet = 0;
-    for _ in 0..MARKED_PASSES {
+    let mut first_error: Option<io::Error> = None;
+    loop {
         let found = pids_with_marker(name, value)?;
         if found.is_empty() {
             quiet += 1;
             if quiet == QUIET_PASSES {
-                return match first_error {
-                    Some(error) => Err(error),
-                    None => Ok(signalled),
-                };
+                if let Some(error) = &first_error {
+                    tracing::warn!(%error, "a marked process failed to be signalled, but none remain");
+                }
+                return Ok(signalled);
             }
         } else {
             quiet = 0;
@@ -212,11 +225,13 @@ pub fn signal_marked(name: &str, value: &str, signal: libc::c_int) -> io::Result
                 }
             }
         }
+        if started.elapsed() >= deadline {
+            return Err(first_error.unwrap_or_else(|| {
+                io::Error::other("marked processes kept appearing, so some may still be running")
+            }));
+        }
         thread::sleep(MARKED_PAUSE);
     }
-    Err(first_error.unwrap_or_else(|| {
-        io::Error::other("marked processes kept appearing, so some may still be running")
-    }))
 }
 
 /// Signals the process recorded as `recorded`, but only while the process at its PID
@@ -233,9 +248,7 @@ pub fn signal_recorded(
     let Some(pidfd) = open_pidfd(recorded.pid)? else {
         return Ok(false);
     };
-    let still_recorded = identity(recorded.pid).is_ok_and(|now| now == *recorded)
-        && has_marker(recorded.pid, name, value).unwrap_or(false);
-    if !still_recorded {
+    if !is_recorded(recorded, name, value) {
         return Ok(false);
     }
     signal_pidfd(&pidfd, signal)?;
@@ -438,5 +451,16 @@ mod tests {
         assert!(signal_recorded(&recorded, NAME, "run-1", libc::SIGKILL).unwrap());
         child.wait().unwrap();
         assert!(!is_recorded(&recorded, NAME, "run-1"));
+    }
+
+    #[test]
+    fn a_marked_process_that_cannot_be_stopped_is_reported_not_forgotten() {
+        let mut child = Command::new("sleep").arg("30").env(NAME, "unstoppable").spawn().unwrap();
+        // Signal 0 checks the process and kills nothing, so the process stays marked
+        // throughout, and the sweep must report that rather than return success.
+        let result = signal_marked_within(NAME, "unstoppable", 0, Duration::from_millis(200));
+        assert!(result.is_err());
+        signal_marked(NAME, "unstoppable", libc::SIGKILL).unwrap();
+        child.wait().unwrap();
     }
 }

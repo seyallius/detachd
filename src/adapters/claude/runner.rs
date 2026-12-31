@@ -148,40 +148,60 @@ impl Started {
 
         let mut stop_reason = None;
         let mut contained = true;
-        tokio::select! {
-            () = leader_exited(self.pid) => {}
+        let observed = tokio::select! {
+            result = leader_exited(self.pid) => result,
             reason = stop_or_limit(&mut stop) => {
                 stop_reason = Some(reason);
                 // SIGTERM is only a courtesy: SIGKILL follows if the group is still there.
                 let _ = process::signal_group(self.pid, libc::SIGTERM);
-                if time::timeout(STOP_GRACE, leader_exited(self.pid)).await.is_err() {
-                    contained &= process::signal_group(self.pid, libc::SIGKILL).is_ok();
-                    leader_exited(self.pid).await;
+                match time::timeout(STOP_GRACE, leader_exited(self.pid)).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        contained &= process::signal_group(self.pid, libc::SIGKILL).is_ok();
+                        leader_exited(self.pid).await
+                    }
                 }
             }
-        }
+        };
 
-        // The leader is still unreaped, so its PID and group id are reserved for these
-        // signals. A descendant may have left the group, so the marker finds it too.
-        // Nothing a run starts is left running after it.
-        contained &= process::signal_group(self.pid, libc::SIGKILL).is_ok();
-        let marker = self.marker.clone();
-        let swept = tokio::task::spawn_blocking(move || {
-            process::signal_marked(marker.name, &marker.value, libc::SIGKILL)
-        })
-        .await;
-        match swept {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::error!(%error, "a process of the run could not be confirmed stopped");
-                contained = false;
+        match observed {
+            Ok(()) => {
+                // The leader is still unreaped, so its PID and group id are reserved for
+                // these signals. A descendant may have left the group, so the marker finds
+                // it too. Nothing a run starts is left running after it.
+                contained &= process::signal_group(self.pid, libc::SIGKILL).is_ok();
+                let marker = self.marker.clone();
+                let swept = tokio::task::spawn_blocking(move || {
+                    process::signal_marked(marker.name, &marker.value, libc::SIGKILL)
+                })
+                .await;
+                match swept {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::error!(%error, "a process of the run could not be confirmed stopped");
+                        contained = false;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "a process of the run could not be confirmed stopped");
+                        contained = false;
+                    }
+                }
             }
             Err(error) => {
-                tracing::error!(%error, "a process of the run could not be confirmed stopped");
+                // Without an observed exit the leader's PID cannot be reserved, so no
+                // signal goes to it or its group by PID. Only the child's own handle kills it.
+                tracing::error!(%error, "a run's leader could not be observed");
                 contained = false;
+                let _ = self.child.start_kill();
             }
         }
-        let status = self.child.wait().await;
+        let status = match time::timeout(STOP_GRACE, self.child.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                contained = false;
+                Err(io::Error::other("the leader did not end"))
+            }
+        };
         // Reaped, so the PID may be reused from now on and no longer needs protection.
         LEADERS
             .lock()
@@ -226,14 +246,11 @@ async fn stop_requested(stop: &mut watch::Receiver<bool>) {
 }
 
 /// Resolves once the leader has exited, without reaping it. The wait is blocking,
-/// so it runs on the blocking pool.
-async fn leader_exited(pid: u32) {
+/// so it runs on the blocking pool. An error means the exit was not observed.
+async fn leader_exited(pid: u32) -> io::Result<()> {
     match tokio::task::spawn_blocking(move || process::wait_until_exited(pid)).await {
-        Ok(Ok(())) => {}
-        // The leader's group is still signalled and the leader reaped below, so the run
-        // ends, but the failure is recorded rather than read as a normal exit.
-        Ok(Err(error)) => tracing::warn!(%error, "a run's process could not be awaited"),
-        Err(error) => tracing::warn!(%error, "a run's process could not be awaited"),
+        Ok(result) => result,
+        Err(error) => Err(io::Error::other(error)),
     }
 }
 
