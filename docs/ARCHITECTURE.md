@@ -101,7 +101,7 @@ Execution state and notification delivery state are separate. Persist accepted p
 
 ### 4.1 Milestone 5 remote execution design
 
-Approved design, recorded before implementation. Checkpoint 1 provides its persistence. Execution, containment and polling are implemented in later checkpoints.
+Approved design, recorded before implementation. Checkpoint 1 provides its persistence. Polling and routing are checkpoints 2 and 3. Execution and containment are later batches.
 
 - **Permission profiles.** `read-only` (`Read`, `Glob`, `Grep`), `edit` (adds `Write` and `Edit`; the default) and `full` (adds `Bash`; explicit opt-in). Each run sets `--tools` as the ceiling, `--allowedTools` as the allow set, and `--permission-prompts none`. Permission bypass modes are never used. Normal Claude configuration, authentication, instructions, skills and existing deny rules are kept: no isolated configuration directory and no `--restricted` or `--bare`. Tool profiles are tool policy, not filesystem sandboxing.
 - **Serialization.** One managed execution per session, in FIFO order. Independent sessions run concurrently, including within one project.
@@ -134,8 +134,21 @@ Checkpoint 1 notes (persistence as implemented):
 - A reply refused for a full queue or full pending bytes is kept on its execution (migration 0006) until `retry_pending_reply` queues it to the original destination. A reply too large for the outbox can never fit, so it is only reported; the caller must send a notice in its place.
 - Migration 0005 rebuilds `inbound_updates` keyed by an autoincrement row id, with a non-unique index on provider instance and update id. Its guard refuses the rebuild if the table holds rows.
 - Resolving an uncertain run queues no response, because the owner's decision is not an observed outcome.
-- Creating a session for a new prompt is not implemented yet. It is a checkpoint 2 operation.
 - Nothing in this checkpoint is verified by a built binary. The owner runs build, clippy and tests locally.
+
+Checkpoints 2 and 3 notes (inbound messaging and routing as implemented):
+
+- Authorization happens in the Telegram adapter before routing. An update is accepted only from a non-bot sender whose id equals the configured owner account, in the private chat with that owner. Anything else is recorded as unauthorized, without its content, and gets no reply. Edited messages and malformed updates are recorded as ignored.
+- One poller runs per daemon for the configured provider. A fresh poll asks from offset 0, so updates pending across a restart are read again. Each batch is recorded in one immediate transaction. It is then confirmed with one short request whose offset is the highest id plus one. Newer updates in that confirmation are processed the same way. No offset is stored, so a stale offset is never reused.
+- A failed recording is not confirmed, so the batch is read again from offset 0. Failed requests back off. Rate limits wait for the time the provider asks. A refused connection reconnects with backoff. Stop requests are honoured while waiting and during recording.
+- A reply to a prompt is routed only by an exact scoped lookup of `message_mappings` (provider instance, conversation, replied-to message). A reply that maps to no session gets a direct reply and nothing is queued. A prompt with no reply reference is also answered directly. Nothing is routed by project name or by recency.
+- `/new PROJECT PROMPT` creates a session in a registered, enabled project. The native session id is generated and stored before the first run. A disabled or unknown project is answered and nothing is created. The first project is never used as a fallback.
+- Accepted prompts, their mapping and the execution are written in one transaction. A prompt sent again with the same scoped message identity is a duplicate and is not queued again.
+- Admission is bounded. Per session, 20 queued prompts. Globally, 200 queued prompts and 4 MiB of queued prompt text. A refusal is answered with a message; the prompt is not stored.
+- Deliberate deviation: replies that belong to no session (help, project list, unknown command or reference, missing reference, unsupported content, oversized prompt, unknown or disabled project for `/new`) are sent by the poller after the commit, best effort, with failures logged and not retried. Outbox rows require a session and a project, so these replies cannot be queued. Queueing them needs an outbox table rebuild under foreign keys, which is a separate migration. Replies to accepted prompts (queued, started, disabled project, refusals) go through the outbox. If the outbox refuses one, the reply is sent directly and the prompt stays queued.
+- Audit records in `inbound_updates` are pruned to the newest 10,000 after each batch. This is a count bound, not an age bound.
+- Pending replies on executions (checkpoint 1) are not yet retried by any scheduler, because execution scheduling is the next batch.
+- Remote execution, native activity detection and process containment are not implemented in this checkpoint. Queued prompts wait for them.
 
 ## 5. Integration ports
 

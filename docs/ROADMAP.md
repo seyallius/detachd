@@ -69,7 +69,7 @@ Exit: authorized local Claude responses reach the owner's phone; muting works an
 
 ## Milestone 5 — Bidirectional messaging
 
-Checkpoint 1 (design and persistence) is complete. The owner verified it locally: build, formatting, clippy with warnings denied, and all 432 tests passed. The design and its checkpoint notes are in [Architecture §4.1](ARCHITECTURE.md). Checkpoints 2 and 3 are implemented on the same branch and await the owner's local verification. None of the items below is checked until it is verified.
+Checkpoint 1 (design and persistence) is complete. The owner verified it locally: build, formatting, clippy with warnings denied, and all 432 tests passed. The design and its checkpoint notes are in [Architecture §4.1](ARCHITECTURE.md). Checkpoints 2 (inbound polling) and 3 (session routing) are implemented on the same branch and await the owner's local verification. Remote execution is not implemented yet, so the execution items below stay open. None of the items below is checked until it is verified. The sessionless-reply deviation and the authorization and polling design are recorded in [Architecture §4.1](ARCHITECTURE.md).
 
 - [ ] Before enabling remote execution, settle native-session activity detection and unattended execution permissions.
 - [ ] Poll incoming updates with authentication and durable acceptance/deduplication.
