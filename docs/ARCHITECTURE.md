@@ -150,6 +150,28 @@ Checkpoints 2 and 3 notes (inbound messaging and routing as implemented):
 - Pending replies on executions (checkpoint 1) are not yet retried by any scheduler, because execution scheduling is the next batch.
 - Remote execution, native activity detection and process containment are not implemented in this checkpoint. Queued prompts wait for them.
 
+Checkpoints 4 and 5 notes (execution and scheduling as implemented; unverified by a compiler or by the owner's local runs):
+
+- Managed runs use `claude -p --output-format json` with `--permission-mode dontAsk`, `--permission-prompts none`, `--tools` and `--allowedTools` set to the profile's list (`read-only`: Read, Glob, Grep; `edit`, the default: plus Write, Edit; `full`: plus Bash). The prompt goes on stdin, and the session id is the last argument. A new session uses `--session-id` and an existing one `--resume`, chosen from `sessions.native_started` (migration 0007). Hook-recorded sessions start as started. Claude's own refusals on stderr correct the marker.
+- Results are classified from the exit status and JSON. A completed turn, a denied tool call, an API error and a result for another session are distinct outcomes. Malformed or truncated output after a clean exit is uncertain. Stderr is read for two refusal phrases and never stored. Standard output keeps 1 MiB.
+- The managed run's Stop hook is suppressed only when `DETACHD_EXECUTION_NONCE` matches a claimed or running execution of the same native session. The hook still records the session.
+- Native activity: `claude agents --json` is run before each claim. Any entry with the session id holds it, whatever its status. A listing that cannot be run, read or parsed holds it too. A finished headless run leaves the listing empty.
+- Process containment: each run is the leader of its own process group. Its identity (PID, start ticks, boot id) is recorded before the prompt is sent. Survivors are stopped at startup only if the identity and the marker still match, or, for a run whose identity was never recorded, if an unrecorded process with the marker leads its group. When a leader ends, the rest of its group is killed. A stop sends SIGTERM, then SIGKILL after five seconds. A run is limited to two hours.
+- Scheduling: one active run per session, oldest prompt first, up to `execution.concurrency` runs at once (default 4). A claim is durable before the process starts. A run that was claimed or running at restart is uncertain and its owner is told. Its session stays held.
+- Replies: a reply is bound to its run's destination. A reply that the outbox refuses waits for a retry, and replies to one destination keep their order. Pending replies share a 4 MiB budget, and past it a notice replaces the reply.
+- Shutdown: the scheduler stops claiming, asks runs to stop, and waits up to 20 seconds before recovery takes over. The systemd unit uses `KillMode=mixed` and a 60 second stop timeout. Foreground mode has no such supervision.
+
+Deviations and limits, recorded so they are not mistaken for guarantees:
+
+- No child subreaper and no descendant tracking. A descendant that leaves the process group (for example with `setsid`) survives a crash of the daemon in foreground mode. Under systemd the service cgroup is killed after the daemon exits, which covers this only for the service.
+- Signalling uses the verified identity, not a pidfd. A leader could exit and be reaped between the check and the signal, leaving its PID free. This needs PID reuse within that window and a daemon restart.
+- `--tools` limits built-in tools only. MCP tools that the owner's settings allow still run under every profile. A profile is tool policy, not a sandbox.
+- The `full` profile adds unrestricted `Bash`. It is an explicit opt-in, as approved, and the default is `edit`.
+- Uncertain runs block their sessions. The owner-facing resolution command belongs to Batch C, so until then the owner resolves them by hand.
+- Cancellation has a mechanism (`request_cancel`, a stop channel per run) but no owner command. `/cancel` is Batch C.
+- `SkipReason::Managed` is a new IPC reply variant. A hook from before this change, talking to this daemon, cannot parse it.
+- Not verified here: the behaviour of a real busy session in `agents --json`, and the denial of a real tool call under `dontAsk`. Both are part of the owner's local checks.
+
 ## 5. Integration ports
 
 | Port | Responsibilities |

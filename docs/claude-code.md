@@ -180,15 +180,26 @@ None of this is used yet.
 | `Interrupt` fires on Escape and on a declined permission prompt | tested, documented |
 | `StopFailure` fired for an API error interactively but not under `-p` | tested; so headless failures must be read from the exit status and `is_error` |
 
+Observed with Claude Code 2.1.358 against a localhost mock model (dummy key, scratch
+config), which the managed-run design relies on:
+
+- `-p --output-format json --permission-mode dontAsk --permission-prompts none --tools ... --allowedTools ...` runs and exits 0 with `session_id`, `result`, `subtype`, `is_error` and `permission_denials`.
+- `--session-id <uuid>` on an existing id exits 1 with empty stdout and `Error: Session ID ... is already in use.` on stderr.
+- `--resume <uuid>` on an unknown id exits 1 with `No conversation found with session ID` on stderr.
+- `claude agents --json` prints `[]` after a headless run has finished. A busy session's entry, with `sessionId` and `status`, was observed in an earlier interactive check.
+- `--tools` limits only built-in tools. MCP tools from settings are not limited by it.
+
 ## Unresolved
 
 The first two must be settled before remote execution is enabled.
 
-- **Native activity.** `agents --json` is the only signal found. It was not
-  tried against a real long-running session, and whether it is reliable enough
-  to hold back a remote prompt is for Milestone 5.
-- **Unattended permissions.** Which tools a remote run may use (`--allowedTools`,
-  permission mode) is a Milestone 5 decision. Detachd changes nothing today.
+- **Native activity.** `agents --json` is the only signal found. Its empty
+  listing after a finished headless run is observed, but a real long-running
+  session is not yet, and the check holds a session on any listing of it. Milestone 5
+  implements that check, fail-closed, pending the owner's local verification.
+- **Unattended permissions.** Managed runs use the `edit` profile by default
+  (explicit ceilings, `dontAsk`, no bypass). MCP tools are outside the ceiling,
+  and a real denied tool call is not yet observed.
 - **Real model.** Everything here was run against a mock API.
 - **Lost events.** Decided in Milestone 4: completions are not buffered in an
   offline spool. A turn that ends while the daemon is down, or whose hook cannot
