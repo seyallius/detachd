@@ -128,7 +128,7 @@ fn process_in(
     for update in updates {
         let handled = match &update.received {
             Received::Unauthorized => Handled::unauthorized(),
-            Received::Ignored(reason) => Handled::ignored(*reason, None),
+            Received::Ignored(reason) => Handled::ignored(reason, None),
             Received::Message(inbound) => route(tx, instance, inbound, now_ms)?,
         };
         insert_update(
@@ -310,7 +310,14 @@ fn accept_into_session(
             return Ok(Handled::accepted(execution, direct));
         }
     };
-    let direct = answer(tx, instance, &inbound.conversation, session, refusal.1, now_ms)?;
+    let direct = answer(
+        tx,
+        instance,
+        &inbound.conversation,
+        session,
+        refusal.1,
+        now_ms,
+    )?;
     Ok(Handled::ignored(refusal.0, direct))
 }
 
@@ -694,7 +701,10 @@ mod tests {
 
         assert!(direct.is_empty());
         assert_eq!(
-            count(&db, "SELECT count(*) FROM executions WHERE state = 'queued'"),
+            count(
+                &db,
+                "SELECT count(*) FROM executions WHERE state = 'queued'"
+            ),
             1
         );
         assert_eq!(update_row(&db, 1).0, "accepted");
@@ -845,10 +855,12 @@ mod tests {
         assert_eq!(update_row(&db, 10).1, Some("project_disabled".to_owned()));
         assert_eq!(
             outbox_texts(&db),
-            vec![Reply::ProjectDisabled {
-                project: "app".to_owned()
-            }
-            .text()]
+            vec![
+                Reply::ProjectDisabled {
+                    project: "app".to_owned()
+                }
+                .text()
+            ]
         );
     }
 
@@ -861,7 +873,10 @@ mod tests {
         assert!(direct.is_empty());
         assert_eq!(count(&db, "SELECT count(*) FROM sessions"), 2);
         assert_eq!(
-            count(&db, "SELECT count(*) FROM executions WHERE state = 'queued'"),
+            count(
+                &db,
+                "SELECT count(*) FROM executions WHERE state = 'queued'"
+            ),
             1
         );
         let native: String = db
@@ -880,10 +895,12 @@ mod tests {
         assert_eq!(prompt, "Fix the tests");
         assert_eq!(
             outbox_texts(&db),
-            vec![Reply::Started {
-                project: "app".to_owned()
-            }
-            .text()]
+            vec![
+                Reply::Started {
+                    project: "app".to_owned()
+                }
+                .text()
+            ]
         );
     }
 
@@ -1032,7 +1049,10 @@ mod tests {
         let direct = process(&mut db, &[text(22, "700", Some("100"), "do it")]);
 
         assert_eq!(
-            count(&db, "SELECT count(*) FROM executions WHERE state = 'queued'"),
+            count(
+                &db,
+                "SELECT count(*) FROM executions WHERE state = 'queued'"
+            ),
             1
         );
         assert_eq!(direct.len(), 1);

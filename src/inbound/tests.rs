@@ -13,13 +13,14 @@ use std::{
 };
 
 use super::*;
+use crate::domain::{MessageId, ProviderInstanceId};
 use crate::{
     adapters::persistence::{Database, Worker},
     domain::{
         AbsolutePath, AgentKind, NativeSession, NativeSessionId, Project, ProjectId, ProjectName,
         Session, SessionId,
     },
-    messaging::{Content, Cursor, DeliveryError, Inbound, MessageId, Received, Sent, Step},
+    messaging::{Content, Cursor, DeliveryError, Inbound, Received, Sent, Step},
 };
 
 const CONVERSATION: &str = "42";
@@ -92,7 +93,12 @@ impl MessagingProvider for Fake {
         cursor.as_stored() == "done"
     }
 
-    async fn send_next(&self, _conversation: &ConversationId, plan: &String, _cursor: &Cursor) -> Step {
+    async fn send_next(
+        &self,
+        _conversation: &ConversationId,
+        plan: &String,
+        _cursor: &Cursor,
+    ) -> Step {
         self.shared.sent.lock().unwrap().push(plan.clone());
         Step {
             cursor: Cursor::from_stored("done".to_owned()),
@@ -105,7 +111,12 @@ impl MessagingProvider for Fake {
 }
 
 impl Updates for Fake {
-    async fn fetch(&self, offset: i64, wait: Duration, _limit: u8) -> Result<Vec<Update>, DeliveryError> {
+    async fn fetch(
+        &self,
+        offset: i64,
+        wait: Duration,
+        _limit: u8,
+    ) -> Result<Vec<Update>, DeliveryError> {
         self.shared.requests.lock().unwrap().push((offset, wait));
         let next = self.shared.script.lock().unwrap().pop_front();
         match next {
@@ -127,7 +138,10 @@ fn connecting(
     let fake = fake.clone();
     move || {
         fake.shared.connects.fetch_add(1, Ordering::SeqCst);
-        std::future::ready(Ok((fake.clone(), ConversationId::new(CONVERSATION).unwrap())))
+        std::future::ready(Ok((
+            fake.clone(),
+            ConversationId::new(CONVERSATION).unwrap(),
+        )))
     }
 }
 
@@ -137,7 +151,12 @@ fn start(fake: &Fake, worker: &Arc<Worker>) -> Poller {
 
 /// A database with one enabled project and one session, whose message `100` is in
 /// the owner's chat, so a reply to it routes to that session.
-fn database() -> (tempfile::TempDir, std::path::PathBuf, Arc<Worker>, SessionId) {
+fn database() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Arc<Worker>,
+    SessionId,
+) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("detachd.db");
     let mut db = Database::open(&path).unwrap();
@@ -261,7 +280,11 @@ async fn a_database_failure_before_recording_leaves_the_batch_unconfirmed() {
     let poller = start(&fake, &worker);
 
     until("a redelivery of the batch", || {
-        fake.requests().iter().filter(|(offset, _)| *offset == 0).count() >= 2
+        fake.requests()
+            .iter()
+            .filter(|(offset, _)| *offset == 0)
+            .count()
+            >= 2
     })
     .await;
 
@@ -270,7 +293,10 @@ async fn a_database_failure_before_recording_leaves_the_batch_unconfirmed() {
         "an unrecorded batch must never be confirmed: {:?}",
         fake.requests()
     );
-    assert!(fake.sent().is_empty(), "nothing is answered for an unrecorded batch");
+    assert!(
+        fake.sent().is_empty(),
+        "nothing is answered for an unrecorded batch"
+    );
     poller.finish(Duration::from_secs(5)).await;
 }
 
@@ -356,8 +382,17 @@ async fn a_prompt_is_queued_in_its_session_and_acknowledged_through_the_outbox()
     })
     .await;
 
-    assert_eq!(count(&path, "SELECT count(*) FROM outbox WHERE kind = 'solicited'"), 1);
-    assert!(fake.sent().is_empty(), "the acknowledgement goes through the outbox, not directly");
+    assert_eq!(
+        count(
+            &path,
+            "SELECT count(*) FROM outbox WHERE kind = 'solicited'"
+        ),
+        1
+    );
+    assert!(
+        fake.sent().is_empty(),
+        "the acknowledgement goes through the outbox, not directly"
+    );
     poller.finish(Duration::from_secs(5)).await;
 }
 

@@ -5,10 +5,10 @@
 pub mod adapters;
 pub mod cli;
 mod completion;
-mod inbound;
 pub mod config;
 pub mod daemon;
 pub mod domain;
+mod inbound;
 pub mod ipc;
 pub mod logging;
 pub mod messaging;

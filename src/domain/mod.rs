@@ -14,11 +14,11 @@ mod project;
 mod session;
 
 pub use execution::{Execution, ExecutionState};
-pub use inbound::{Command, MAX_LISTED_PROJECTS, MAX_PROMPT_BYTES, Reply, parse_command};
 pub use id::{
     ConversationId, ExecutionId, MessageId, NativeSessionId, NotificationId, ProjectId,
     ProviderInstanceId, SessionId,
 };
+pub use inbound::{Command, MAX_LISTED_PROJECTS, MAX_PROMPT_BYTES, Reply, parse_command};
 pub use message::{MessageKey, MessageMapping};
 pub use path::AbsolutePath;
 pub use project::{Access, Project, ProjectName, access};

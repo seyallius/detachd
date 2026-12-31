@@ -202,7 +202,11 @@ impl Updates for TelegramProvider {
             .api
             .get_updates(offset, wait, limit.min(MAX_UPDATE_BATCH))
             .await?;
-        Ok(inbound::parse_updates(&elements, self.chat, &self.conversation))
+        Ok(inbound::parse_updates(
+            &elements,
+            self.chat,
+            &self.conversation,
+        ))
     }
 }
 

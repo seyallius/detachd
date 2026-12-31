@@ -113,15 +113,7 @@ async fn run<P, F, Fut>(
         else {
             return;
         };
-        match poll(
-            &provider,
-            &worker,
-            &mut stopping,
-            timing,
-            &mut failures,
-        )
-        .await
-        {
+        match poll(&provider, &worker, &mut stopping, timing, &mut failures).await {
             Ending::Stopped => return,
             Ending::Reconnect => {}
         }
@@ -237,7 +229,9 @@ async fn fetch<P: Updates>(
             let delay = match &error {
                 DeliveryError::RateLimited {
                     retry_after: Some(after),
-                } => (*after).max(backoff(*failures, timing)).min(timing.max_backoff),
+                } => (*after)
+                    .max(backoff(*failures, timing))
+                    .min(timing.max_backoff),
                 _ => backoff(*failures, timing),
             };
             pause(delay, stopping).await;
@@ -301,14 +295,7 @@ async fn send_direct<P: MessagingProvider>(
             return;
         }
     };
-    let (_, outcome) = deliver(
-        provider,
-        conversation,
-        &plan,
-        provider.start(&plan),
-        |_| {},
-    )
-    .await;
+    let (_, outcome) = deliver(provider, conversation, &plan, provider.start(&plan), |_| {}).await;
     if let Err(error) = outcome {
         tracing::warn!(%error, "a reply to an incoming message was not delivered");
     }

@@ -141,8 +141,12 @@ impl Reply {
             ),
             Self::Queued { project, ahead } => match ahead {
                 0 => format!("Queued in project {project}. It will run next in this session."),
-                1 => format!("Queued in project {project}. 1 prompt is ahead of it in this session."),
-                n => format!("Queued in project {project}. {n} prompts are ahead of it in this session."),
+                1 => {
+                    format!("Queued in project {project}. 1 prompt is ahead of it in this session.")
+                }
+                n => format!(
+                    "Queued in project {project}. {n} prompts are ahead of it in this session."
+                ),
             },
             Self::Started { project } => format!(
                 "Started a new session in project {project}. Your prompt is queued and will run first."
