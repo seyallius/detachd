@@ -23,7 +23,7 @@ use std::{
 
 use tokio::{
     sync::watch,
-    task::{JoinHandle, JoinSet},
+    task::{JoinError, JoinHandle, JoinSet},
     time,
 };
 
@@ -62,6 +62,11 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 const NO_REPLY: &str = "Claude Code finished without reply text.";
 const API_ERROR: &str =
     "Claude Code reported an API error. The run failed, and nothing was retried.";
+/// Settlement attempts for one outcome, and the pause between them. Only a database
+/// failure that may clear is retried, and the run is never executed again.
+const SETTLE_ATTEMPTS: u32 = 3;
+const SETTLE_PAUSE: Duration = Duration::from_millis(100);
+
 const CANCELLED: &str =
     "The run was stopped before it finished. Changes it had already made are not undone.";
 
@@ -114,7 +119,7 @@ pub fn recover_interrupted_runs(database: &mut Database) -> Result<usize, Execut
                 start_ticks: recorded.start_ticks,
                 boot_id: recorded.boot_id.clone(),
             };
-            let signalled = process::kill_recorded_group(
+            let signalled = process::signal_recorded(
                 &identity,
                 EXECUTION_NONCE_ENV,
                 &run.nonce,
@@ -135,8 +140,13 @@ struct Scheduler {
     database: Arc<Worker>,
     settings: Settings,
     stopping: watch::Receiver<bool>,
-    runs: JoinSet<ExecutionId>,
+    runs: JoinSet<(ExecutionId, Ending)>,
     stops: HashMap<ExecutionId, watch::Sender<bool>>,
+    /// The run each task belongs to, so a task that panics can still be settled.
+    tasks: HashMap<tokio::task::Id, ExecutionId>,
+    /// Outcomes that could not be settled. They are retried on each pass, and the run
+    /// is never executed again.
+    unsettled: Vec<(ExecutionId, Ending)>,
     /// Sessions that were held, and until when they are not checked again.
     held: HashMap<SessionId, time::Instant>,
     /// The last activity found for each held session, so a change is reported once.
@@ -151,6 +161,8 @@ impl Scheduler {
             stopping,
             runs: JoinSet::new(),
             stops: HashMap::new(),
+            tasks: HashMap::new(),
+            unsettled: Vec::new(),
             held: HashMap::new(),
             reported: HashMap::new(),
         }
@@ -161,20 +173,78 @@ impl Scheduler {
             tokio::select! {
                 () = stop_requested(&mut self.stopping) => break,
                 () = time::sleep(TICK) => {}
-                _ = self.runs.join_next(), if !self.runs.is_empty() => {}
+                Some(joined) = self.runs.join_next_with_id(), if !self.runs.is_empty() => {
+                    self.record(joined).await;
+                }
             }
             self.pass().await;
         }
         for stop in self.stops.values() {
             let _ = stop.send(true);
         }
-        while self.runs.join_next().await.is_some() {}
+        while let Some(joined) = self.runs.join_next_with_id().await {
+            self.record(joined).await;
+        }
+        self.retry_unsettled().await;
+        if !self.unsettled.is_empty() {
+            tracing::error!(
+                count = self.unsettled.len(),
+                "some outcomes could not be settled; they are recovered as uncertain at the next start"
+            );
+        }
+    }
+
+    /// Settles a finished run. A task that ended without an ending, by panic or abort,
+    /// is settled as uncertain, since what it did is not known.
+    async fn record(
+        &mut self,
+        joined: Result<(tokio::task::Id, (ExecutionId, Ending)), (tokio::task::Id, JoinError)>,
+    ) {
+        match joined {
+            Ok((task, (id, ending))) => {
+                self.tasks.remove(&task);
+                self.stops.remove(&id);
+                self.settle_or_keep(id, ending).await;
+            }
+            Err((task, error)) => {
+                tracing::error!(%error, "a run task ended without an outcome");
+                let Some(id) = self.tasks.remove(&task) else {
+                    return;
+                };
+                self.stops.remove(&id);
+                let ending = Ending::Uncertain {
+                    reason: "task_failed",
+                    reply: text(&uncertain_text("task_failed"), NO_REPLY),
+                };
+                self.settle_or_keep(id, ending).await;
+            }
+        }
+    }
+
+    async fn settle_or_keep(&mut self, id: ExecutionId, ending: Ending) {
+        if let Err(error) = settle(&self.database, id, &ending).await {
+            tracing::error!(
+                %id,
+                %error,
+                "an outcome could not be settled; it will be retried, and its session stays held"
+            );
+            self.unsettled.push((id, ending));
+        }
+    }
+
+    /// Tries the outcomes that could not be settled before. Each one is settled, or
+    /// kept, without running its prompt again.
+    async fn retry_unsettled(&mut self) {
+        for (id, ending) in std::mem::take(&mut self.unsettled) {
+            self.settle_or_keep(id, ending).await;
+        }
     }
 
     /// One pass: retry held replies, honour cancellation, then start what can start.
     async fn pass(&mut self) {
         self.stops.retain(|_, stop| !stop.is_closed());
         self.reap_adopted().await;
+        self.retry_unsettled().await;
         self.retry_replies().await;
         self.request_cancels().await;
         self.start_runs().await;
@@ -303,15 +373,16 @@ impl Scheduler {
         let database = Arc::clone(&self.database);
         let binary = self.settings.binary.clone();
         let profile = self.settings.profile;
-        self.runs.spawn(async move {
+        let task = self.runs.spawn(async move {
             let ending = execute(&database, &binary, profile, &run, stopping).await;
-            settle(&database, id, ending).await;
-            id
+            (id, ending)
         });
+        self.tasks.insert(task.id(), id);
     }
 }
 
 /// How a run ended, as it is settled.
+#[derive(Debug, Clone)]
 enum Ending {
     Completed(Markdown),
     Failed {
@@ -399,6 +470,14 @@ async fn reap(started: runner::Started) {
 /// stopped run is cancelled, and a run that ended without a readable result is
 /// uncertain.
 fn ending_for(finished: &Finished, native: &NativeSessionId) -> Ending {
+    // A run whose processes could not all be confirmed stopped may still be changing
+    // things, so its session is held whatever the output says.
+    if !finished.contained {
+        return Ending::Uncertain {
+            reason: "containment_failed",
+            reply: text(&uncertain_text("containment_failed"), NO_REPLY),
+        };
+    }
     let verdict = claude::classify(
         finished.exit,
         &finished.stdout,
@@ -408,9 +487,9 @@ fn ending_for(finished: &Finished, native: &NativeSessionId) -> Ending {
     );
     match (verdict, finished.stop) {
         (Verdict::Completed { reply }, _) => Ending::Completed(text(&reply, NO_REPLY)),
-        (Verdict::PermissionDenied { reply }, _) => Ending::Failed {
+        (Verdict::PermissionDenied { reply, denied }, _) => Ending::Failed {
             reason: REASON_PERMISSION_DENIED,
-            reply: Some(text(&reply, NO_REPLY)),
+            reply: Some(text(&denial_text(denied, &reply), NO_REPLY)),
         },
         (Verdict::ApiError, _) => Ending::Failed {
             reason: REASON_API_ERROR,
@@ -445,6 +524,15 @@ fn cancelled(reason: &'static str) -> Ending {
     }
 }
 
+/// The owner's notice for a run whose tool calls were refused. It says so before the
+/// reply, since a refused write may leave the work unfinished.
+fn denial_text(denied: usize, reply: &str) -> String {
+    format!(
+        "Claude Code denied {denied} tool call(s) in this run's profile, so the work may be \
+         incomplete. Its reply follows.\n\n{reply}"
+    )
+}
+
 fn uncertain_text(reason: &str) -> String {
     format!(
         "The run's outcome could not be confirmed ({reason}). It will not run again \
@@ -461,9 +549,34 @@ fn text(reply: &str, fallback: &str) -> Markdown {
     }
 }
 
-/// Writes the ending. A failure leaves the run in the state it reached, which
-/// recovery treats as uncertain at the next start.
-async fn settle(database: &Worker, id: ExecutionId, ending: Ending) {
+/// Why a settlement failed. A transient failure may clear, so it is retried.
+enum SettleFailure {
+    Transient(String),
+    Permanent(String),
+}
+
+/// Writes the ending, retrying a transient database failure. Settling is idempotent:
+/// a retry after an ambiguous commit finds the same outcome and changes nothing, so
+/// no reply is queued twice. A failure that remains is returned, and the caller keeps
+/// the outcome for the next pass.
+async fn settle(database: &Worker, id: ExecutionId, ending: &Ending) -> Result<(), String> {
+    let mut attempt = 1;
+    loop {
+        match settle_once(database, id, ending.clone()).await {
+            Ok(()) => return Ok(()),
+            Err(SettleFailure::Transient(error)) if attempt < SETTLE_ATTEMPTS => {
+                tracing::warn!(%id, %error, attempt, "settling an outcome failed; retrying");
+                attempt += 1;
+                time::sleep(SETTLE_PAUSE).await;
+            }
+            Err(SettleFailure::Transient(error) | SettleFailure::Permanent(error)) => {
+                return Err(error);
+            }
+        }
+    }
+}
+
+async fn settle_once(database: &Worker, id: ExecutionId, ending: Ending) -> Result<(), SettleFailure> {
     let now = crate::outbox::now_ms();
     let settled = database
         .run(move |db| match &ending {
@@ -495,11 +608,11 @@ async fn settle(database: &Worker, id: ExecutionId, ending: Ending) {
                 // Either kept for a retry, or refused outright. The outcome is recorded.
                 tracing::warn!(%error, "a reply was not queued; see the execution's outcome");
             }
+            Ok(())
         }
-        Ok(Err(error)) => {
-            tracing::error!(%error, "an outcome could not be settled; it will be recovered at the next start");
-        }
-        Err(_) => tracing::error!("the database worker failed while settling an outcome"),
+        Ok(Err(error @ ExecutionError::Sqlite(_))) => Err(SettleFailure::Transient(error.to_string())),
+        Ok(Err(error)) => Err(SettleFailure::Permanent(error.to_string())),
+        Err(error) => Err(SettleFailure::Permanent(format!("{error:?}"))),
     }
 }
 
@@ -568,7 +681,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::adapters::persistence::Database;
+    use crate::adapters::{claude::run::Exit, persistence::Database};
 
     const PROJECT: &str = "00000000-0000-4000-8000-0000000000c1";
     const SESSION: &str = "00000000-0000-4000-8000-0000000000a1";
@@ -741,7 +854,7 @@ mod tests {
                 .contains("--allowedTools Read,Glob,Grep,Write,Edit")
         );
 
-        settle(&worker, run.id, ending).await;
+        settle(&worker, run.id, &ending).await.unwrap();
         assert_eq!(state_of_run(&worker).await, "completed");
     }
 
@@ -791,7 +904,7 @@ mod tests {
                 ..
             }
         ));
-        settle(&worker, run.id, ending).await;
+        settle(&worker, run.id, &ending).await.unwrap();
         assert_eq!(state_of_run(&worker).await, "uncertain");
     }
 
@@ -843,7 +956,7 @@ mod tests {
         assert!(matches!(
             ending,
             Ending::Failed {
-                reason: "not_authorized",
+                reason: "directory_unavailable",
                 ..
             }
         ));
@@ -865,7 +978,7 @@ mod tests {
         assert!(matches!(
             ending,
             Ending::Failed {
-                reason: "directory_unavailable",
+                reason: "directory_moved",
                 ..
             }
         ));
@@ -890,10 +1003,17 @@ mod tests {
         assert!(matches!(
             ending,
             Ending::Failed {
-                reason: "directory_moved",
+                reason: "not_authorized",
                 ..
             }
         ));
+    }
+
+    /// Waits for the next run to end and settles it, as the scheduler does.
+    async fn finish_next(scheduler: &mut Scheduler) {
+        if let Some(joined) = scheduler.runs.join_next_with_id().await {
+            scheduler.record(joined).await;
+        }
     }
 
     /// A scheduler over `worker` that has not started. Its binary is the fake.
@@ -944,9 +1064,8 @@ mod tests {
         let mut scheduler = scheduler_over(worker, 4);
 
         scheduler.start_runs().await;
-        let finished = scheduler.runs.join_next().await;
+        finish_next(&mut scheduler).await;
 
-        assert!(matches!(finished, Some(Ok(_))));
         assert_eq!(state_of_run(&scheduler.database).await, "completed");
     }
 
@@ -962,7 +1081,7 @@ mod tests {
 
         assert_eq!(scheduler.runs.len(), 1);
         assert_eq!(queued_count(&scheduler.database).await, 1);
-        scheduler.runs.join_next().await;
+        finish_next(&mut scheduler).await;
     }
 
     #[tokio::test]
@@ -973,12 +1092,12 @@ mod tests {
         let mut scheduler = scheduler_over(worker, 4);
 
         scheduler.start_runs().await;
-        scheduler.runs.join_next().await;
+        finish_next(&mut scheduler).await;
         assert_eq!(state_of(&scheduler.database, RUN).await, "completed");
         assert_eq!(state_of(&scheduler.database, RUN_TWO).await, "queued");
 
         scheduler.start_runs().await;
-        scheduler.runs.join_next().await;
+        finish_next(&mut scheduler).await;
         assert_eq!(state_of(&scheduler.database, RUN_TWO).await, "completed");
     }
 
@@ -1000,9 +1119,8 @@ mod tests {
             .unwrap()
             .unwrap();
         scheduler.request_cancels().await;
-        let finished = scheduler.runs.join_next().await;
+        finish_next(&mut scheduler).await;
 
-        assert!(matches!(finished, Some(Ok(_))));
         assert_eq!(state_of(&scheduler.database, RUN).await, "cancelled");
     }
 
@@ -1045,5 +1163,112 @@ mod tests {
         assert!(unmarked.try_wait().unwrap().is_none());
         unmarked.kill().unwrap();
         unmarked.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_invalid_native_session_id_is_refused_and_claude_is_not_launched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        worker
+            .run(|db| {
+                db.connection()
+                    .execute("UPDATE sessions SET native_session_id = 'not-a-uuid'", [])
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        let run = claim(&worker).await;
+        // A stand-in that leaves a file behind if it is ever started.
+        let launched = dir.path().join("launched");
+        let probe = dir.path().join("claude-probe");
+        std::fs::write(&probe, format!("#!/bin/sh\ntouch '{}'\n", launched.display())).unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_stop, stopping) = not_stopped();
+
+        let ending = execute(&worker, &probe, Profile::Edit, &run, stopping).await;
+
+        assert!(matches!(
+            ending,
+            Ending::Failed {
+                reason: "native_session_invalid",
+                ..
+            }
+        ));
+        assert!(!launched.exists(), "Claude Code must not be started");
+    }
+
+    #[tokio::test]
+    async fn a_settlement_that_keeps_failing_is_held_and_the_run_is_not_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        let run = claim(&worker).await;
+        // Cancelled is terminal, so a completion can never be recorded for this run.
+        worker
+            .run(|db| {
+                db.connection()
+                    .execute("UPDATE executions SET state = 'cancelled'", [])
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        let mut scheduler = scheduler_over(worker, 4);
+        let reply = Markdown::new("would be a second answer").unwrap();
+
+        scheduler
+            .settle_or_keep(run.id, Ending::Completed(reply))
+            .await;
+        assert_eq!(scheduler.unsettled.len(), 1);
+        scheduler.retry_unsettled().await;
+
+        assert_eq!(scheduler.unsettled.len(), 1, "the outcome is kept, not dropped");
+        assert_eq!(state_of_run(&scheduler.database).await, "cancelled");
+        assert_eq!(queued_count(&scheduler.database).await, 0);
+    }
+
+    #[test]
+    fn a_run_whose_processes_were_not_confirmed_stopped_is_uncertain() {
+        let native = NativeSessionId::new(NATIVE).unwrap();
+        let finished = Finished {
+            exit: Exit::Success,
+            stdout: Vec::new(),
+            stdout_incomplete: false,
+            stderr: Vec::new(),
+            stop: None,
+            contained: false,
+        };
+        assert!(matches!(
+            ending_for(&finished, &native),
+            Ending::Uncertain {
+                reason: "containment_failed",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn refused_tool_calls_are_stated_before_the_reply() {
+        let native = NativeSessionId::new(NATIVE).unwrap();
+        let body = format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{NATIVE}","result":"Could not write","permission_denials":[{{"tool_name":"Write"}},{{"tool_name":"Edit"}}]}}"#
+        );
+        let finished = Finished {
+            exit: Exit::Success,
+            stdout: body.into_bytes(),
+            stdout_incomplete: false,
+            stderr: Vec::new(),
+            stop: None,
+            contained: true,
+        };
+        let Ending::Failed {
+            reason: "permission_denied",
+            reply: Some(reply),
+        } = ending_for(&finished, &native)
+        else {
+            panic!("expected a permission-denied failure");
+        };
+        assert!(reply.as_str().contains("denied 2 tool call(s)"));
+        assert!(reply.as_str().ends_with("Could not write"));
     }
 }

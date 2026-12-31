@@ -7,7 +7,13 @@
 //! `prctl` (the subreaper) and `waitpid` (one named orphan); each is commented where
 //! it is made.
 
-use std::{collections::BTreeSet, fs, io, thread, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    thread,
+    time::Duration,
+};
 
 /// What makes a recorded process recognisable later: its PID, start time in clock
 /// ticks since boot, and the boot it ran in.
@@ -125,15 +131,6 @@ pub fn signal_group(pgid: u32, signal: libc::c_int) -> io::Result<()> {
     send(-pid, signal)
 }
 
-/// Sends `signal` to one process. A process that no longer exists is not an error.
-pub fn signal_pid(pid: u32, signal: libc::c_int) -> io::Result<()> {
-    let pid = i32::try_from(pid)
-        .ok()
-        .filter(|pid| *pid > 0)
-        .ok_or_else(|| io::Error::other("the process id must be positive"))?;
-    send(pid, signal)
-}
-
 /// Sends `signal` to a positive pid, or to the group whose id is the absolute value
 /// of a negative target. Zero is never passed, since it would address the caller's
 /// own group.
@@ -164,13 +161,20 @@ const QUIET_PASSES: usize = 2;
 /// Time between passes in [`signal_marked`].
 const MARKED_PAUSE: Duration = Duration::from_millis(20);
 
-/// Signals every process that carries the marker, each one only after its marker
-/// is checked again. Descendants that left their group (for example with `setsid`)
-/// are found this way, since they still carry the environment they started with. A
-/// marker is unique to one run, so a reused PID does not match. The sweep repeats
-/// until it finds nothing, so a process forked during a pass is caught. A small
-/// window remains between the check and the signal; it is accepted and documented.
-/// It blocks while it sweeps, so call it from the blocking pool.
+/// `pidfd_send_signal` and `pidfd_open` system call numbers. These are the same on
+/// x86_64 and aarch64, which share the generic table; other architectures must be
+/// checked before they are supported.
+const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
+const SYS_PIDFD_OPEN: libc::c_long = 434;
+
+/// Signals every process that carries the marker. Each process is named by a pidfd,
+/// which refers to that process for as long as the descriptor is open. The descriptor
+/// is opened before the marker is checked, and the signal is sent through it, so a
+/// PID that is reused in between cannot receive the signal. A failure to open or
+/// signal any process is reported after the rest have been handled, and nothing
+/// falls back to a PID-only signal. The sweep repeats until nothing is found. If it
+/// keeps finding processes, it reports that they may still be running. It blocks
+/// while it sweeps, so call it from the blocking pool.
 pub fn signal_marked(name: &str, value: &str, signal: libc::c_int) -> io::Result<usize> {
     let mut signalled = 0;
     let mut first_error = None;
@@ -180,16 +184,28 @@ pub fn signal_marked(name: &str, value: &str, signal: libc::c_int) -> io::Result
         if found.is_empty() {
             quiet += 1;
             if quiet == QUIET_PASSES {
-                break;
+                return match first_error {
+                    Some(error) => Err(error),
+                    None => Ok(signalled),
+                };
             }
         } else {
             quiet = 0;
             for pid in found {
-                if !has_marker(pid, name, value).unwrap_or(false) {
-                    continue;
-                }
-                match signal_pid(pid, signal) {
-                    Ok(()) => signalled += 1,
+                let outcome = open_pidfd(pid).and_then(|pidfd| {
+                    let Some(pidfd) = pidfd else {
+                        // The process has already ended, so there is nothing to signal.
+                        return Ok(false);
+                    };
+                    if !has_marker(pid, name, value).unwrap_or(false) {
+                        return Ok(false);
+                    }
+                    signal_pidfd(&pidfd, signal)?;
+                    Ok(true)
+                });
+                match outcome {
+                    Ok(true) => signalled += 1,
+                    Ok(false) => {}
                     Err(error) => {
                         first_error.get_or_insert(error);
                     }
@@ -198,9 +214,88 @@ pub fn signal_marked(name: &str, value: &str, signal: libc::c_int) -> io::Result
         }
         thread::sleep(MARKED_PAUSE);
     }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(signalled),
+    Err(first_error.unwrap_or_else(|| {
+        io::Error::other("marked processes kept appearing, so some may still be running")
+    }))
+}
+
+/// Signals the process recorded as `recorded`, but only while the process at its PID
+/// is still that one and carries the marker. The check runs through a pidfd, so the
+/// signal cannot reach a process that later takes the PID. Returns whether it was
+/// sent. A group is not signalled by PID here: the leader may already be reaped, and
+/// its group id could then belong to something else.
+pub fn signal_recorded(
+    recorded: &Identity,
+    name: &str,
+    value: &str,
+    signal: libc::c_int,
+) -> io::Result<bool> {
+    let Some(pidfd) = open_pidfd(recorded.pid)? else {
+        return Ok(false);
+    };
+    let still_recorded = identity(recorded.pid).is_ok_and(|now| now == *recorded)
+        && has_marker(recorded.pid, name, value).unwrap_or(false);
+    if !still_recorded {
+        return Ok(false);
+    }
+    signal_pidfd(&pidfd, signal)?;
+    Ok(true)
+}
+
+/// Opens a pidfd for `pid`. `None` means the process has already ended.
+#[allow(unsafe_code)] // pidfd_open through syscall(2); see the SAFETY comment inside.
+fn open_pidfd(pid: u32) -> io::Result<Option<OwnedFd>> {
+    let target = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| io::Error::other("the process id must be positive"))?;
+    // SAFETY: pidfd_open reads its two integer arguments and returns a new descriptor
+    // or an error. Nothing else is touched.
+    let result = unsafe {
+        libc::syscall(
+            SYS_PIDFD_OPEN,
+            libc::c_long::from(target),
+            libc::c_long::from(0),
+        )
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let fd = libc::c_int::try_from(result)
+        .map_err(|_| io::Error::other("pidfd_open returned an invalid descriptor"))?;
+    // SAFETY: the descriptor was just returned by the kernel, and nothing else owns it.
+    // The OwnedFd closes it on drop.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Sends `signal` to the process a pidfd names. A process that has already ended is
+/// not an error.
+#[allow(unsafe_code)] // pidfd_send_signal through syscall(2); see the SAFETY comment inside.
+fn signal_pidfd(pidfd: &OwnedFd, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: pidfd_send_signal reads the descriptor and the signal number. The null
+    // siginfo pointer and zero flags mean it touches no memory of ours.
+    let result = unsafe {
+        libc::syscall(
+            SYS_PIDFD_SEND_SIGNAL,
+            libc::c_long::from(pidfd.as_raw_fd()),
+            libc::c_long::from(signal),
+            std::ptr::null::<libc::c_void>(),
+            libc::c_long::from(0),
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(error)
     }
 }
 
@@ -286,21 +381,6 @@ fn reap_one(pid: u32) -> io::Result<bool> {
     }
 }
 
-/// Kills the group led by `recorded`, but only while that process is still the
-/// recorded one. Returns whether a signal was sent.
-pub fn kill_recorded_group(
-    recorded: &Identity,
-    name: &str,
-    value: &str,
-    signal: libc::c_int,
-) -> io::Result<bool> {
-    if !is_recorded(recorded, name, value) {
-        return Ok(false);
-    }
-    signal_group(recorded.pid, signal)?;
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use std::{os::unix::process::CommandExt, process::Command};
@@ -353,9 +433,9 @@ mod tests {
             ..recorded.clone()
         };
         assert!(!is_recorded(&reused, NAME, "run-1"));
-        assert!(!kill_recorded_group(&reused, NAME, "run-1", libc::SIGKILL).unwrap());
+        assert!(!signal_recorded(&reused, NAME, "run-1", libc::SIGKILL).unwrap());
 
-        assert!(kill_recorded_group(&recorded, NAME, "run-1", libc::SIGKILL).unwrap());
+        assert!(signal_recorded(&recorded, NAME, "run-1", libc::SIGKILL).unwrap());
         child.wait().unwrap();
         assert!(!is_recorded(&recorded, NAME, "run-1"));
     }

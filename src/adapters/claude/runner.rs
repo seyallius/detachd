@@ -93,6 +93,9 @@ pub struct Finished {
     /// Set when the runner stopped the process. A valid result may still have been
     /// written before the stop.
     pub stop: Option<Stop>,
+    /// Whether every process of the run was confirmed stopped. When false, something
+    /// may still be running, so the run cannot be settled as finished.
+    pub contained: bool,
 }
 
 /// Starts `command` as the leader of a new process group, with its standard
@@ -144,13 +147,15 @@ impl Started {
         let err = tokio::spawn(read_bounded(self.child.stderr.take(), MAX_STDERR));
 
         let mut stop_reason = None;
+        let mut contained = true;
         tokio::select! {
             () = leader_exited(self.pid) => {}
             reason = stop_or_limit(&mut stop) => {
                 stop_reason = Some(reason);
+                // SIGTERM is only a courtesy: SIGKILL follows if the group is still there.
                 let _ = process::signal_group(self.pid, libc::SIGTERM);
                 if time::timeout(STOP_GRACE, leader_exited(self.pid)).await.is_err() {
-                    let _ = process::signal_group(self.pid, libc::SIGKILL);
+                    contained &= process::signal_group(self.pid, libc::SIGKILL).is_ok();
                     leader_exited(self.pid).await;
                 }
             }
@@ -159,7 +164,7 @@ impl Started {
         // The leader is still unreaped, so its PID and group id are reserved for these
         // signals. A descendant may have left the group, so the marker finds it too.
         // Nothing a run starts is left running after it.
-        let _ = process::signal_group(self.pid, libc::SIGKILL);
+        contained &= process::signal_group(self.pid, libc::SIGKILL).is_ok();
         let marker = self.marker.clone();
         let swept = tokio::task::spawn_blocking(move || {
             process::signal_marked(marker.name, &marker.value, libc::SIGKILL)
@@ -167,8 +172,14 @@ impl Started {
         .await;
         match swept {
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "a process of the run could not be stopped"),
-            Err(error) => tracing::warn!(%error, "a process of the run could not be stopped"),
+            Ok(Err(error)) => {
+                tracing::error!(%error, "a process of the run could not be confirmed stopped");
+                contained = false;
+            }
+            Err(error) => {
+                tracing::error!(%error, "a process of the run could not be confirmed stopped");
+                contained = false;
+            }
         }
         let status = self.child.wait().await;
         // Reaped, so the PID may be reused from now on and no longer needs protection.
@@ -194,6 +205,7 @@ impl Started {
             stdout_incomplete,
             stderr,
             stop: stop_reason,
+            contained,
         }
     }
 }

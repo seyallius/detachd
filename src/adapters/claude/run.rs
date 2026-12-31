@@ -102,6 +102,10 @@ pub fn arguments(run: Run<'_>) -> Vec<OsString> {
         run.profile.tools(),
         "--allowedTools",
         run.profile.tools(),
+        // Only the MCP servers passed with --mcp-config run, so neither the project's
+        // .mcp.json nor the owner's user-scope servers can add tools beyond the profile.
+        // Checked in isolated mock-model runs: without it both kinds of server started.
+        "--strict-mcp-config",
         session,
         run.native.as_str(),
     ]
@@ -151,8 +155,8 @@ pub enum Exit {
 pub enum Verdict {
     /// The turn finished and reported its result.
     Completed { reply: String },
-    /// The turn finished, but at least one tool call was denied. Not a success.
-    PermissionDenied { reply: String },
+    /// The turn finished, but `denied` tool calls were refused. Not a success.
+    PermissionDenied { reply: String, denied: usize },
     /// Claude Code reported an API error. The reply text is not kept, since it can
     /// echo request details.
     ApiError,
@@ -234,11 +238,11 @@ pub fn classify(
     if result.is_error == Some(true) {
         return Verdict::ApiError;
     }
-    if result
-        .permission_denials
-        .is_some_and(|denials| !denials.is_empty())
-    {
-        return Verdict::PermissionDenied { reply };
+    if let Some(denials) = result.permission_denials.filter(|denials| !denials.is_empty()) {
+        return Verdict::PermissionDenied {
+            reply,
+            denied: denials.len(),
+        };
     }
     match (exit, result.subtype.as_deref()) {
         (Exit::Success, Some("success")) => Verdict::Completed { reply },
@@ -313,6 +317,7 @@ mod tests {
                 "Read,Glob,Grep,Write,Edit",
                 "--allowedTools",
                 "Read,Glob,Grep,Write,Edit",
+                "--strict-mcp-config",
                 "--session-id",
                 ID,
             ]
@@ -422,12 +427,14 @@ mod tests {
         assert_eq!(
             classify(Exit::Success, &out, false, b"", &native()),
             Verdict::PermissionDenied {
-                reply: "Could not write".to_owned()
+                reply: "Could not write".to_owned(),
+                denied: 1,
             }
         );
         assert_eq!(
             failure_reason(&Verdict::PermissionDenied {
-                reply: String::new()
+                reply: String::new(),
+                denied: 1,
             }),
             Some(REASON_PERMISSION_DENIED)
         );
