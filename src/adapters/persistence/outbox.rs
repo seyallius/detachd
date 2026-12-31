@@ -18,7 +18,8 @@ use crate::{
 
 /// Queue admission limits. These are queue policy, not provider limits, and each
 /// is checked inside the enqueue transaction. Content is never truncated to fit.
-const MAX_NOTIFICATION_BYTES: i64 = 2 * 1024 * 1024;
+/// Largest notification the outbox accepts, in bytes.
+pub(crate) const MAX_NOTIFICATION_BYTES: i64 = 2 * 1024 * 1024;
 const MAX_PENDING_NOTIFICATIONS: i64 = 500;
 const MAX_PENDING_BYTES: i64 = 16 * 1024 * 1024;
 /// Bounds the content kept for failed notifications, for diagnosis.

@@ -31,8 +31,19 @@ pub const REASON_INTERRUPTED: &str = "interrupted";
 /// notice, so that storage stays bounded without dropping the outcome.
 const MAX_PENDING_BYTES: i64 = 4 * 1024 * 1024;
 
-/// What replaces a reply that cannot be kept in full.
-const OMITTED_REPLY: &str = "The reply was left out: too many replies are waiting to be delivered. The run's outcome is recorded.";
+/// The outbox's per-notification limit, as a length.
+const MAX_NOTIFICATION_BYTES_USIZE: usize = outbox::MAX_NOTIFICATION_BYTES as usize;
+
+/// The notice that replaces a reply Detachd cannot send or keep. It names the run's
+/// outcome, so the owner still learns what happened. Short by construction.
+fn omission(state: ExecutionState, reason: Option<&str>, cause: &str) -> Markdown {
+    let reason = reason.map(|reason| format!(" ({reason})")).unwrap_or_default();
+    Markdown::new(format!(
+        "The reply was left out: {cause}. The run ended as {}{reason}.",
+        state.as_str()
+    ))
+    .expect("the omission notice is never blank")
+}
 
 /// Text of the notice sent when a run is found interrupted at startup.
 pub const INTERRUPTED_NOTICE: &str = "Detachd stopped while this prompt was starting or running, so its outcome is unknown. \
@@ -563,6 +574,20 @@ fn settle_in(
         }
     };
     let row = load(tx, id)?;
+    // A reply that can never be sent is replaced by a notice before anything else, so
+    // the owner is told it existed and nothing oversized is stored.
+    let replacement;
+    let reply = match reply {
+        Some(content) if content.as_str().len() > MAX_NOTIFICATION_BYTES_USIZE => {
+            replacement = omission(
+                next,
+                reason,
+                &format!("it is {} bytes, larger than Detachd can send", content.as_str().len()),
+            );
+            Some(&replacement)
+        }
+        other => other,
+    };
     // A settlement repeated after an ambiguous commit finds the outcome already
     // recorded. It changes nothing and queues nothing, so no reply is sent twice.
     let recorded_reason: Option<String> = tx.query_row(
@@ -604,7 +629,7 @@ fn settle_in(
         // An earlier reply to the same destination is still waiting, so this one
         // waits behind it. Otherwise the owner would receive them out of order.
         Some(content) if held_behind(tx, &row, id)? => {
-            store_pending(tx, id, content)?;
+            store_pending(tx, id, content, &budget_notice(next, reason))?;
             Ok(None)
         }
         Some(content) => match outbox::enqueue_solicited_in(
@@ -619,34 +644,15 @@ fn settle_in(
         ) {
             Ok(queued) => Ok(Some(queued)),
             Err(EnqueueError::Sqlite(error)) => return Err(error.into()),
-            // A full queue may clear, so the reply is kept for a retry. A reply that is
-            // too large never fits, so it is only reported and not stored.
+            // A full queue may clear, so the reply is kept for a retry. The notice that
+            // stands in for it, if the budget is full too, is kept the same way.
             Err(
                 refused @ (EnqueueError::QueueFull { .. } | EnqueueError::PendingBytesFull { .. }),
             ) => {
-                store_pending(tx, id, content)?;
+                store_pending(tx, id, content, &budget_notice(next, reason))?;
                 Err(refused)
             }
-            // A reply that can never fit is replaced by a notice, so the owner learns
-            // that it existed and was left out.
-            Err(EnqueueError::TooLarge { bytes, .. }) => {
-                let notice = Markdown::new(format!(
-                    "The reply of {bytes} bytes was left out: it is larger than Detachd can send."
-                ))
-                .map_err(ExecutionError::Corrupt)?;
-                match outbox::enqueue_solicited_in(
-                    tx,
-                    &NewNotification {
-                        session: &row.session,
-                        instance: &row.instance,
-                        conversation: &row.conversation,
-                        content: &notice,
-                    },
-                    now_ms,
-                ) {
-                    Ok(queued) => Ok(Some(queued)),
-                    Err(EnqueueError::Sqlite(error)) => return Err(error.into()),
-                    Err(refused) => Err(refused),
+            Err(refused) => Err(refused),
                 }
             }
             Err(refused) => Err(refused),
@@ -675,15 +681,25 @@ fn held_behind(tx: &Transaction<'_>, row: &Row, id: &ExecutionId) -> Result<bool
     Ok(found.is_some())
 }
 
-/// Keeps a reply for a later retry. Past the total budget, a notice is kept in its
-/// place, so the outcome is still reported.
+/// The notice kept in place of a reply when the pending budget has no room for it.
+fn budget_notice(state: ExecutionState, reason: Option<&str>) -> Markdown {
+    omission(
+        state,
+        reason,
+        "too many replies are waiting to be delivered",
+    )
+}
+
+/// Keeps a reply for a later retry. The budget counts bytes. Past it, `notice` is kept
+/// in the reply's place, so the outcome is still reported.
 fn store_pending(
     tx: &Transaction<'_>,
     id: &ExecutionId,
     content: &Markdown,
+    notice: &Markdown,
 ) -> Result<(), ExecutionError> {
     let stored: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(length(pending_reply)), 0) FROM executions",
+        "SELECT COALESCE(SUM(length(CAST(pending_reply AS BLOB))), 0) FROM executions",
         [],
         |row| row.get(0),
     )?;
@@ -691,7 +707,7 @@ fn store_pending(
     let text = if stored.saturating_add(len) <= MAX_PENDING_BYTES {
         content.as_str()
     } else {
-        OMITTED_REPLY
+        notice.as_str()
     };
     tx.execute(
         "UPDATE executions SET pending_reply = ?1 WHERE id = ?2",
@@ -712,7 +728,20 @@ fn retry_pending_in(
         |row| row.get(0),
     )?;
     let content = pending.ok_or(ExecutionError::NoPendingReply)?;
-    let content = Markdown::new(content).map_err(ExecutionError::Corrupt)?;
+    // A reply stored before the size check existed can be larger than the outbox takes.
+    // It is replaced by its notice, so that its destination is not held forever.
+    let content = if content.len() > MAX_NOTIFICATION_BYTES_USIZE {
+        omission(
+            row.state,
+            None,
+            &format!(
+                "it is {} bytes, larger than Detachd can send",
+                content.len()
+            ),
+        )
+    } else {
+        Markdown::new(content).map_err(ExecutionError::Corrupt)?
+    };
     let queued = outbox::enqueue_solicited_in(
         tx,
         &NewNotification {
@@ -1121,7 +1150,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(kept.as_deref(), Some(OMITTED_REPLY));
+        let kept = kept.expect("a notice is kept in the reply's place");
+        assert!(kept.contains("too many replies"));
+        assert!(kept.contains("ended as completed"));
+        assert!(!kept.contains("a reply that cannot be kept"));
     }
 
     #[test]
@@ -1591,5 +1623,115 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn an_oversized_reply_with_a_full_queue_is_kept_as_its_notice_for_a_retry() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+        let instance = ProviderInstanceId::new("telegram:test#1").unwrap();
+        let conversation = ConversationId::new("42").unwrap();
+        let filler = Markdown::new("filler").unwrap();
+        let pending = count(
+            &db,
+            "SELECT count(*) FROM outbox WHERE state IN ('queued', 'sending')",
+        );
+        for _ in pending..500 {
+            db.enqueue(
+                &NewNotification {
+                    session: &session,
+                    instance: &instance,
+                    conversation: &conversation,
+                    content: &filler,
+                },
+                NOW,
+            )
+            .unwrap();
+        }
+
+        let oversized = Markdown::new("a".repeat(2 * 1024 * 1024 + 1)).unwrap();
+        let settled = db
+            .settle_execution(&id, Outcome::Completed { reply: &oversized }, NOW)
+            .unwrap();
+
+        // The notice cannot be queued yet, so it waits in place of the reply.
+        assert!(matches!(settled.response, Err(EnqueueError::QueueFull { .. })));
+        let kept: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT pending_reply FROM executions WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let kept = kept.expect("the notice is kept");
+        assert!(kept.contains("was left out"));
+        assert!(kept.len() < 1000);
+        assert!(db.pending_replies().unwrap().iter().any(|p| p.id == id));
+    }
+
+    #[test]
+    fn an_oversized_reply_held_behind_another_is_replaced_before_it_is_kept() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+        let earlier = accept(&mut db, &session, "m2", 2);
+        db.connection()
+            .execute(
+                "UPDATE executions SET pending_reply = 'earlier' WHERE id = ?1",
+                [earlier.to_string()],
+            )
+            .unwrap();
+
+        let oversized = Markdown::new("b".repeat(2 * 1024 * 1024 + 1)).unwrap();
+        db.settle_execution(&id, Outcome::Completed { reply: &oversized }, NOW)
+            .unwrap();
+
+        let kept: String = db
+            .connection()
+            .query_row(
+                "SELECT pending_reply FROM executions WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // The notice is kept, not the payload, so a retry can always send it.
+        assert!(kept.contains("was left out"));
+        assert!(kept.len() < 1000);
+    }
+
+    #[test]
+    fn the_pending_budget_counts_bytes_not_characters() {
+        let (_dir, mut db, _, session) = database();
+        let id = accept(&mut db, &session, "m1", 1);
+        claimed_id(&mut db, &session);
+        db.mark_running(&id, &identity(10)).unwrap();
+        let earlier = accept(&mut db, &session, "m2", 2);
+        // Two bytes per character: half as many characters as the budget has bytes.
+        let filler = "é".repeat(usize::try_from(MAX_PENDING_BYTES).unwrap() / 2);
+        db.connection()
+            .execute(
+                "UPDATE executions SET pending_reply = ?1 WHERE id = ?2",
+                params![filler, earlier.to_string()],
+            )
+            .unwrap();
+
+        let reply = Markdown::new("a short reply").unwrap();
+        db.settle_execution(&id, Outcome::Completed { reply: &reply }, NOW)
+            .unwrap();
+
+        // The budget is full in bytes, so the reply is replaced, not kept.
+        let kept: String = db
+            .connection()
+            .query_row(
+                "SELECT pending_reply FROM executions WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(kept.contains("too many replies"));
     }
 }
