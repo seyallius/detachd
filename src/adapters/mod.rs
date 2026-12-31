@@ -2,5 +2,6 @@
 
 pub mod claude;
 pub mod persistence;
+pub mod process;
 pub mod systemd;
 pub mod telegram;

@@ -79,11 +79,7 @@ pub struct Run<'a> {
 /// here, so it cannot be read as a flag and is not limited by argument size. The
 /// session id comes last, so no variadic flag can take it as a value.
 pub fn arguments(run: Run<'_>) -> Vec<OsString> {
-    let session = if run.resume {
-        "--resume"
-    } else {
-        "--session-id"
-    };
+    let session = if run.resume { "--resume" } else { "--session-id" };
     [
         "-p",
         "--output-format",
