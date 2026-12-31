@@ -6,4 +6,5 @@ pub mod activity;
 pub mod discovery;
 pub mod hook;
 pub mod run;
+pub mod runner;
 pub mod settings;

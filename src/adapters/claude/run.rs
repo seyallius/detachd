@@ -182,15 +182,15 @@ pub fn classify(
             };
         }
     }
-    // Output that was cut cannot be read, and after a successful exit the run may
-    // have changed things, so it is uncertain.
+    // Output that was cut or could not be read to its end cannot be classified. After
+    // a successful exit the run may have changed things, so it is uncertain.
     if truncated {
         return match exit {
             Exit::Success => Verdict::Uncertain {
-                reason: "output_too_large",
+                reason: "output_incomplete",
             },
             Exit::Failure => Verdict::Failed {
-                reason: "output_too_large",
+                reason: "output_incomplete",
             },
         };
     }
@@ -435,13 +435,13 @@ mod tests {
         assert_eq!(
             classify(Exit::Success, &out, true, b"", &native()),
             Verdict::Uncertain {
-                reason: "output_too_large"
+                reason: "output_incomplete"
             }
         );
         assert_eq!(
             classify(Exit::Failure, &out, true, b"", &native()),
             Verdict::Failed {
-                reason: "output_too_large"
+                reason: "output_incomplete"
             }
         );
     }

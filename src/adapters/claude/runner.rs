@@ -1,0 +1,291 @@
+//! Runs one managed process in its own process group, with bounded output, and
+//! reports how it ended.
+//!
+//! The process is the leader of a new group. When it exits, whatever is left in
+//! its group is killed, so a run never outlives its own accounting. When the run is
+//! stopped (cancellation or the run limit), the group gets SIGTERM, then SIGKILL
+//! after a grace period. Only a verified identity is ever signalled, and the group
+//! is addressed by the leader's PID, which cannot be reused while the group exists.
+//!
+//! Limits (Architecture §4.1, "Containment"): descendants that leave the group
+//! (for example with `setsid`) are not tracked, and a daemon crash can leave them
+//! running. The systemd service cgroup covers that case. Foreground mode does not.
+
+use std::{
+    io,
+    os::unix::process::CommandExt,
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Child,
+    sync::watch,
+    task::JoinHandle,
+    time,
+};
+
+use super::run::Exit;
+use crate::adapters::process::{self, Identity};
+
+/// Largest standard output kept. A reply above this is not kept, and the run is
+/// treated as incomplete.
+pub const MAX_STDOUT: usize = 1024 * 1024;
+
+/// Largest standard error kept. Only two refusal phrases are read from it.
+const MAX_STDERR: usize = 4096;
+
+/// Time between SIGTERM and SIGKILL when a run is stopped.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// Time the output readers and the prompt writer may take to finish once the
+/// process has ended. A descendant holding a pipe open cannot keep us waiting longer.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// The longest a run may take before it is stopped.
+pub const RUN_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Why the runner stopped a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    Cancelled,
+    TimedOut,
+}
+
+/// A started process, before its prompt is sent. Its identity can be recorded
+/// before any of its output is read.
+pub struct Started {
+    child: Child,
+    pid: u32,
+}
+
+/// How a process ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub exit: Exit,
+    pub stdout: Vec<u8>,
+    /// Whether output was dropped, or could not be read to its end.
+    pub stdout_incomplete: bool,
+    pub stderr: Vec<u8>,
+    /// Set when the runner stopped the process. A valid result may still have been
+    /// written before the stop.
+    pub stop: Option<Stop>,
+}
+
+/// Starts `command` as the leader of a new process group, with its standard
+/// streams piped. Nothing is written to it yet.
+pub fn start(mut command: Command) -> io::Result<Started> {
+    command.process_group(0);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child
+        .id()
+        .ok_or_else(|| io::Error::other("the process ended before it could be recorded"))?;
+    Ok(Started { child, pid })
+}
+
+impl Started {
+    /// The process as it is now. Record it before calling [`Started::finish`].
+    pub fn identity(&self) -> io::Result<Identity> {
+        process::identity(self.pid)
+    }
+
+    /// Sends `prompt` on standard input, then waits for the process. Output is kept
+    /// up to its limit and the rest is read and dropped. Waiting stops early if
+    /// `stop` becomes `true` or the run limit passes.
+    pub async fn finish(mut self, prompt: Vec<u8>, mut stop: watch::Receiver<bool>) -> Finished {
+        let mut stdin = self.child.stdin.take();
+        let writer = tokio::spawn(async move {
+            if let Some(stdin) = stdin.as_mut() {
+                // A process that stops reading ends the write with an error, which the
+                // exit status will explain.
+                let _ = stdin.write_all(&prompt).await;
+            }
+        });
+        let out = tokio::spawn(read_bounded(self.child.stdout.take(), MAX_STDOUT));
+        let err = tokio::spawn(read_bounded(self.child.stderr.take(), MAX_STDERR));
+
+        let mut stop_reason = None;
+        let status = tokio::select! {
+            status = self.child.wait() => status,
+            reason = stop_or_limit(&mut stop) => {
+                stop_reason = Some(reason);
+                let _ = process::signal_group(self.pid, libc::SIGTERM);
+                match time::timeout(STOP_GRACE, self.child.wait()).await {
+                    Ok(status) => status,
+                    Err(_) => {
+                        let _ = process::signal_group(self.pid, libc::SIGKILL);
+                        self.child.wait().await
+                    }
+                }
+            }
+        };
+
+        // The leader has ended, but a descendant may still hold the group. Nothing a
+        // run starts is left running after it.
+        let _ = process::signal_group(self.pid, libc::SIGKILL);
+
+        let (stdout, stdout_incomplete) = settle(out).await.unwrap_or((Vec::new(), true));
+        let (stderr, _) = settle(err).await.unwrap_or((Vec::new(), false));
+        let _ = settle(writer).await;
+
+        Finished {
+            exit: match status {
+                Ok(status) if status.success() => Exit::Success,
+                _ => Exit::Failure,
+            },
+            stdout,
+            stdout_incomplete,
+            stderr,
+            stop: stop_reason,
+        }
+    }
+}
+
+/// Resolves when a stop is requested, or the run limit passes. A dropped sender
+/// cannot request a stop, so it leaves only the limit.
+async fn stop_or_limit(stop: &mut watch::Receiver<bool>) -> Stop {
+    tokio::select! {
+        () = stop_requested(stop) => Stop::Cancelled,
+        () = time::sleep(RUN_LIMIT) => Stop::TimedOut,
+    }
+}
+
+async fn stop_requested(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stopped| *stopped).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Reads up to `limit` bytes and drops the rest, so the writer is never blocked on a
+/// full pipe. The flag is set when anything was dropped or a read failed.
+async fn read_bounded(
+    reader: Option<impl AsyncRead + Unpin>,
+    limit: usize,
+) -> (Vec<u8>, bool) {
+    let Some(mut reader) = reader else {
+        return (Vec::new(), false);
+    };
+    let mut kept = Vec::new();
+    let mut incomplete = false;
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(read) => {
+                let room = limit - kept.len();
+                if read <= room {
+                    kept.extend_from_slice(&chunk[..read]);
+                } else {
+                    kept.extend_from_slice(&chunk[..room]);
+                    incomplete = true;
+                }
+            }
+            Err(_) => {
+                incomplete = true;
+                break;
+            }
+        }
+    }
+    (kept, incomplete)
+}
+
+/// Waits briefly for a helper task. A task still running after the drain limit is
+/// aborted and reported as having no result.
+async fn settle<T>(task: JoinHandle<T>) -> Option<T> {
+    let abort = task.abort_handle();
+    match time::timeout(DRAIN, task).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            abort.abort();
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(Path::new("/"));
+        command
+    }
+
+    fn never_stopped() -> (watch::Sender<bool>, watch::Receiver<bool>) {
+        watch::channel(false)
+    }
+
+    #[tokio::test]
+    async fn the_prompt_is_sent_on_standard_input_and_the_output_is_kept() {
+        let started = start(sh("cat")).unwrap();
+        let (_tx, rx) = never_stopped();
+        let finished = started.finish(b"hello prompt".to_vec(), rx).await;
+        assert_eq!(finished.exit, Exit::Success);
+        assert_eq!(finished.stdout, b"hello prompt");
+        assert!(!finished.stdout_incomplete);
+        assert_eq!(finished.stop, None);
+    }
+
+    #[tokio::test]
+    async fn output_beyond_the_limit_is_dropped_and_marked_incomplete() {
+        let started = start(sh("head -c 2097152 /dev/zero")).unwrap();
+        let (_tx, rx) = never_stopped();
+        let finished = started.finish(Vec::new(), rx).await;
+        assert_eq!(finished.exit, Exit::Success);
+        assert_eq!(finished.stdout.len(), MAX_STDOUT);
+        assert!(finished.stdout_incomplete);
+    }
+
+    #[tokio::test]
+    async fn standard_error_is_kept_only_up_to_its_limit_and_a_failure_is_a_failure() {
+        let started = start(sh("printf 'refused' >&2; exit 3")).unwrap();
+        let (_tx, rx) = never_stopped();
+        let finished = started.finish(Vec::new(), rx).await;
+        assert_eq!(finished.exit, Exit::Failure);
+        assert_eq!(finished.stderr, b"refused");
+    }
+
+    #[tokio::test]
+    async fn a_descendant_left_in_the_group_is_killed_when_the_leader_ends() {
+        // The background job keeps the output pipe open. The run must still end
+        // promptly with the leader's output, and not wait for the descendant.
+        let started = start(sh("sleep 30 & echo done")).unwrap();
+        let (_tx, rx) = never_stopped();
+        let finished = started.finish(Vec::new(), rx).await;
+        assert_eq!(finished.stdout, b"done\n");
+        assert!(!finished.stdout_incomplete);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_whole_group_and_is_reported_as_a_stop() {
+        let started = start(sh("sleep 30")).unwrap();
+        let (tx, rx) = never_stopped();
+        tx.send(true).unwrap();
+        let finished = started.finish(Vec::new(), rx).await;
+        assert_eq!(finished.exit, Exit::Failure);
+        assert_eq!(finished.stop, Some(Stop::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn the_recorded_identity_names_the_process_until_it_is_reaped() {
+        let mut command = sh("cat");
+        command.env("DETACHD_RUNNER_TEST", "marked");
+        let started = start(command).unwrap();
+        let identity = started.identity().unwrap();
+        assert!(process::is_recorded(&identity, "DETACHD_RUNNER_TEST", "marked"));
+        let (_tx, rx) = never_stopped();
+        started.finish(Vec::new(), rx).await;
+        assert!(!process::is_recorded(&identity, "DETACHD_RUNNER_TEST", "marked"));
+    }
+}
