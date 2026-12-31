@@ -104,17 +104,22 @@ pub fn arguments(run: Run<'_>) -> Vec<OsString> {
     .collect()
 }
 
-/// The command for a run in `dir`, with the scrubbed environment and the marker
-/// set. Standard streams are left to the caller.
-pub fn command(binary: &Path, run: Run<'_>, dir: &Path) -> Command {
+/// Claude Code in `dir` with the parent session's variables removed. Its arguments
+/// and standard streams are the caller's.
+pub fn scrubbed(binary: &Path, dir: &Path) -> Command {
     let mut command = Command::new(binary);
-    command
-        .args(arguments(run))
-        .current_dir(dir)
-        .env(EXECUTION_NONCE_ENV, run.nonce);
+    command.current_dir(dir);
     for name in SCRUBBED_ENV {
         command.env_remove(name);
     }
+    command
+}
+
+/// The command for a run in `dir`, with the scrubbed environment and the marker
+/// set. Standard streams are left to the caller.
+pub fn command(binary: &Path, run: Run<'_>, dir: &Path) -> Command {
+    let mut command = scrubbed(binary, dir);
+    command.args(arguments(run)).env(EXECUTION_NONCE_ENV, run.nonce);
     command
 }
 
