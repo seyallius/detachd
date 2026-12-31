@@ -25,6 +25,7 @@ use crate::{
         telegram::{TelegramProvider, credentials::load_bot_token, settings::TelegramSettings},
     },
     domain::ConversationId,
+    inbound::Poller,
     ipc::{self, Command, PROTOCOL_VERSION, ProtocolError, Reply, Request, Response},
     outbox::{self, ConnectFailure, Delivery, Observer, SenderState, Timing},
     paths::{Paths, PathsError, create_private_dir, own_uid},
@@ -153,8 +154,30 @@ async fn run_daemon(
         // is impossible here, so its refusal carries no information.
         let _ = daemon.context.sender.set(delivery.observer());
     }
-    daemon.serve(shutdown, delivery).await;
+    // One poller per daemon, and a daemon holds the instance locks, so one poller
+    // runs per configured provider instance.
+    let poller = telegram.map(|settings| {
+        start_inbound(
+            settings,
+            &paths.telegram_token_file(),
+            Arc::clone(&daemon.context.database),
+        )
+    });
+    daemon.serve(shutdown, delivery, poller).await;
     Ok(())
+}
+
+/// Starts polling for the owner's messages on the configured bot. It connects and
+/// verifies the destination the same way delivery does, and it re-reads the token
+/// on every attempt.
+fn start_inbound(settings: &TelegramSettings, token_file: &Path, database: Arc<Worker>) -> Poller {
+    let settings = settings.clone();
+    let token_file = token_file.to_path_buf();
+    Poller::spawn(
+        move || connect_telegram(settings.clone(), token_file.clone()),
+        database,
+        Timing::DEFAULT,
+    )
 }
 
 /// Starts sending queued notifications to the configured bot. Nothing is sent until
@@ -320,7 +343,12 @@ impl Daemon {
 
     /// Serves until `shutdown` resolves or a client asks to stop, then gives
     /// in-flight connections a bounded time to finish.
-    async fn serve(self, shutdown: impl Future<Output = ()>, delivery: Option<Delivery>) {
+    async fn serve(
+        self,
+        shutdown: impl Future<Output = ()>,
+        delivery: Option<Delivery>,
+        poller: Option<Poller>,
+    ) {
         tracing::info!(socket = %self.socket.display(), "daemon listening");
         // Each task returns whether its client asked the daemon to stop.
         let mut tasks = JoinSet::new();
@@ -353,6 +381,10 @@ impl Daemon {
             // Claim nothing new while connections drain.
             delivery.request_stop();
         }
+        if let Some(poller) = &poller {
+            // Fetch nothing new while connections drain.
+            poller.request_stop();
+        }
         // Both are bounded, so they run together: the stop waits for the longer one.
         // Both finish before `self` is dropped, so the database closes only afterwards.
         let drain = async {
@@ -370,7 +402,12 @@ impl Daemon {
                 delivery.finish(DELIVERY_GRACE).await;
             }
         };
-        tokio::join!(drain, finish_delivery);
+        let finish_poller = async {
+            if let Some(poller) = poller {
+                poller.finish(DELIVERY_GRACE).await;
+            }
+        };
+        tokio::join!(drain, finish_delivery, finish_poller);
     }
 }
 
@@ -766,6 +803,7 @@ mod tests {
                         async {
                             let _ = stopped.await;
                         },
+                        None,
                         None,
                     )
                     .await;

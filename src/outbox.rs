@@ -718,7 +718,7 @@ async fn commit(
 }
 
 /// The delay after `failures` consecutive failures.
-fn backoff(failures: u32, timing: Timing) -> Duration {
+pub(crate) fn backoff(failures: u32, timing: Timing) -> Duration {
     let doublings = failures.saturating_sub(1).min(31);
     timing
         .initial_backoff
@@ -727,14 +727,14 @@ fn backoff(failures: u32, timing: Timing) -> Duration {
 }
 
 /// Waits for `delay`, or until a stop is requested. A dropped sender also counts.
-async fn pause(delay: Duration, stopping: &mut watch::Receiver<bool>) {
+pub(crate) async fn pause(delay: Duration, stopping: &mut watch::Receiver<bool>) {
     tokio::select! {
         () = tokio::time::sleep(delay) => {}
         _ = stopping.changed() => {}
     }
 }
 
-fn is_stopping(stopping: &mut watch::Receiver<bool>) -> bool {
+pub(crate) fn is_stopping(stopping: &mut watch::Receiver<bool>) -> bool {
     *stopping.borrow() || stopping.has_changed().is_err()
 }
 

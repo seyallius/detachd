@@ -18,8 +18,8 @@ use crate::messaging::DeliveryError;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest reply read. Telegram's replies are a few hundred bytes.
 const MAX_RESPONSE: usize = 64 * 1024;
-/// Longest update batch read: up to `MAX_BATCH` messages of up to 4096 characters
-/// each, plus their metadata.
+/// Longest update batch read: up to 100 messages of up to 4096 characters each,
+/// plus their metadata.
 const MAX_UPDATES: usize = 1024 * 1024;
 /// Added to the long-poll wait, so the server's own timeout ends the poll first.
 const POLL_MARGIN: Duration = Duration::from_secs(10);

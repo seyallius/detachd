@@ -21,7 +21,10 @@ use settings::{ApiEndpoint, ChatId, Format, TelegramSettings};
 
 use crate::{
     domain::{ConversationId, DomainError, ProviderInstanceId},
-    messaging::{Cursor, DeliveryError, Destination, Markdown, MessagingProvider, Step, Update, Updates},
+    messaging::{
+        Cursor, DeliveryError, Destination, MAX_UPDATE_BATCH, Markdown, MessagingProvider, Step,
+        Update, Updates,
+    },
 };
 
 /// Bounds each request to the API, including reading the reply.
@@ -195,7 +198,10 @@ impl Updates for TelegramProvider {
         wait: Duration,
         limit: u8,
     ) -> Result<Vec<Update>, DeliveryError> {
-        let elements = self.api.get_updates(offset, wait, limit.min(inbound::MAX_BATCH)).await?;
+        let elements = self
+            .api
+            .get_updates(offset, wait, limit.min(MAX_UPDATE_BATCH))
+            .await?;
         Ok(inbound::parse_updates(&elements, self.chat, &self.conversation))
     }
 }

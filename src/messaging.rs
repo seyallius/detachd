@@ -156,6 +156,9 @@ pub struct Update {
     pub received: Received,
 }
 
+/// The most updates requested in one call. Telegram accepts up to 100.
+pub const MAX_UPDATE_BATCH: u8 = 100;
+
 /// Long polling for incoming updates. Each call returns updates with an id of at
 /// least `offset`. A returned update stays unconfirmed until a later call uses an
 /// offset above its id, so the caller confirms only what it has durably recorded.

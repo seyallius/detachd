@@ -14,9 +14,6 @@ use crate::{
     messaging::{Content, Inbound, Received, Update},
 };
 
-/// Most updates asked for in one call. Telegram accepts up to 100.
-pub(super) const MAX_BATCH: u8 = 100;
-
 /// The fields of an update that matter. Other fields are ignored, so Telegram
 /// adding fields does not break parsing.
 #[derive(Deserialize)]

@@ -5,6 +5,7 @@
 pub mod adapters;
 pub mod cli;
 mod completion;
+mod inbound;
 pub mod config;
 pub mod daemon;
 pub mod domain;

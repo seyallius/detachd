@@ -1,10 +1,9 @@
 //! SQLite persistence adapter (Linux).
 
 mod migrations;
-// Not called by the daemon until the inbound and execution paths are wired (checkpoints 2 and 3).
+// Not called by the daemon until scheduling is wired (the next milestone 5 batch).
 #[allow(dead_code)]
 mod executions;
-#[allow(dead_code)]
 mod inbound;
 mod outbox;
 mod preferences;
@@ -13,6 +12,7 @@ mod sessions;
 mod turns;
 mod worker;
 
+pub(crate) use inbound::Direct;
 pub(crate) use outbox::{Claim, Part, Settled, Settlement, Stats, Work};
 pub(crate) use projects::StoreError;
 pub(crate) use sessions::StoredSession;
