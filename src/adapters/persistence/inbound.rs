@@ -673,11 +673,13 @@ mod tests {
             .unwrap()
     }
 
+    /// The most recent audit record for `update`. Update ids may repeat, so the
+    /// newest record is the one a test is about.
     fn update_row(db: &Database, update: i64) -> (String, Option<String>, Option<String>) {
         db.connection()
             .query_row(
                 "SELECT disposition, reason, execution_id FROM inbound_updates \
-                 WHERE update_id = ?1 ORDER BY sequence LIMIT 1",
+                 WHERE update_id = ?1 ORDER BY sequence DESC LIMIT 1",
                 [update],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -935,6 +937,11 @@ mod tests {
         assert!(direct.is_empty());
         assert_eq!(count(&db, "SELECT count(*) FROM sessions"), 2);
         assert_eq!(count(&db, "SELECT count(*) FROM executions"), 1);
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox"),
+            1,
+            "the redelivery adds no second acknowledgment"
+        );
         assert_eq!(update_row(&db, 14).0, "duplicate");
     }
 

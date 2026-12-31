@@ -687,10 +687,13 @@ mod tests {
             .unwrap();
 
         assert!(matches!(settled.response, Ok(Some(_))));
+        // The prompt's own "Queued" acknowledgment is also solicited, so count the
+        // reply by its content.
         assert_eq!(
             count(
                 &db,
-                "SELECT count(*) FROM outbox WHERE kind = 'solicited' AND state = 'queued'"
+                "SELECT count(*) FROM outbox WHERE kind = 'solicited' AND state = 'queued' \
+                 AND content = 'still here'"
             ),
             1
         );
@@ -713,7 +716,12 @@ mod tests {
             Err(EnqueueError::TooLarge { .. })
         ));
         assert_eq!(state_of(&db, &id), "completed");
-        assert_eq!(count(&db, "SELECT count(*) FROM outbox"), 0);
+        // Only the prompt's short acknowledgment may be queued; the refused reply must
+        // not be stored in any form.
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM outbox WHERE length(content) > 1000"),
+            0
+        );
         assert!(db.pending_replies().unwrap().is_empty());
     }
 
@@ -726,7 +734,12 @@ mod tests {
         let instance = ProviderInstanceId::new("telegram:test#1").unwrap();
         let conversation = ConversationId::new("42").unwrap();
         let filler = Markdown::new("filler").unwrap();
-        for _ in 0..500 {
+        // The prompt's own acknowledgment already holds one pending slot.
+        let pending = count(
+            &db,
+            "SELECT count(*) FROM outbox WHERE state IN ('queued', 'sending')",
+        );
+        for _ in pending..500 {
             db.enqueue(
                 &NewNotification {
                     session: &session,
