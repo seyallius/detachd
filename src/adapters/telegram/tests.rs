@@ -977,3 +977,72 @@ mod identity {
         );
     }
 }
+
+#[tokio::test]
+async fn fetch_asks_from_the_offset_for_messages_only_and_maps_the_owner_message() {
+    let mock = Mock::start(|path, _body| {
+        if path.ends_with("/getUpdates") {
+            reply(
+                200,
+                r#"{"ok":true,"result":[{"update_id":5,"message":{"message_id":3,"from":{"id":42,"is_bot":false},"chat":{"id":42,"type":"private"},"text":"hi"}}]}"#,
+            )
+        } else {
+            healthy(path)
+        }
+    });
+    let provider = connected(&mock).await;
+
+    let updates = provider
+        .fetch(5, std::time::Duration::ZERO, 10)
+        .await
+        .unwrap();
+
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].id, 5);
+    let body = mock.last_body("/getUpdates");
+    assert_eq!(body["offset"], 5);
+    assert_eq!(body["timeout"], 0);
+    assert_eq!(body["limit"], 10);
+    assert_eq!(body["allowed_updates"], serde_json::json!(["message"]));
+}
+
+#[tokio::test]
+async fn a_rate_limited_poll_reports_the_retry_after_time() {
+    let mock = Mock::start(|path, _body| {
+        if path.ends_with("/getUpdates") {
+            reply(429, RATE_LIMITED)
+        } else {
+            healthy(path)
+        }
+    });
+    let provider = connected(&mock).await;
+
+    let error = provider
+        .fetch(0, std::time::Duration::ZERO, 10)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, DeliveryError::RateLimited { retry_after: Some(after) } if *after == std::time::Duration::from_secs(3)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_update_batch_is_a_transient_failure_that_is_never_confirmed() {
+    let mock = Mock::start(|path, _body| {
+        if path.ends_with("/getUpdates") {
+            reply(200, r#"{"ok":true,"result":{"not":"a list"}}"#)
+        } else {
+            healthy(path)
+        }
+    });
+    let provider = connected(&mock).await;
+
+    let error = provider
+        .fetch(0, std::time::Duration::ZERO, 10)
+        .await
+        .unwrap_err();
+
+    assert_eq!(kind(&error), "transient");
+}

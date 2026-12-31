@@ -4,6 +4,7 @@
 mod client;
 pub mod credentials;
 mod delivery;
+mod inbound;
 #[cfg(test)]
 pub(crate) mod mock;
 mod render;
@@ -20,7 +21,7 @@ use settings::{ApiEndpoint, ChatId, Format, TelegramSettings};
 
 use crate::{
     domain::{ConversationId, DomainError, ProviderInstanceId},
-    messaging::{Cursor, DeliveryError, Destination, Markdown, MessagingProvider, Step},
+    messaging::{Cursor, DeliveryError, Destination, Markdown, MessagingProvider, Step, Update, Updates},
 };
 
 /// Bounds each request to the API, including reading the reply.
@@ -184,6 +185,18 @@ impl TelegramProvider {
     /// The one conversation this provider sends to: the verified private chat.
     pub fn conversation(&self) -> &ConversationId {
         &self.conversation
+    }
+}
+
+impl Updates for TelegramProvider {
+    async fn fetch(
+        &self,
+        offset: i64,
+        wait: Duration,
+        limit: u8,
+    ) -> Result<Vec<Update>, DeliveryError> {
+        let elements = self.api.get_updates(offset, wait, limit.min(inbound::MAX_BATCH)).await?;
+        Ok(inbound::parse_updates(&elements, self.chat, &self.conversation))
     }
 }
 

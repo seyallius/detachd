@@ -18,6 +18,11 @@ use crate::messaging::DeliveryError;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest reply read. Telegram's replies are a few hundred bytes.
 const MAX_RESPONSE: usize = 64 * 1024;
+/// Longest update batch read: up to `MAX_BATCH` messages of up to 4096 characters
+/// each, plus their metadata.
+const MAX_UPDATES: usize = 1024 * 1024;
+/// Added to the long-poll wait, so the server's own timeout ends the poll first.
+const POLL_MARGIN: Duration = Duration::from_secs(10);
 
 /// The Bot API methods this client calls. Classification depends on the method:
 /// a rejection that means "markup" for one method means nothing for another.
@@ -25,6 +30,7 @@ const MAX_RESPONSE: usize = 64 * 1024;
 pub(super) enum Method {
     GetMe,
     GetChat,
+    GetUpdates,
     /// `html` says whether the request asked Telegram to parse HTML.
     SendText {
         html: bool,
@@ -37,6 +43,7 @@ impl Method {
         match self {
             Self::GetMe => "getMe",
             Self::GetChat => "getChat",
+            Self::GetUpdates => "getUpdates",
             Self::SendText { .. } => "sendMessage",
             Self::SendRich => "sendRichMessage",
         }
@@ -113,6 +120,31 @@ impl Api {
             .map_err(read_failure)
     }
 
+    /// Reads updates from `offset`, waiting up to `wait` for the first one. Only
+    /// messages are requested. The elements are returned unparsed, so one malformed
+    /// update can be told apart from a malformed batch.
+    pub(super) async fn get_updates(
+        &self,
+        offset: i64,
+        wait: Duration,
+        limit: u8,
+    ) -> Result<Vec<serde_json::Value>, DeliveryError> {
+        let body = json!({
+            "offset": offset,
+            "timeout": wait.as_secs(),
+            "limit": limit,
+            "allowed_updates": ["message"],
+        });
+        self.call_with(
+            Method::GetUpdates,
+            &body,
+            Some(wait + POLL_MARGIN),
+            MAX_UPDATES,
+        )
+        .await
+        .map_err(read_failure)
+    }
+
     /// Sends as plain text: no `parse_mode`, so the text is not interpreted.
     pub(super) async fn send_text(
         &self,
@@ -157,21 +189,34 @@ impl Api {
         method: Method,
         body: &serde_json::Value,
     ) -> Result<T, DeliveryError> {
+        self.call_with(method, body, None, MAX_RESPONSE).await
+    }
+
+    /// `timeout` replaces the client's default bound for this call only, and
+    /// `cap` bounds the reply that is read.
+    async fn call_with<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        body: &serde_json::Value,
+        timeout: Option<Duration>,
+        cap: usize,
+    ) -> Result<T, DeliveryError> {
         let name = method.name();
         let url = format!("{}/bot{}/{name}", self.endpoint, self.token.expose());
         let payload = serde_json::to_vec(body).map_err(|_| DeliveryError::Rejected {
             reason: format!("{name}: the request could not be encoded"),
         })?;
-        let response = self
+        let mut request = self
             .client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload)
-            .send()
-            .await
-            .map_err(transport)?;
+            .body(payload);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request.send().await.map_err(transport)?;
         let status = response.status();
-        let reply = read_capped(response).await?;
+        let reply = read_capped(response, cap).await?;
         classify(method, status, &reply)
     }
 }
@@ -198,10 +243,10 @@ fn transport(error: reqwest::Error) -> DeliveryError {
     }
 }
 
-async fn read_capped(mut response: Response) -> Result<Vec<u8>, DeliveryError> {
+async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, DeliveryError> {
     let mut reply = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport)? {
-        if reply.len() + chunk.len() > MAX_RESPONSE {
+        if reply.len() + chunk.len() > cap {
             return Err(DeliveryError::Ambiguous {
                 reason: "the reply was too large to read".to_owned(),
             });
@@ -338,7 +383,9 @@ fn semantic(method: Method, described: &str) -> Option<DeliveryError> {
         ]
         .iter()
         .any(|phrase| described.contains(phrase)),
-        Method::SendText { html: false } | Method::GetMe | Method::GetChat => false,
+        Method::SendText { html: false } | Method::GetMe | Method::GetChat | Method::GetUpdates => {
+            false
+        }
     };
     let too_long = matches!(method, Method::SendRich | Method::SendText { .. })
         && (described.contains("message_too_long") || described.contains("message is too long"));

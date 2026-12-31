@@ -117,6 +117,61 @@ pub enum DeliveryError {
     Paused { reason: String },
 }
 
+/// The text of a received message. Anything that is not text, such as a photo or
+/// a sticker, is `Other`, and its content is never kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    Text(String),
+    Other,
+}
+
+/// A message from the configured owner, in the verified private conversation. A
+/// provider builds one only after checking the sender and the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inbound {
+    pub conversation: ConversationId,
+    pub message: MessageId,
+    /// The message this one replies to. Only this exact scoped id routes a reply.
+    pub reply_to: Option<MessageId>,
+    pub content: Content,
+}
+
+/// What an update means, after the provider's authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Received {
+    /// From the configured owner, in their verified conversation.
+    Message(Inbound),
+    /// Not a new message from anyone, or a malformed one. `reason` is a fixed text,
+    /// and nothing else of the update is kept.
+    Ignored(&'static str),
+    /// Not from the configured owner or conversation. Nothing is kept or answered.
+    Unauthorized,
+}
+
+/// One update as the provider delivered it. Its id is only an audit key: it is
+/// not assumed to be unique, unused or increasing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    pub id: i64,
+    pub received: Received,
+}
+
+/// Long polling for incoming updates. Each call returns updates with an id of at
+/// least `offset`. A returned update stays unconfirmed until a later call uses an
+/// offset above its id, so the caller confirms only what it has durably recorded.
+///
+/// The methods return `impl Future`, like [`MessagingProvider`].
+pub trait Updates: Send + Sync {
+    /// Waits up to `wait` for the first update, and returns at most `limit` of
+    /// them. A zero `wait` returns at once, which is how confirmations are sent.
+    fn fetch(
+        &self,
+        offset: i64,
+        wait: Duration,
+        limit: u8,
+    ) -> impl Future<Output = Result<Vec<Update>, DeliveryError>> + Send;
+}
+
 /// Sends notifications to conversations of one provider instance.
 ///
 /// A notification becomes a [`MessagingProvider::Plan`] of one or more units.
