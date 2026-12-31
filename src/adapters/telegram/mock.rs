@@ -66,14 +66,21 @@ pub(crate) struct Mock {
 }
 
 impl Mock {
-    pub(crate) fn start(handler: impl Fn(&str, &str) -> Reply + Send + 'static) -> Self {
+    /// Each connection is served on its own thread, so a request that is held, such
+    /// as a long poll, never delays another, such as a send.
+    pub(crate) fn start(handler: impl Fn(&str, &str) -> Reply + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
+        let handler = Arc::new(handler);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let _ = serve(stream, &handler, &log);
+                let handler = Arc::clone(&handler);
+                let log = Arc::clone(&log);
+                thread::spawn(move || {
+                    let _ = serve(stream, &*handler, &log);
+                });
             }
         });
         Self {
