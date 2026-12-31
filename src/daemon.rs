@@ -80,6 +80,8 @@ pub enum DaemonError {
     },
     #[error("cannot start the async runtime or signal handlers")]
     Runtime(#[source] io::Error),
+    #[error("cannot become a child subreaper, so run processes cannot be contained")]
+    Subreaper(#[source] io::Error),
     #[error("cannot start the database thread")]
     DatabaseThread(#[source] io::Error),
     #[error("cannot recover the notification queue: {0}")]
@@ -145,6 +147,8 @@ async fn run_daemon(
     telegram: Option<&TelegramSettings>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), DaemonError> {
+    // Before anything is started, so every descendant of a run is adopted here.
+    crate::adapters::process::become_subreaper().map_err(DaemonError::Subreaper)?;
     // Read before binding, so a bad file stops the daemon without leaving a socket.
     let execution = scheduler_settings(
         &Config::load(&paths.config_file())

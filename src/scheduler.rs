@@ -174,6 +174,7 @@ impl Scheduler {
     /// One pass: retry held replies, honour cancellation, then start what can start.
     async fn pass(&mut self) {
         self.stops.retain(|_, stop| !stop.is_closed());
+        self.reap_adopted().await;
         self.retry_replies().await;
         self.request_cancels().await;
         self.start_runs().await;
@@ -206,6 +207,16 @@ impl Scheduler {
                     held.push(destination);
                 }
             }
+        }
+    }
+
+    /// Reaps the orphans this daemon adopted as a subreaper, so that a process killed
+    /// after its run ended does not stay a zombie. Runs off the async workers.
+    async fn reap_adopted(&self) {
+        match tokio::task::spawn_blocking(runner::reap_orphans).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "exited processes could not be reaped"),
+            Err(error) => tracing::warn!(%error, "exited processes could not be reaped"),
         }
     }
 
@@ -317,8 +328,8 @@ async fn execute(
     run: &ClaimedRun,
     stopping: watch::Receiver<bool>,
 ) -> Ending {
-    if !still_authorized(database, &run.working_dir).await {
-        return failed("not_authorized");
+    if let Err(reason) = authorization(database, &run.working_dir).await {
+        return failed(reason);
     }
     if *stopping.borrow() {
         return cancelled("cancelled");
@@ -504,18 +515,18 @@ where
 /// Whether `dir` is still a directory. The check runs off the async workers, and a
 /// slow filesystem only delays this run's refusal.
 /// Re-checks at execution time that the session's directory still resolves to the
-/// path it was recorded with, and that its most specific project is enabled. A
-/// symlink that now points elsewhere, a removed directory or a disabled project
-/// stops the run before anything is started.
-async fn still_authorized(database: &Worker, dir: &AbsolutePath) -> bool {
+/// path it was recorded with, and that its most specific project is enabled. Returns
+/// the reason a run must not start: a directory that is gone, stalled or moved, a
+/// project that is disabled or no longer registered, or a database that cannot say.
+async fn authorization(database: &Worker, dir: &AbsolutePath) -> Result<(), &'static str> {
     let probe = dir.clone();
     let resolved = tokio::task::spawn_blocking(move || std::fs::canonicalize(probe.as_path()));
-    let same_place = matches!(
-        time::timeout(DIRECTORY_CHECK, resolved).await,
-        Ok(Ok(Ok(found))) if found == dir.as_path()
-    );
-    if !same_place {
-        return false;
+    let found = match time::timeout(DIRECTORY_CHECK, resolved).await {
+        Ok(Ok(Ok(found))) => found,
+        _ => return Err("directory_unavailable"),
+    };
+    if found != dir.as_path() {
+        return Err("directory_moved");
     }
     let dir = dir.clone();
     let allowed = query(database, move |db| {
@@ -523,7 +534,11 @@ async fn still_authorized(database: &Worker, dir: &AbsolutePath) -> bool {
         Ok(matches!(access(projects, &dir), Access::Allowed(_)))
     })
     .await;
-    allowed == Some(true)
+    match allowed {
+        Some(true) => Ok(()),
+        Some(false) => Err("not_authorized"),
+        None => Err("authorization_unavailable"),
+    }
 }
 
 /// Resolves once a stop has been requested. A dropped sender cannot request one.
@@ -535,7 +550,11 @@ async fn stop_requested(stopping: &mut watch::Receiver<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        os::unix::process::{CommandExt, ExitStatusExt},
+        path::{Path, PathBuf},
+        process::Command,
+    };
 
     use super::*;
     use crate::adapters::persistence::Database;
@@ -544,6 +563,9 @@ mod tests {
     const SESSION: &str = "00000000-0000-4000-8000-0000000000a1";
     const RUN: &str = "00000000-0000-4000-8000-0000000000b1";
     const NATIVE: &str = "3f1c5a2e-8d4b-4c6a-9e7f-0a1b2c3d4e5f";
+    const SESSION_TWO: &str = "00000000-0000-4000-8000-0000000000a2";
+    const RUN_TWO: &str = "00000000-0000-4000-8000-0000000000b2";
+    const NATIVE_TWO: &str = "7a9d2c4e-1b3f-4e5a-8c6d-2f4e6a8b0c1d";
     const NOW: i64 = 1_000;
 
     fn fake_claude() -> PathBuf {
@@ -558,12 +580,20 @@ mod tests {
             .collect()
     }
 
-    /// A worker over a fresh database, with one enabled project in `dir`, one
-    /// session there and one queued prompt for it.
-    fn queued(dir: &Path) -> (tempfile::TempDir, Worker) {
+    /// The directory as the project registry stores it. Only the parent is resolved,
+    /// so a symlinked temp root is not mistaken for a moved directory, while a symlink
+    /// inside the test directory keeps its own path.
+    fn project_dir(dir: &Path) -> PathBuf {
+        let parent = dir.parent().unwrap().canonicalize().unwrap();
+        parent.join(dir.file_name().unwrap())
+    }
+
+    /// A database with one enabled project in `dir`, one session there and one queued
+    /// prompt for it.
+    fn seeded(dir: &Path) -> (tempfile::TempDir, Database) {
         let root = tempfile::tempdir().unwrap();
         let db = Database::open(&root.path().join("detachd.db")).unwrap();
-        let dir = hex(dir);
+        let dir = hex(&project_dir(dir));
         db.connection()
             .execute_batch(&format!(
                 "INSERT INTO projects (id, name, path) VALUES ('{PROJECT}', 'app', x'{dir}');
@@ -575,7 +605,39 @@ mod tests {
                              'do it', 'nonce-1', 0);"
             ))
             .unwrap();
+        (root, db)
+    }
+
+    fn queued(dir: &Path) -> (tempfile::TempDir, Worker) {
+        let (root, db) = seeded(dir);
         (root, Worker::spawn(db).unwrap())
+    }
+
+    /// Adds a second session in the project directory, with no prompt yet.
+    async fn add_session(worker: &Worker, dir: &Path, session: &str, native: &str) {
+        let dir = hex(&project_dir(dir));
+        let sql = format!(
+            "INSERT INTO sessions (id, project_id, agent, native_session_id, working_dir)
+             VALUES ('{session}', '{PROJECT}', 'claude', '{native}', x'{dir}');"
+        );
+        worker
+            .run(move |db| db.connection().execute_batch(&sql).unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// Queues a prompt in `session`, after any already queued there.
+    async fn add_prompt(worker: &Worker, session: &str, run: &str, nonce: &str) {
+        let sql = format!(
+            "INSERT INTO executions (id, session_id, project_id, provider_instance,
+                 conversation_id, prompt_message_id, prompt, nonce, created_ms)
+             VALUES ('{run}', '{session}', '{PROJECT}', 'telegram:test#1', '42', 'm2',
+                     'second', '{nonce}', 1);"
+        );
+        worker
+            .run(move |db| db.connection().execute_batch(&sql).unwrap())
+            .await
+            .unwrap();
     }
 
     fn session() -> SessionId {
@@ -593,6 +655,46 @@ mod tests {
             ClaimOutcome::Claimed(run) => run,
             other => panic!("expected a claim, got {other:?}"),
         }
+    }
+
+    async fn state_of(worker: &Worker, run: &str) -> String {
+        let run = run.to_owned();
+        worker
+            .run(move |db| {
+                db.connection()
+                    .query_row("SELECT state FROM executions WHERE id = ?1", [run], |row| {
+                        row.get(0)
+                    })
+                    .unwrap()
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn queued_count(worker: &Worker) -> i64 {
+        worker
+            .run(|db| {
+                db.connection()
+                    .query_row(
+                        "SELECT COUNT(*) FROM executions WHERE state = 'queued'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Waits, for a bounded number of polls, until a run reaches `wanted`.
+    async fn wait_for_state(worker: &Worker, run: &str, wanted: &str) {
+        for _ in 0..500 {
+            if state_of(worker, run).await == wanted {
+                return;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the run did not reach {wanted}");
     }
 
     async fn state_of_run(worker: &Worker) -> String {
@@ -741,7 +843,7 @@ mod tests {
         assert!(matches!(
             ending,
             Ending::Failed {
-                reason: "not_authorized",
+                reason: "directory_unavailable",
                 ..
             }
         ));
@@ -766,19 +868,19 @@ mod tests {
         assert!(matches!(
             ending,
             Ending::Failed {
-                reason: "not_authorized",
+                reason: "directory_moved",
                 ..
             }
         ));
     }
 
     /// A scheduler over `worker` that has not started. Its binary is the fake.
-    fn scheduler_over(worker: Worker) -> Scheduler {
+    fn scheduler_over(worker: Worker, concurrency: usize) -> Scheduler {
         let (_stop, stopping) = not_stopped();
         let settings = Settings {
             binary: fake_claude(),
             profile: Profile::Edit,
-            concurrency: 4,
+            concurrency,
         };
         Scheduler::new(Arc::new(worker), settings, stopping)
     }
@@ -792,7 +894,7 @@ mod tests {
         )
         .unwrap();
         let (_root, worker) = queued(dir.path());
-        let mut scheduler = scheduler_over(worker);
+        let mut scheduler = scheduler_over(worker, 4);
 
         scheduler.start_runs().await;
 
@@ -805,7 +907,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("listing.json"), "not json").unwrap();
         let (_root, worker) = queued(dir.path());
-        let mut scheduler = scheduler_over(worker);
+        let mut scheduler = scheduler_over(worker, 4);
 
         scheduler.start_runs().await;
 
@@ -817,12 +919,105 @@ mod tests {
     async fn a_free_session_is_claimed_and_its_run_completes() {
         let dir = tempfile::tempdir().unwrap();
         let (_root, worker) = queued(dir.path());
-        let mut scheduler = scheduler_over(worker);
+        let mut scheduler = scheduler_over(worker, 4);
 
         scheduler.start_runs().await;
         let finished = scheduler.runs.join_next().await;
 
         assert!(matches!(finished, Some(Ok(_))));
         assert_eq!(state_of_run(&scheduler.database).await, "completed");
+    }
+
+    #[tokio::test]
+    async fn the_concurrency_limit_holds_back_a_second_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        add_session(&worker, dir.path(), SESSION_TWO, NATIVE_TWO).await;
+        add_prompt(&worker, SESSION_TWO, RUN_TWO, "nonce-2").await;
+        let mut scheduler = scheduler_over(worker, 1);
+
+        scheduler.start_runs().await;
+
+        assert_eq!(scheduler.runs.len(), 1);
+        assert_eq!(queued_count(&scheduler.database).await, 1);
+        scheduler.runs.join_next().await;
+    }
+
+    #[tokio::test]
+    async fn one_session_runs_its_prompts_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, worker) = queued(dir.path());
+        add_prompt(&worker, SESSION, RUN_TWO, "nonce-2").await;
+        let mut scheduler = scheduler_over(worker, 4);
+
+        scheduler.start_runs().await;
+        scheduler.runs.join_next().await;
+        assert_eq!(state_of(&scheduler.database, RUN).await, "completed");
+        assert_eq!(state_of(&scheduler.database, RUN_TWO).await, "queued");
+
+        scheduler.start_runs().await;
+        scheduler.runs.join_next().await;
+        assert_eq!(state_of(&scheduler.database, RUN_TWO).await, "completed");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_request_stops_a_running_execution_and_settles_it_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        // The fake claude then sleeps, so the run is still going when it is cancelled.
+        std::fs::write(dir.path().join("block"), "").unwrap();
+        let (_root, worker) = queued(dir.path());
+        let mut scheduler = scheduler_over(worker, 4);
+        scheduler.start_runs().await;
+        wait_for_state(&scheduler.database, RUN, "running").await;
+
+        let id: ExecutionId = RUN.parse().unwrap();
+        scheduler
+            .database
+            .run(move |db| db.request_cancel(&id))
+            .await
+            .unwrap()
+            .unwrap();
+        scheduler.request_cancels().await;
+        let finished = scheduler.runs.join_next().await;
+
+        assert!(matches!(finished, Some(Ok(_))));
+        assert_eq!(state_of(&scheduler.database, RUN).await, "cancelled");
+    }
+
+    #[test]
+    fn recovery_stops_marked_survivors_and_leaves_an_unmarked_process_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, mut db) = seeded(dir.path());
+        let run = match db.claim_next_execution(&session(), NOW).unwrap() {
+            ClaimOutcome::Claimed(run) => run,
+            other => panic!("expected a claim, got {other:?}"),
+        };
+
+        // The recorded process is unmarked, so it must survive recovery.
+        let mut unmarked = Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        let recorded = process::identity(unmarked.id()).unwrap();
+        db.mark_running(
+            &run.id,
+            &ProcessIdentity {
+                pid: recorded.pid,
+                start_ticks: recorded.start_ticks,
+                boot_id: recorded.boot_id.clone(),
+            },
+        )
+        .unwrap();
+        // A marked process with no recorded identity must be stopped.
+        let mut marked = Command::new("sleep")
+            .arg("30")
+            .env(EXECUTION_NONCE_ENV, &run.nonce)
+            .spawn()
+            .unwrap();
+
+        recover_interrupted_runs(&mut db).unwrap();
+
+        let status = marked.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(unmarked.try_wait().unwrap().is_none());
+        unmarked.kill().unwrap();
+        unmarked.wait().unwrap();
     }
 }

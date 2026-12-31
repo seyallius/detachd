@@ -3,10 +3,11 @@
 //! A PID is reused, so it never names a process on its own. Anything that signals
 //! a recorded process first checks its start time (`/proc/<pid>/stat`), the boot id
 //! and the execution marker in its environment (`/proc/<pid>/environ`, fixed at
-//! exec). The `unsafe` calls are `waitid` (a wait that does not reap) and `kill`; each
-//! is commented where it is made.
+//! exec). The `unsafe` calls are `waitid` (a wait that does not reap), `kill`,
+//! `prctl` (the subreaper) and `waitpid` (one named orphan); each is commented where
+//! it is made.
 
-use std::{fs, io};
+use std::{collections::BTreeSet, fs, io, thread, time::Duration};
 
 /// What makes a recorded process recognisable later: its PID, start time in clock
 /// ticks since boot, and the boot it ran in.
@@ -153,20 +154,139 @@ fn send(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     }
 }
 
-/// Signals every process that carries the marker, one by one. Descendants that left
-/// their group (for example with `setsid`) are found this way, since they still
-/// carry the environment they started with. A marker is unique to one run, so a
-/// reused PID does not match. The check runs just before each signal; the gap
-/// between them is a small residual race that is accepted and documented.
+/// Passes over `/proc` at most, in [`signal_marked`]. A process forked during one pass
+/// is caught by a later one.
+const MARKED_PASSES: usize = 10;
+
+/// Passes that must find nothing before [`signal_marked`] stops. One empty pass can
+/// miss a process whose environment is being replaced by an exec.
+const QUIET_PASSES: usize = 2;
+
+/// Time between passes in [`signal_marked`].
+const MARKED_PAUSE: Duration = Duration::from_millis(20);
+
+/// Signals every process that carries the marker, each one only after its marker
+/// is checked again. Descendants that left their group (for example with `setsid`)
+/// are found this way, since they still carry the environment they started with. A
+/// marker is unique to one run, so a reused PID does not match. The sweep repeats
+/// until it finds nothing, so a process forked during a pass is caught. A small
+/// window remains between the check and the signal; it is accepted and documented.
+/// It blocks while it sweeps, so call it from the blocking pool.
 pub fn signal_marked(name: &str, value: &str, signal: libc::c_int) -> io::Result<usize> {
     let mut signalled = 0;
-    for pid in pids_with_marker(name, value)? {
-        if has_marker(pid, name, value).unwrap_or(false) {
-            signal_pid(pid, signal)?;
-            signalled += 1;
+    let mut first_error = None;
+    let mut quiet = 0;
+    for _ in 0..MARKED_PASSES {
+        let found = pids_with_marker(name, value)?;
+        if found.is_empty() {
+            quiet += 1;
+            if quiet == QUIET_PASSES {
+                break;
+            }
+        } else {
+            quiet = 0;
+            for pid in found {
+                if !has_marker(pid, name, value).unwrap_or(false) {
+                    continue;
+                }
+                match signal_pid(pid, signal) {
+                    Ok(()) => signalled += 1,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        thread::sleep(MARKED_PAUSE);
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(signalled),
+    }
+}
+
+/// Makes this process a child subreaper, so that orphaned descendants are adopted
+/// here instead of by init, and can be reaped by [`reap_orphans`]. Call once, before
+/// any process is started.
+#[allow(unsafe_code)] // prctl(PR_SET_CHILD_SUBREAPER); see the SAFETY comment inside.
+pub fn become_subreaper() -> io::Result<()> {
+    // SAFETY: this prctl option reads its one integer argument and changes only
+    // this process's attribute. The remaining arguments are ignored by the kernel,
+    // and are passed as `c_ulong`, which is what prctl's variadic form expects.
+    let result = unsafe {
+        libc::prctl(
+            libc::PR_SET_CHILD_SUBREAPER,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Reaps the zombies this process adopted as a subreaper. Only a zombie whose parent
+/// is this process, whose group is not this process's own, and whose PID is not in
+/// `keep` is reaped. `keep` holds the leaders that a run is still waiting for. Each
+/// reap names one PID, so no other child is taken. Returns how many were reaped.
+pub fn reap_orphans(keep: &BTreeSet<u32>) -> io::Result<usize> {
+    let me = std::process::id();
+    let own_group = group_of(&fs::read_to_string("/proc/self/stat")?);
+    let mut reaped = 0;
+    for entry in fs::read_dir("/proc")? {
+        let Some(pid) = entry
+            .ok()
+            .and_then(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(mut fields) = fields_after_name(&stat) else {
+            continue;
+        };
+        let state = fields.next();
+        let parent = fields.next().and_then(|field| field.parse::<u32>().ok());
+        let group = fields.next().and_then(|field| field.parse::<u32>().ok());
+        let orphan = state == Some("Z")
+            && parent == Some(me)
+            && group != own_group
+            && !keep.contains(&pid);
+        if orphan && reap_one(pid)? {
+            reaped += 1;
         }
     }
-    Ok(signalled)
+    Ok(reaped)
+}
+
+/// Reaps the child `pid` if it has exited. Returns whether it was reaped. A child
+/// that is already gone is not an error.
+#[allow(unsafe_code)] // waitpid naming one pid; see the SAFETY comment inside.
+fn reap_one(pid: u32) -> io::Result<bool> {
+    let Ok(target) = libc::pid_t::try_from(pid) else {
+        return Ok(false);
+    };
+    let mut status: libc::c_int = 0;
+    // SAFETY: waitpid writes only into `status`. The target is a positive pid, never
+    // -1, so it cannot take a child other than the one named.
+    let result = unsafe { libc::waitpid(target, &mut status, libc::WNOHANG) };
+    match result {
+        0 => Ok(false),
+        found if found == target => Ok(true),
+        _ => {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ECHILD) {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Kills the group led by `recorded`, but only while that process is still the

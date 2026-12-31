@@ -2,12 +2,14 @@
 # Stand-in for `claude` in scheduler tests. `agents` prints `listing.json` from the
 # working directory when there is one, and nothing otherwise. A run reads its
 # prompt, then prints a result for the session named by its last argument, echoing
-# its arguments so that the test can check them.
+# its arguments so that the test can check them, unless `block` asks it to wait.
 case "$1" in
     agents)
         if [ -f listing.json ]; then cat listing.json; else echo '[]'; fi
         exit 0 ;;
 esac
 cat > /dev/null
+# A test that needs a run still going creates `block` in the working directory.
+if [ -f block ]; then exec sleep 30; fi
 for id; do :; done
 printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"ran: %s","permission_denials":[]}\n' "$id" "$*"

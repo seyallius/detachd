@@ -17,9 +17,11 @@
 //! Foreground mode does not.
 
 use std::{
+    collections::BTreeSet,
     io,
     os::unix::process::CommandExt,
     process::{Command, Stdio},
+    sync::{Mutex, PoisonError},
     time::Duration,
 };
 
@@ -41,6 +43,11 @@ pub struct Marker {
     pub name: &'static str,
     pub value: String,
 }
+
+/// The leaders started and not yet reaped. The daemon is a subreaper, so its orphan
+/// reaper must not take a leader from the run that owns it. Held across a spawn and
+/// across a reap scan, so a new leader is always in the set before a scan can see it.
+static LEADERS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 /// Largest standard output kept. A result above this is treated as incomplete, so
 /// the run is uncertain rather than sent truncated. The outbox takes 2 MiB of reply,
@@ -97,13 +104,22 @@ pub fn start(mut command: Command, marker: Marker) -> io::Result<Started> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let mut leaders = LEADERS.lock().unwrap_or_else(PoisonError::into_inner);
     let child = tokio::process::Command::from(command)
         .kill_on_drop(true)
         .spawn()?;
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("the process ended before it could be recorded"))?;
+    leaders.insert(pid);
     Ok(Started { child, pid, marker })
+}
+
+/// Reaps the orphans this daemon adopted, except the leaders still owned by a run.
+/// Returns how many were reaped.
+pub fn reap_orphans() -> io::Result<usize> {
+    let leaders = LEADERS.lock().unwrap_or_else(PoisonError::into_inner);
+    process::reap_orphans(&leaders)
 }
 
 impl Started {
@@ -144,12 +160,22 @@ impl Started {
         // signals. A descendant may have left the group, so the marker finds it too.
         // Nothing a run starts is left running after it.
         let _ = process::signal_group(self.pid, libc::SIGKILL);
-        if let Err(error) =
-            process::signal_marked(self.marker.name, &self.marker.value, libc::SIGKILL)
-        {
-            tracing::warn!(%error, "a process of the run could not be stopped");
+        let marker = self.marker.clone();
+        let swept = tokio::task::spawn_blocking(move || {
+            process::signal_marked(marker.name, &marker.value, libc::SIGKILL)
+        })
+        .await;
+        match swept {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "a process of the run could not be stopped"),
+            Err(error) => tracing::warn!(%error, "a process of the run could not be stopped"),
         }
         let status = self.child.wait().await;
+        // Reaped, so the PID may be reused from now on and no longer needs protection.
+        LEADERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.pid);
 
         let ((stdout, stdout_incomplete), (stderr, _), ()) = tokio::join!(
             async { settle(out).await.unwrap_or((Vec::new(), true)) },
@@ -190,7 +216,13 @@ async fn stop_requested(stop: &mut watch::Receiver<bool>) {
 /// Resolves once the leader has exited, without reaping it. The wait is blocking,
 /// so it runs on the blocking pool.
 async fn leader_exited(pid: u32) {
-    let _ = tokio::task::spawn_blocking(move || process::wait_until_exited(pid)).await;
+    match tokio::task::spawn_blocking(move || process::wait_until_exited(pid)).await {
+        Ok(Ok(())) => {}
+        // The leader's group is still signalled and the leader reaped below, so the run
+        // ends, but the failure is recorded rather than read as a normal exit.
+        Ok(Err(error)) => tracing::warn!(%error, "a run's process could not be awaited"),
+        Err(error) => tracing::warn!(%error, "a run's process could not be awaited"),
+    }
 }
 
 /// Reads up to `limit` bytes and drops the rest, so the writer is never blocked on a
@@ -279,7 +311,8 @@ mod tests {
 
     #[tokio::test]
     async fn output_beyond_the_limit_is_dropped_and_marked_incomplete() {
-        let started = start(sh("head -c 2097152 /dev/zero"), marked("limit")).unwrap();
+        let script = format!("head -c {} /dev/zero", MAX_STDOUT + 1);
+        let started = start(sh(&script), marked("limit")).unwrap();
         let (_tx, rx) = never_stopped();
         let finished = started.finish(Vec::new(), rx).await;
         assert_eq!(finished.exit, Exit::Success);
